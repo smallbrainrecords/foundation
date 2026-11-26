@@ -11293,6 +11293,17 @@ class CheckInAwvTests(_HandOffBase):
     }
     STEADI_ALL = {'steadi_%d' % i: 'No' for i in range(1, 13)}
 
+    def test_the_lead_in_rides_only_on_the_questions_it_belongs_to(self):
+        from emr.check_in_forms import FORMS
+        fields = {f['key']: f for p in FORMS['awv']['pages'] for f in p['fields']}
+        for key in ['phq9_%d' % i for i in range(1, 10)] + ['steadi_%d' % i for i in range(1, 13)]:
+            self.assertTrue(fields[key].get('lead_in'), key)
+        self.assertIn('2 weeks', fields['phq9_4']['lead_in'])
+        for key in ('lonely_companionship', 'prayer_days', 'stretching_days', 'hearing'):
+            self.assertNotIn('lead_in', fields[key], key)
+        # The standalone PHQ-9 shows its items under one intro: no lead-in there.
+        self.assertFalse(any(f.get('lead_in') for p in FORMS['phq9']['pages'] for f in p['fields']))
+
     def test_the_medicine_list_reaches_the_ipad_only_after_the_date_of_birth(self):
         sid = self._awv()
         before = self._kiosk_get('/api/checkin/kiosk/current')
@@ -11300,8 +11311,14 @@ class CheckInAwvTests(_HandOffBase):
         opened = self._verify(sid).json()['session']
         self.assertEqual([m['name'] for m in opened['meds']], ['Atorvastatin', 'Lisinopril'])
         self.assertEqual(opened['context']['has_meds_list'], True)
-        self.assertEqual(opened['context']['minicog'], False)
-        self.assertEqual(opened['minicog_words'], [])
+        self.assertEqual(opened['context']['minicog'], True)
+        self.assertEqual(opened['minicog_words'], ['banana', 'sunrise', 'chair'])
+
+    def test_the_memory_topic_can_be_switched_off(self):
+        with override_settings(CHECK_IN_MINICOG_ENABLED=False):
+            sid = self._awv(client_uuid='awv-off')
+            opened = self._verify(sid).json()['session']
+            self.assertEqual((opened['context']['minicog'], opened['minicog_words']), (False, []))
 
     def test_submitting_files_the_form_and_writes_coded_results(self):
         sid = self._awv()

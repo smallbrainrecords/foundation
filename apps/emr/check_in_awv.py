@@ -13,9 +13,9 @@ Questionnaire" and the instruments named in the plan. Owner rulings,
     `CheckInAwvFormTests.test_every_annual_question_is_carried_unchanged`).
   * **The iPad gives the Mini-Cog**: speaks one of the published word lists,
     checks the repeat, takes the clock drawing, asks for the words back. The
-    physician scores the clock and confirms the recall. **Shown only while
-    `CHECK_IN_MINICOG_ENABLED` is on** (context `minicog`): the author's
-    permission for giving it on a tablet was asked for and not yet given.
+    physician scores the clock and confirms the recall. Dr. Borson's letter
+    gives permission for giving it this way (owner, 2026-11-26). Shown while
+    `CHECK_IN_MINICOG_ENABLED` is on, the default (context `minicog`).
   * **"What matters most"**: open question first, then up to three choices
     (Patient Priorities Care values, IHI Age-Friendly "What Matters").
   * Code status is not asked; the stretching question sits with the falls
@@ -44,6 +44,19 @@ def _annual(key, **changes):
             found.update(changes)
             return found
     raise KeyError(key)
+
+
+_MOOD_STEM = 'Over the last 2 weeks, how often have you been bothered by any of the following problems?'
+_STATEMENT_STEM = 'Please answer "Yes" or "No" for each statement.'
+
+
+def _lead(field, text):
+    """The topic's lead-in again on a question it belongs to: one question a
+    screen, "Feeling tired" means nothing without "Over the last 2 weeks".
+    Display only; the iPad shows it under the topic title."""
+    field = dict(field)
+    field['lead_in'] = text
+    return field
 
 
 def _yes_no_scored(key, label, points, **extra):
@@ -219,9 +232,10 @@ AWV = {
         },
         {
             'title': 'Getting around',
-            'intro': 'Please answer "Yes" or "No" for each statement.',
+            'intro': _STATEMENT_STEM,
             'fields': [
-                _yes_no_scored(k, label, points, **({'code': LOINC('52552-7')} if k == 'steadi_1' else {}))
+                _lead(_yes_no_scored(k, label, points, **({'code': LOINC('52552-7')} if k == 'steadi_1' else {})),
+                      _STATEMENT_STEM)
                 for k, label, points in _STEADI
             ] + [
                 {'key': 'stretching_days', 'type': 'number', 'required': False, 'min': 0, 'max': 7,
@@ -247,15 +261,17 @@ AWV = {
         },
         {
             'title': 'Your mood',
-            'intro': 'Over the last 2 weeks, how often have you been bothered by any of the following problems?',
-            'fields': [_item(k, l) for k, l in _PHQ9_ITEMS[:2]] + [
-                _item(k, l, show_if={'score': 'phq2', 'at_least': 3}) for k, l in _PHQ9_ITEMS[2:8]
+            'intro': _MOOD_STEM,
+            'fields': [_lead(_item(k, l), _MOOD_STEM) for k, l in _PHQ9_ITEMS[:2]] + [
+                _lead(_item(k, l, show_if={'score': 'phq2', 'at_least': 3}), _MOOD_STEM)
+                for k, l in _PHQ9_ITEMS[2:8]
             ] + [
-                _item('phq9_9', _PHQ9_ITEMS[8][1], code=LOINC('44260-8'),
-                      show_if={'score': 'phq2', 'at_least': 3},
-                      urgent_if={'any_of': _FREQUENCY[1:]},
-                      urgent_label='PHQ-9 item 9: thoughts of being better off dead or of self-harm — '
-                                   'speak with the patient before they leave'),
+                _lead(_item('phq9_9', _PHQ9_ITEMS[8][1], code=LOINC('44260-8'),
+                            show_if={'score': 'phq2', 'at_least': 3},
+                            urgent_if={'any_of': _FREQUENCY[1:]},
+                            urgent_label='PHQ-9 item 9: thoughts of being better off dead or of self-harm — '
+                                         'speak with the patient before they leave'),
+                      _MOOD_STEM),
                 {'key': 'lonely_companionship', 'type': 'choice', 'required': False,
                  'label': 'How often do you feel that you lack companionship?',
                  'options': list(_LONELY), 'scores': [1, 2, 3]},

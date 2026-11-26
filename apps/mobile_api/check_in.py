@@ -104,9 +104,10 @@ FOLLOW_UP_CHOICES = ('referral', 'counselling', 'medicine', 'education', 'rechec
 
 
 def minicog_enabled():
-    """The AWV's memory topic (the iPad gives the Mini-Cog). Off until the
-    author's permission for giving it on a tablet arrives."""
-    return bool(getattr(settings, 'CHECK_IN_MINICOG_ENABLED', False))
+    """The AWV's memory topic (the iPad gives the Mini-Cog). On by default
+    since the author's written permission for giving it on a tablet arrived
+    (owner, 2026-11-26); `CHECK_IN_MINICOG_ENABLED=false` switches it off."""
+    return bool(getattr(settings, 'CHECK_IN_MINICOG_ENABLED', True))
 
 
 def awv_enabled():
