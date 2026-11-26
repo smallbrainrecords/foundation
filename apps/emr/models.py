@@ -2227,6 +2227,10 @@ class CheckInDevice(models.Model):
     paired_at = models.DateTimeField(null=True, blank=True)
     last_seen_at = models.DateTimeField(null=True, blank=True)
     revoked_at = models.DateTimeField(null=True, blank=True)
+    # The Small Brain Check-In build this iPad last reported in its
+    # User-Agent (2026-11-26): a form or a several-form send that needs a
+    # newer app is refused rather than shown as text boxes.
+    app_build = models.PositiveIntegerField(null=True, blank=True)
 
 
 class CheckInSession(models.Model):
@@ -2272,9 +2276,54 @@ class CheckInSession(models.Model):
     applied = models.TextField(default='[]')
     client_uuid = models.CharField(max_length=64, unique=True)
     submit_client_uuid = models.CharField(max_length=64, null=True, blank=True, unique=True)
+    # Several forms handed over at once (2026-11-26): every session of one
+    # send carries the send's client_uuid; they open one after another, in
+    # creation order, after one date-of-birth check.
+    batch = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    # What the Mac sends with the form and the iPad receives only after the
+    # date-of-birth check, plus what the iPad uploads while filling it in
+    # (2026-11-26): {"context": {...}, "meds": [...], "minicog_list": n,
+    # "drawings": {field: {...}}, "draft_at": iso}. JSON.
+    kiosk_data = models.TextField(default='{}')
 
     class Meta:
         indexes = [models.Index(fields=['patient', 'created_at'], name='emr_checkin_patient_at')]
+
+
+class CheckInResult(models.Model):
+    """One coded result from a check-in form (2026-11-26, SBR1
+    PLAN_MEDICARE_AWV_QUESTIONNAIRE_2026-11.md): a score (PHQ-9 total,
+    AUDIT-C, STEADI), a screen with its finding (CMS2's depression screening
+    assessment, positive or negative), a coded answer (tobacco status,
+    advance directive), or something staff enter on review (the Mini-Cog's
+    clock and words, a follow-up plan).
+
+    **The table the quality feed will send to OpenEMR**; nothing sends it
+    yet. Rows are never edited: a correction is a new row, and the old one
+    points at it (`superseded_by`). `entered_by` is null for what the
+    patient (or `respondent`) answered on the iPad, and the staff member for
+    review entries. `effective_at` is when it happened (the form's submit
+    time), which is what a measure's look-back counts.
+
+    Written only by `apps.mobile_api.check_in`.
+    """
+    session = models.ForeignKey(CheckInSession, related_name='results', on_delete=models.CASCADE)
+    patient = models.ForeignKey(User, related_name='check_in_results', on_delete=models.CASCADE)
+    key = models.CharField(max_length=60)
+    code_system = models.CharField(max_length=20, blank=True)
+    code = models.CharField(max_length=40, blank=True)
+    value = models.CharField(max_length=255, blank=True)
+    value_system = models.CharField(max_length=20, blank=True)
+    value_code = models.CharField(max_length=40, blank=True)
+    unit = models.CharField(max_length=40, blank=True)
+    effective_at = models.DateTimeField()
+    respondent = models.CharField(max_length=20, default='patient')
+    entered_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+    superseded_by = models.ForeignKey('self', null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+
+    class Meta:
+        indexes = [models.Index(fields=['patient', 'key', 'effective_at'], name='emr_checkinres_pat_key')]
 
 
 class OfficeDocument(models.Model):

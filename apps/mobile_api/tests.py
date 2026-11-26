@@ -39,7 +39,7 @@ from emr.models import (
     ObservationValueAudit,
     EncounterTranscriptTiming,
     TodoSuggestionStat,
-    CheckInDevice, CheckInSession, PortraitHistory,
+    CheckInDevice, CheckInResult, CheckInSession, PortraitHistory,
     TodoProblem,
     ProblemLabel,
     MyStoryTab, MyStoryTextComponent, MyStoryTextComponentEntry,
@@ -3601,6 +3601,7 @@ class StampCoverageSweepTests(TestCase):
         'mobile_fax_review_pages': 'FaxReviewStampTests',
         'kiosk_submit': 'CheckInStampTests',
         'mobile_check_in_apply': 'CheckInStampTests',
+        'mobile_check_in_results': 'CheckInAwvReviewTests',
         'mobile_user_portrait_upload': 'UserPortraitUploadTests',
         'mobile_office_move_in': 'OfficeMoveInTests',
         'mobile_office_to_chart': 'OfficeToChartTests',
@@ -3651,6 +3652,8 @@ class StampCoverageSweepTests(TestCase):
         'kiosk_verify': 'check-in session state; nothing reaches the chart until submit (which stamps)',
         'kiosk_photo': 'held on the check-in session; reaches the chart only through apply (which stamps)',
         'kiosk_abandon': 'check-in session state, nothing filed',
+        'kiosk_draft': 'answers so far, held on the check-in session; nothing reaches the chart until submit (which stamps)',
+        'kiosk_drawing': 'a drawing held on the check-in session; filed with the form at submit (which stamps)',
         'mobile_check_in_devices': 'check-in iPad list, not chart data',
         'mobile_check_in_device_pairing_code': 'check-in iPad pairing, not chart data',
         'mobile_check_in_device_remove': 'check-in iPad state, not chart data',
@@ -3696,6 +3699,7 @@ class StampCoverageSweepTests(TestCase):
         'kiosk_current',
         'mobile_check_in_sessions',
         'mobile_check_in_photo',
+        'mobile_check_in_drawing',
         'mobile_portrait_file',
         'mobile_offline_charts',
         'mobile_offline_files',
@@ -10558,7 +10562,7 @@ class CheckInDeviceTests(_CheckInBase):
         data = self.client.get('/api/checkin/devices').json()
         self.assertTrue(data['enabled'])
         self.assertEqual([(d['name'], d['state']) for d in data['devices']], [('Front desk iPad', 'paired')])
-        self.assertEqual([f['key'] for f in data['forms']], ['checkin', 'annual', 'phq9', 'gad7', 'photo'])
+        self.assertEqual([f['key'] for f in data['forms']], ['checkin', 'annual', 'awv', 'phq9', 'gad7', 'photo'])
 
     def test_a_code_works_once_and_a_wrong_or_late_code_does_not(self):
         self._login(self.team_nurse)
@@ -10967,7 +10971,8 @@ class CheckInScreeningTests(_CheckInBase):
         answers = self._answers('phq9', 9, 'More than half the days', phq9_9='Not at all',
                                 phq9_difficulty='Very difficult')
         sid, review = self._review('phq9', answers)
-        self.assertEqual(review['scores'], [{'name': 'PHQ-2', 'total': 4, 'band': 'positive'},
+        self.assertEqual([{k: x[k] for k in ('name', 'total', 'band')} for x in review['scores']],
+                         [{'name': 'PHQ-2', 'total': 4, 'band': 'positive'},
                                             {'name': 'PHQ-9', 'total': 16, 'band': 'moderately severe'}])
         self.assertEqual(review['urgent'], [])
         self.assertIn('PHQ-9 depression score 16 (moderately severe)', review['flags'])
@@ -10985,7 +10990,8 @@ class CheckInScreeningTests(_CheckInBase):
 
     def test_gad7_is_scored(self):
         _, review = self._review('gad7', self._answers('gad7', 7, 'Nearly every day'))
-        self.assertEqual(review['scores'], [{'name': 'GAD-7', 'total': 21, 'band': 'severe'}])
+        self.assertEqual([{k: x[k] for k in ('name', 'total', 'band')} for x in review['scores']],
+                         [{'name': 'GAD-7', 'total': 21, 'band': 'severe'}])
         self.assertIn('GAD-7 anxiety score 21 (severe)', review['flags'])
 
 
@@ -11023,6 +11029,446 @@ class CheckInSwitchTests(_CheckInBase):
             self.assertEqual(self._send().status_code, 503)
             self.assertEqual(self._kiosk_get('/api/checkin/kiosk/current').status_code, 503)
             self.assertEqual(self._verify(sid).status_code, 503)
+
+
+class CheckInFormEngineTests(TestCase):
+    """The form definitions and the rules the iPad and the server share
+    (2026-11-26): which questions show, how answers are cleaned and scored,
+    and the coded results a form yields."""
+
+    def _forms(self):
+        from emr import check_in_forms
+        return check_in_forms
+
+    def test_every_form_is_well_formed(self):
+        forms = self._forms()
+        for key in forms.FORM_ORDER:
+            self.assertEqual(forms.validate_form(forms.form(key)), [], key)
+
+    def test_a_rule_naming_a_later_question_is_refused(self):
+        forms = self._forms()
+        bad = {'pages': [{'title': 'x', 'fields': [
+            {'key': 'a', 'type': 'yesno', 'label': 'A', 'show_if': {'key': 'b', 'equals': True}},
+            {'key': 'b', 'type': 'yesno', 'label': 'B'}]}]}
+        self.assertTrue(forms.validate_form(bad))
+
+    def test_every_annual_question_is_carried_unchanged(self):
+        """The AWV counts as the PCMH yearly update (owner, 2026-11-25), so
+        every yearly-update question is in it, same key and wording."""
+        forms = self._forms()
+        display_only = {'show_if', 'patient_only', 'flag_if_hidden', 'flag_if_hidden_label', 'code'}
+        awv = {f['key']: f for f in forms.fields(forms.form('awv'))}
+        for field in forms.fields(forms.form('annual')):
+            self.assertIn(field['key'], awv)
+            carried = {k: v for k, v in awv[field['key']].items() if k not in display_only}
+            original = {k: v for k, v in field.items() if k not in display_only}
+            self.assertEqual(carried, original, field['key'])
+
+    def test_rules(self):
+        forms = self._forms()
+        holds = forms.rule_holds
+        self.assertTrue(holds({'key': 'a', 'not_equals': 'x'}, {'a': 'y'}))
+        self.assertFalse(holds({'key': 'a', 'not_equals': 'x'}, {}))
+        self.assertTrue(holds({'key': 'a', 'any_of': ['p', 'q']}, {'a': ['z', 'q']}))
+        self.assertTrue(holds({'key': 'n', 'at_least': 1}, {'n': 2}))
+        self.assertFalse(holds({'key': 'n', 'at_least': 1}, {'n': True}))
+        self.assertTrue(holds({'key': 'ctx.minicog', 'equals': True}, {}, {'minicog': True}))
+        self.assertTrue(holds({'all': [{'key': 'a', 'equals': 1}, {'not': {'key': 'b', 'equals': 2}}]}, {'a': 1, 'b': 3}))
+
+    def test_the_rest_of_the_phq9_shows_only_after_a_positive_phq2(self):
+        forms = self._forms()
+        awv = forms.form('awv')
+        shown, _ = forms.visible(awv, {'phq9_1': 'Several days', 'phq9_2': 'Several days'})
+        self.assertNotIn('phq9_3', shown)
+        shown, _ = forms.visible(awv, {'phq9_1': 'More than half the days', 'phq9_2': 'Several days'})
+        self.assertIn('phq9_9', shown)
+
+    def test_someone_else_answering_skips_the_patient_only_questions(self):
+        forms = self._forms()
+        awv = forms.form('awv')
+        ctx = {'minicog': True}
+        shown, _ = forms.visible(awv, {'respondent': 'A family member'}, ctx)
+        self.assertNotIn('safety', shown)
+        self.assertNotIn('minicog_clock', shown)
+        self.assertIn('informant_memory', shown)
+        shown, _ = forms.visible(awv, {'respondent': 'Me, the patient'}, ctx)
+        self.assertIn('safety', shown)
+        self.assertIn('minicog_clock', shown)
+        self.assertNotIn('informant_memory', shown)
+
+    def test_a_helper_present_hides_the_safety_questions_and_asks_the_nurse(self):
+        forms = self._forms()
+        awv = forms.form('awv')
+        answers = {'respondent': 'Me, the patient', 'home_helper': True}
+        shown, _ = forms.visible(awv, answers)
+        self.assertNotIn('safety', shown)
+        self.assertNotIn('elder_harm', shown)
+        self.assertIn('Ask about safety at home privately (someone was helping answer)', forms.flags(awv, answers))
+
+    def test_the_memory_topic_is_off_unless_switched_on(self):
+        forms = self._forms()
+        shown, _ = forms.visible(forms.form('awv'), {'respondent': 'Me, the patient'}, {'minicog': False})
+        self.assertNotIn('minicog_recall', shown)
+
+    def test_audit_c_counts_never_as_zero_and_uses_the_threshold_for_sex(self):
+        forms = self._forms()
+        awv = forms.form('awv')
+        never = {k: v for k, v in forms.scores(awv, {'auditc_1': 'Never'})[0].items()}
+        self.assertEqual((never['key'], never['total'], never['flagged']), ('auditc', 0, False))
+        three = {'auditc_1': '2-3 times a week', 'auditc_2': '1 or 2', 'auditc_3': 'Never'}
+        women = [x for x in forms.scores(awv, three, {'sex': 'female'}) if x['key'] == 'auditc'][0]
+        men = [x for x in forms.scores(awv, three, {'sex': 'male'}) if x['key'] == 'auditc'][0]
+        self.assertTrue(women['flagged'])
+        self.assertFalse(men['flagged'])
+
+    def test_results_carry_the_depression_screen_as_cms2_counts_it(self):
+        forms = self._forms()
+        awv = forms.form('awv')
+        rows = {r['key']: r for r in forms.results(awv, {'phq9_1': 'Not at all', 'phq9_2': 'Several days'})}
+        self.assertEqual((rows['phq2']['code'], rows['phq2']['value']), ('55758-7', '1'))
+        screen = rows['depression_screen']
+        self.assertEqual((screen['code'], screen['value'], screen['value_code']),
+                         ('73832-8', 'negative', '428171000124102'))
+        positive = {r['key']: r for r in forms.results(forms.form('phq9'), {
+            'phq9_%d' % i: 'More than half the days' for i in range(1, 10)})}
+        self.assertEqual((positive['phq9']['value'], positive['depression_screen']['value_code']),
+                         ('18', '428181000124104'))
+
+    def test_new_answer_types_are_checked(self):
+        forms = self._forms()
+        awv = forms.form('awv')
+        with self.assertRaises(forms.AnswerError):
+            forms.clean_answers(awv, {'exercise_days': 8}, partial=True)
+        with self.assertRaises(forms.AnswerError):
+            forms.clean_answers(awv, {'exercise_days': 2.5}, partial=True)
+        with self.assertRaises(forms.AnswerError):
+            matters = [f for f in forms.fields(awv) if f['key'] == 'matters_most'][0]
+            forms.clean_answers(awv, {'matters_most': matters['options'][:4]}, partial=True)
+        prefill = {'meds': [{'id': '7', 'name': 'Atorvastatin', 'dose': '20 mg'}]}
+        ctx = {'has_meds_list': True}
+        with self.assertRaises(forms.AnswerError):
+            forms.clean_answers(awv, {'med_review': {'items': [{'id': '8', 'status': 'taking'}]}}, ctx, prefill,
+                                partial=True)
+        kept = forms.clean_answers(awv, {'med_review': {'items': [{'id': '7', 'status': 'stopped', 'note': 'ached'}],
+                                                        'added': [{'name': 'Fish oil'}]}}, ctx, prefill, partial=True)
+        field = [f for f in forms.fields(awv) if f['key'] == 'med_review'][0]
+        self.assertEqual(forms.answer_text(field, kept['med_review'], prefill),
+                         'Atorvastatin 20 mg — Stopped (ached)\nNot on our list: Fish oil')
+
+    def test_recalled_words_allow_plurals_and_one_slip(self):
+        forms = self._forms()
+        words = forms.MINICOG_WORD_LISTS[1]
+        self.assertEqual(forms.recalled_words('Bananas, a sunrse and... a table', words), ['banana', 'sunrise'])
+        self.assertEqual(forms.recalled_words('', words), [])
+
+
+class _HandOffBase(_CheckInBase):
+
+    def setUp(self):
+        super().setUp()
+        CheckInDevice.objects.filter(pk=self.device_id).update(app_build=92)
+
+    def _send_many(self, keys, client_uuid='hand-off-1', **extra):
+        self._login(extra.pop('sender', self.team_nurse))
+        body = {'device_id': self.device_id, 'form_keys': keys, 'client_uuid': client_uuid}
+        body.update(extra)
+        return self._post('/api/patient/%d/checkin' % self.patient.id, body)
+
+    def _sent_ids(self, keys, **extra):
+        response = self._send_many(keys, **extra)
+        self.assertEqual(response.status_code, 200, response.content)
+        return [x['id'] for x in response.json()['sessions']]
+
+
+class CheckInHandOffTests(_HandOffBase):
+    """Several forms handed over at once (owner, 2026-11-25)."""
+
+    def test_forms_open_in_the_servers_order_after_one_date_of_birth(self):
+        ids = self._sent_ids(['gad7', 'checkin'])
+        self.assertEqual(list(CheckInSession.objects.filter(pk__in=ids).order_by('id')
+                              .values_list('form_key', flat=True)), ['checkin', 'gad7'])
+        current = self._kiosk_get('/api/checkin/kiosk/current').json()['session']
+        self.assertEqual(current['id'], ids[0])
+        opened = self._verify(ids[0]).json()['session']
+        self.assertEqual(opened['batch'], {'index': 1, 'count': 2, 'next_title': 'Anxiety screening (GAD-7)',
+                                           'next_minutes': None})
+        self.assertEqual(self._submit(ids[0]).status_code, 200)
+        second = self._kiosk_get('/api/checkin/kiosk/current').json()['session']
+        self.assertEqual((second['id'], second['status']), (ids[1], 'verified'))
+        self.assertEqual(second['form']['key'], 'gad7')
+        self.assertEqual(second['batch']['index'], 2)
+
+    def test_a_queued_form_cannot_be_verified_and_does_not_expire_while_it_waits(self):
+        ids = self._sent_ids(['checkin', 'gad7'])
+        self.assertEqual(self._verify(ids[1]).status_code, 409)
+        self._verify(ids[0])
+        CheckInSession.objects.filter(pk__in=ids).update(created_at=timezone.now() - datetime.timedelta(minutes=45))
+        self.assertEqual(self._kiosk_get('/api/checkin/kiosk/current').json()['session']['id'], ids[0])
+        self.assertEqual(CheckInSession.objects.get(pk=ids[1]).status, 'waiting')
+        self._submit(ids[0])
+        self.assertEqual(CheckInSession.objects.get(pk=ids[1]).status, 'verified')
+
+    def test_locking_abandoning_or_taking_back_ends_the_rest(self):
+        ids = self._sent_ids(['checkin', 'gad7'])
+        for _ in range(3):
+            self._verify(ids[0], '1900-01-01')
+        self.assertEqual(CheckInSession.objects.get(pk=ids[1]).status, 'locked')
+        ids = self._sent_ids(['checkin', 'gad7'], client_uuid='hand-off-2')
+        self._verify(ids[0])
+        self._kiosk_post('/api/checkin/kiosk/session/%d/abandon' % ids[0])
+        self.assertEqual(CheckInSession.objects.get(pk=ids[1]).status, 'abandoned')
+        ids = self._sent_ids(['checkin', 'gad7'], client_uuid='hand-off-3')
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/cancel' % ids[0])
+        self.assertEqual(CheckInSession.objects.get(pk=ids[1]).status, 'cancelled')
+
+    def test_a_stopped_hand_off_keeps_what_was_filed(self):
+        ids = self._sent_ids(['checkin', 'gad7'])
+        self._verify(ids[0])
+        self._submit(ids[0])
+        self._kiosk_post('/api/checkin/kiosk/session/%d/abandon' % ids[1])
+        first = CheckInSession.objects.get(pk=ids[0])
+        self.assertEqual(first.status, 'submitted')
+        self.assertIsNotNone(first.document_id)
+        self.assertEqual(CheckInSession.objects.get(pk=ids[1]).status, 'abandoned')
+
+    def test_a_retried_send_makes_nothing_new(self):
+        one = self._sent_ids(['checkin', 'gad7'])
+        two = self._sent_ids(['checkin', 'gad7'])
+        self.assertEqual(one, two)
+        self.assertEqual(CheckInSession.objects.count(), 2)
+
+    def test_refused_combinations(self):
+        cases = [
+            (['checkin', 'checkin'], 'repeated_form'),
+            (['checkin', 'nope'], 'unknown_form'),
+            (['checkin', 'annual', 'phq9', 'gad7', 'photo', 'awv'], 'too_many_forms'),
+            (['awv', 'phq9'], 'form_included'),
+        ]
+        for n, (keys, error) in enumerate(cases):
+            response = self._send_many(keys, client_uuid='refused-%d' % n)
+            self.assertEqual((response.status_code, response.json()['error']), (400, error), keys)
+        self.assertEqual(CheckInSession.objects.count(), 0)
+
+    def test_an_old_ipad_is_refused_several_forms_and_the_wellness_form(self):
+        CheckInDevice.objects.filter(pk=self.device_id).update(app_build=88)
+        response = self._send_many(['checkin', 'gad7'])
+        self.assertEqual((response.status_code, response.json()['error'], response.json()['min_app_build']),
+                         (409, 'update_ipad', 92))
+        response = self._send_many(['awv'], client_uuid='awv-only')
+        self.assertEqual(response.json()['error'], 'update_ipad')
+        # One plain form still goes to an old iPad.
+        self.assertEqual(self._send().status_code, 200)
+
+    def test_the_ipad_reports_its_build_in_its_user_agent(self):
+        CheckInDevice.objects.filter(pk=self.device_id).update(app_build=None)
+        self.kiosk.get('/api/checkin/kiosk/current', HTTP_USER_AGENT='SBRCheckIn/93 CFNetwork/1.0 Darwin/27.0',
+                       **self._auth())
+        self.assertEqual(CheckInDevice.objects.get(pk=self.device_id).app_build, 93)
+        self._login(self.team_nurse)
+        listed = self.client.get('/api/checkin/devices').json()
+        self.assertEqual(listed['devices'][0]['app_build'], 93)
+        self.assertEqual(listed['multi_form_min_app_build'], 92)
+
+
+class CheckInAwvTests(_HandOffBase):
+    """The Medicare wellness questionnaire end to end."""
+
+    MEDS = [{'id': 'oe-1', 'name': 'Atorvastatin', 'dose': '20 mg', 'directions': 'nightly'},
+            {'id': 'oe-2', 'name': 'Lisinopril', 'dose': '10 mg', 'directions': 'daily'}]
+
+    def _awv(self, **extra):
+        extra.setdefault('meds', self.MEDS)
+        extra.setdefault('medicare', True)
+        return self._sent_ids(['awv'], client_uuid=extra.pop('client_uuid', 'awv-1'), **extra)[0]
+
+    ANSWERS = {
+        'respondent': 'Me, the patient', 'partnership': True, 'general_health': 'Good',
+        'med_review': {'items': [{'id': 'oe-1', 'status': 'stopped', 'note': 'muscle aches'},
+                                 {'id': 'oe-2', 'status': 'taking'}]},
+        'phq9_1': 'Not at all', 'phq9_2': 'Not at all',
+        'steadi_1': 'Yes', 'steadi_3': 'Yes', 'steadi_5': 'Yes',
+        'tobacco': 'I used to, but I quit', 'auditc_1': 'Never',
+        'what_matters': 'Gardening with my grandchildren',
+    }
+    STEADI_ALL = {'steadi_%d' % i: 'No' for i in range(1, 13)}
+
+    def test_the_medicine_list_reaches_the_ipad_only_after_the_date_of_birth(self):
+        sid = self._awv()
+        before = self._kiosk_get('/api/checkin/kiosk/current')
+        self.assertNotIn(b'Atorvastatin', before.content)
+        opened = self._verify(sid).json()['session']
+        self.assertEqual([m['name'] for m in opened['meds']], ['Atorvastatin', 'Lisinopril'])
+        self.assertEqual(opened['context']['has_meds_list'], True)
+        self.assertEqual(opened['context']['minicog'], False)
+        self.assertEqual(opened['minicog_words'], [])
+
+    def test_submitting_files_the_form_and_writes_coded_results(self):
+        sid = self._awv()
+        self._verify(sid)
+        answers = dict(self.STEADI_ALL, **self.ANSWERS)
+        response = self._submit(sid, answers=answers)
+        self.assertEqual(response.status_code, 200, response.content)
+        session = CheckInSession.objects.get(pk=sid)
+        rows = {r.key: r for r in CheckInResult.objects.filter(session=session)}
+        self.assertEqual(rows['steadi'].value, '4')
+        self.assertEqual(rows['depression_screen'].value_code, '428171000124102')
+        self.assertEqual((rows['tobacco'].code, rows['tobacco'].value), ('72166-2', 'I used to, but I quit'))
+        self.assertEqual(rows['auditc'].value, '0')
+        self.assertEqual(rows['what_matters'].code, '81363-4')
+        self.assertTrue(all(r.respondent == 'patient' and r.entered_by_id is None for r in rows.values()))
+        text = session.document.extracted_text
+        self.assertIn('Atorvastatin 20 mg — Stopped (muscle aches)', text)
+        self.assertIn('Fall risk (STEADI) 4 (at risk of falling)', text)
+        self._login(self.team_nurse)
+        review = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]
+        self.assertIn('Medicine list: 1 to go over', review['flags'])
+        self.assertEqual(review['respondent'], 'patient')
+
+    def test_a_family_member_answering_is_recorded_on_every_result(self):
+        sid = self._awv(meds=[])
+        self._verify(sid)
+        answers = {'respondent': 'A family member', 'respondent_name': 'Ann (daughter)', 'partnership': True,
+                   'phq9_1': 'Not at all', 'phq9_2': 'Not at all', 'safety': True}
+        self.assertEqual(self._submit(sid, answers=answers).status_code, 200)
+        session = CheckInSession.objects.get(pk=sid)
+        self.assertEqual(set(CheckInResult.objects.filter(session=session).values_list('respondent', flat=True)),
+                         {'family'})
+        self.assertNotIn('safety', json.loads(session.answers))
+        self.assertIn('Answered by Ann (daughter)', session.document.extracted_text)
+
+    def test_a_draft_is_kept_offered_back_and_extends_the_time(self):
+        sid = self._awv()
+        self._verify(sid)
+        saved = self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid,
+                                 {'answers': {'respondent': 'Me, the patient', 'general_health': 'Fair'}})
+        self.assertEqual(saved.status_code, 200, saved.content)
+        CheckInSession.objects.filter(pk=sid).update(verified_at=timezone.now() - datetime.timedelta(minutes=70))
+        current = self._kiosk_get('/api/checkin/kiosk/current').json()['session']
+        self.assertEqual(current['draft'], {'respondent': 'Me, the patient', 'general_health': 'Fair'})
+        bad = self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid, {'answers': {'nope': 1}})
+        self.assertEqual(bad.status_code, 400)
+
+    def _draw(self, sid, field='minicog_clock'):
+        from PIL import Image
+        image = Image.new('RGBA', (60, 60), (0, 0, 0, 0))
+        out = io.BytesIO()
+        image.save(out, format='PNG')
+        return self.kiosk.post('/api/checkin/kiosk/session/%d/drawing/%s' % (sid, field), data={
+            'image': SimpleUploadedFile('clock.png', out.getvalue(), content_type='image/png'),
+            'strokes': json.dumps([{'t': 0, 'points': [[1, 2], [3, 4]]}]), 'duration_ms': '48000',
+            'pause_count': '2'}, **self._auth())
+
+    def test_the_mini_cog_with_the_switch_on(self):
+        with override_settings(CHECK_IN_MINICOG_ENABLED=True):
+            sid = self._awv()
+            opened = self._verify(sid).json()['session']
+            self.assertEqual(opened['minicog_words'], ['banana', 'sunrise', 'chair'])
+            drawn = self._draw(sid)
+            self.assertEqual(drawn.status_code, 200, drawn.content)
+            ref = drawn.json()['ref']
+            answers = dict(self.ANSWERS, minicog_register={'tries': 1, 'repeated': True, 'shown': False},
+                           minicog_clock=ref, minicog_recall='banana and chair')
+            self.assertEqual(self._submit(sid, answers=dict(answers, minicog_clock='x' * 16)).status_code, 400)
+            self.assertEqual(self._submit(sid, answers=answers, client_uuid='sub-2').status_code, 200)
+            self._login(self.team_nurse)
+            review = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]
+            self.assertEqual(review['minicog']['suggested_words'], 2)
+            self.assertEqual(review['minicog']['clock_seconds'], 48)
+            picture = self.client.get('/api/checkin/session/%d/drawing/minicog_clock' % sid)
+            self.assertEqual(picture.status_code, 200)
+            self._login(self.stranger_nurse)
+            self.assertEqual(self.client.get('/api/checkin/session/%d/drawing/minicog_clock' % sid).status_code, 404)
+            # The next AWV for this patient uses a different list.
+            nxt = self._awv(client_uuid='awv-2')
+            self.assertEqual(json.loads(CheckInSession.objects.get(pk=nxt).kiosk_data)['minicog_list'], 2)
+
+    def test_without_a_medicine_list_the_yes_no_question_is_asked(self):
+        sid = self._awv(meds=[])
+        self._verify(sid)
+        answers = dict(self.ANSWERS)
+        answers.pop('med_review')
+        answers['meds_changed'] = True
+        answers['meds_changes'] = 'Started metformin'
+        self.assertEqual(self._submit(sid, answers=answers).status_code, 200)
+        self.assertIn('Started metformin', CheckInSession.objects.get(pk=sid).document.extracted_text)
+
+    def test_another_ipad_cannot_save_or_draw_on_this_form(self):
+        sid = self._awv()
+        self._verify(sid)
+        _, other = self._pair('Other iPad')
+        draft = self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid, {'answers': {}}, token=other)
+        self.assertEqual(draft.status_code, 404)
+        drawn = self.kiosk.post('/api/checkin/kiosk/session/%d/drawing/minicog_clock' % sid,
+                                data={'image': SimpleUploadedFile('c.jpg', _jpeg(), content_type='image/jpeg')},
+                                **self._auth(other))
+        self.assertEqual(drawn.status_code, 404)
+        self.assertEqual(self.kiosk.post('/api/checkin/kiosk/session/%d/draft' % sid).status_code, 401)
+
+    def test_switched_off_the_form_is_not_offered(self):
+        with override_settings(AWV_FORM_ENABLED=False):
+            self._login(self.team_nurse)
+            keys = [f['key'] for f in self.client.get('/api/checkin/devices').json()['forms']]
+            self.assertNotIn('awv', keys)
+            self.assertEqual(self._send_many(['awv']).json()['error'], 'unknown_form')
+
+
+class CheckInAwvReviewTests(_HandOffBase):
+    """What the physician records on review, as coded results. Also the
+    dedicated stamp test `StampCoverageSweepTests.MANUAL_TOUCH` names for
+    `mobile_check_in_results`."""
+
+    def _submitted_awv(self):
+        with override_settings(CHECK_IN_MINICOG_ENABLED=True):
+            sid = self._sent_ids(['awv'], client_uuid='awv-r', medicare=True)[0]
+            self._verify(sid)
+            answers = {'respondent': 'Me, the patient', 'partnership': True,
+                       'phq9_1': 'Not at all', 'phq9_2': 'Not at all', 'minicog_recall': 'river'}
+            self.assertEqual(self._submit(sid, answers=answers).status_code, 200)
+        return sid
+
+    def _results(self, sid, results, user=None):
+        self._login(user or self.team_nurse)
+        return self._post('/api/checkin/session/%d/results' % sid, {'results': results})
+
+    def test_the_mini_cog_total_is_written_once_clock_and_words_are_in(self):
+        sid = self._submitted_awv()
+        before = self._stamp()
+        self.assertEqual(self._results(sid, {'minicog_clock': 2}).status_code, 200)
+        self.assertFalse(CheckInResult.objects.filter(session_id=sid, key='minicog').exists())
+        response = self._results(sid, {'minicog_words': 1, 'follow_up': {'cognition': 'recheck'}})
+        self.assertEqual(response.status_code, 200)
+        live = {r.key: r for r in CheckInResult.objects.filter(session_id=sid, superseded_by__isnull=True)}
+        self.assertEqual((live['minicog'].code, live['minicog'].value), ('72233-0', '3'))
+        self.assertEqual(live['minicog_list'].value, '1')
+        self.assertEqual(live['follow_up.cognition'].value, 'recheck')
+        self.assertEqual(live['minicog'].entered_by_id, self.team_nurse.id)
+        self.assertNotEqual(self._stamp(), before)
+
+    def test_a_correction_supersedes_the_earlier_entry(self):
+        sid = self._submitted_awv()
+        self._results(sid, {'minicog_clock': 2, 'minicog_words': 3})
+        self._results(sid, {'minicog_clock': 0})
+        live = {r.key: r for r in CheckInResult.objects.filter(session_id=sid, superseded_by__isnull=True)}
+        self.assertEqual((live['minicog_clock'].value, live['minicog'].value), ('0', '3'))
+        self.assertEqual(CheckInResult.objects.filter(session_id=sid, key='minicog').count(), 2)
+
+    def test_bad_entries_and_strangers_are_refused(self):
+        sid = self._submitted_awv()
+        self.assertEqual(self._results(sid, {'minicog_clock': 1}).json()['error'], 'bad_minicog_clock')
+        self.assertEqual(self._results(sid, {'follow_up': {'depression': 'pray'}}).json()['error'], 'bad_follow_up')
+        self.assertEqual(self._results(sid, {'minicog_clock': 2}, user=self.stranger_nurse).status_code, 404)
+
+    def test_apply_takes_results_too_and_refuses_bad_ones_before_changing_anything(self):
+        sid = self._submitted_awv()
+        self._login(self.team_nurse)
+        bad = self._post('/api/checkin/session/%d/apply' % sid, {'results': {'minicog_words': 9}})
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(CheckInSession.objects.get(pk=sid).status, 'submitted')
+        good = self._post('/api/checkin/session/%d/apply' % sid,
+                          {'results': {'follow_up': {'depression': 'none_needed'}}})
+        self.assertEqual(good.status_code, 200)
+        self.assertTrue(CheckInResult.objects.filter(session_id=sid, key='follow_up.depression').exists())
 
 
 class UserPortraitUploadTests(_RBACTestBase):

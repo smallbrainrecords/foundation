@@ -41,6 +41,8 @@ urlpatterns = [
     url(r'^checkin/kiosk/session/(?P<session_id>\d+)/photo$', check_in.kiosk_photo),
     url(r'^checkin/kiosk/session/(?P<session_id>\d+)/submit$', check_in.kiosk_submit),
     url(r'^checkin/kiosk/session/(?P<session_id>\d+)/abandon$', check_in.kiosk_abandon),
+    url(r'^checkin/kiosk/session/(?P<session_id>\d+)/draft$', check_in.kiosk_draft),
+    url(r'^checkin/kiosk/session/(?P<session_id>\d+)/drawing/(?P<field_key>[a-z0-9_]+)$', check_in.kiosk_drawing),
     url(r'^checkin/devices$', check_in.mobile_check_in_devices),
     url(r'^checkin/device/(?P<device_id>\d+)/pairing-code$', check_in.mobile_check_in_device_pairing_code),
     url(r'^checkin/device/(?P<device_id>\d+)/remove$', check_in.mobile_check_in_device_remove),
@@ -49,6 +51,8 @@ urlpatterns = [
     url(r'^checkin/session/(?P<session_id>\d+)/cancel$', check_in.mobile_check_in_cancel),
     url(r'^checkin/session/(?P<session_id>\d+)/photo$', check_in.mobile_check_in_photo),
     url(r'^checkin/session/(?P<session_id>\d+)/apply$', check_in.mobile_check_in_apply),
+    url(r'^checkin/session/(?P<session_id>\d+)/results$', check_in.mobile_check_in_results),
+    url(r'^checkin/session/(?P<session_id>\d+)/drawing/(?P<field_key>[a-z0-9_]+)$', check_in.mobile_check_in_drawing),
     # User profile self-update (mirrors macOS AuthService.updateUserProfile)
     # + signature upload (multipart, self-only).
     url(r'^user/(?P<user_id>\d+)/update/$', views.mobile_update_user),

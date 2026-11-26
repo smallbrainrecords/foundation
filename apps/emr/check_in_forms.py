@@ -55,9 +55,29 @@ import re
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 
-FIELD_TYPES = ('text', 'multiline', 'phone', 'email', 'choice', 'multichoice', 'yesno', 'date', 'agree')
+FIELD_TYPES = ('text', 'multiline', 'phone', 'email', 'choice', 'multichoice', 'yesno', 'date', 'agree',
+               'number', 'drawing', 'med_review', 'word_registration', 'word_recall')
 
 _DEFAULT_MAX = {'phone': 20, 'email': 254}
+
+
+def LOINC(code):
+    return {'system': 'LOINC', 'code': code}
+
+
+def SNOMED(code):
+    return {'system': 'SNOMEDCT', 'code': code}
+
+
+# How CMS2 (depression screening and follow-up, v16) counts a screen: the
+# assessment code with a positive or negative finding (2027 spec, read
+# 2026-11-25). The first block in `from` that has a total decides.
+DEPRESSION_SCREEN = {
+    'key': 'depression_screen', 'name': 'Depression screen',
+    'code': LOINC('73832-8'),
+    'from': [['phq9', 10], ['phq2', 3]],
+    'positive': SNOMED('428181000124104'), 'negative': SNOMED('428171000124102'),
+}
 
 FORMS = {
     'checkin': {
@@ -322,7 +342,7 @@ FORMS['phq9'] = {
         {'title': 'Over the last 2 weeks',
          'intro': 'How often have you been bothered by any of the following problems?',
          'fields': [_item(k, l) for k, l in _PHQ9_ITEMS[5:8]] + [
-             _item('phq9_9', _PHQ9_ITEMS[8][1],
+             _item('phq9_9', _PHQ9_ITEMS[8][1], code=LOINC('44260-8'),
                    urgent_if={'any_of': _FREQUENCY[1:]},
                    urgent_label='PHQ-9 item 9: thoughts of being better off dead or of self-harm — '
                                 'speak with the patient before they leave'),
@@ -336,12 +356,13 @@ FORMS['phq9'] = {
     'scoring': [
         {'key': 'phq2', 'name': 'PHQ-2', 'items': ['phq9_1', 'phq9_2'],
          'bands': [[0, 2, 'negative'], [3, 6, 'positive']],
-         'flag_at': 3, 'flag_label': 'PHQ-2 positive'},
+         'flag_at': 3, 'flag_label': 'PHQ-2 positive', 'code': LOINC('55758-7')},
         {'key': 'phq9', 'name': 'PHQ-9', 'items': [k for k, _ in _PHQ9_ITEMS],
          'bands': [[0, 4, 'minimal'], [5, 9, 'mild'], [10, 14, 'moderate'],
                    [15, 19, 'moderately severe'], [20, 27, 'severe']],
-         'flag_at': 10, 'flag_label': 'PHQ-9 depression score'},
+         'flag_at': 10, 'flag_label': 'PHQ-9 depression score', 'code': LOINC('44261-6')},
     ],
+    'screens': [DEPRESSION_SCREEN],
     'done': 'Thank you. Please hand the iPad back to the front desk.',
 }
 
@@ -375,12 +396,31 @@ FORMS['gad7'] = {
     'scoring': [
         {'key': 'gad7', 'name': 'GAD-7', 'items': [k for k, _ in _GAD7_ITEMS],
          'bands': [[0, 4, 'minimal'], [5, 9, 'mild'], [10, 14, 'moderate'], [15, 21, 'severe']],
-         'flag_at': 10, 'flag_label': 'GAD-7 anxiety score'},
+         'flag_at': 10, 'flag_label': 'GAD-7 anxiety score', 'code': LOINC('70274-6')},
     ],
     'done': 'Thank you. Please hand the iPad back to the front desk.',
 }
 
-FORM_ORDER = ('checkin', 'annual', 'phq9', 'gad7', 'photo')
+
+FORM_ORDER = ('checkin', 'annual', 'awv', 'phq9', 'gad7', 'photo')
+
+# The Mini-Cog's published word lists (standardized form v. 01.19.16). A
+# repeat test uses a different list; the version is recorded with the score.
+MINICOG_WORD_LISTS = {
+    1: ['banana', 'sunrise', 'chair'],
+    2: ['leader', 'season', 'table'],
+    3: ['village', 'kitchen', 'baby'],
+    4: ['river', 'nation', 'finger'],
+    5: ['captain', 'garden', 'picture'],
+    6: ['daughter', 'heaven', 'mountain'],
+}
+
+MED_STATUSES = {
+    'taking': 'Still taking',
+    'stopped': 'Stopped',
+    'not_sure': 'Not sure',
+    'question': 'Has a question',
+}
 
 
 def form(key):
@@ -392,20 +432,182 @@ def form(key):
 def summaries():
     return [{'key': k, 'title': FORMS[k]['title'], 'version': FORMS[k]['version'],
              'photo': FORMS[k]['photo'] is not None,
-             'questions': sum(len(p['fields']) for p in FORMS[k]['pages'])}
-            for k in FORM_ORDER]
+             'questions': sum(len(p['fields']) for p in FORMS[k]['pages']),
+             'minutes': FORMS[k].get('minutes'),
+             'includes': list(FORMS[k].get('includes', [])),
+             'suggests': list(FORMS[k].get('suggests', [])),
+             'min_app_build': FORMS[k].get('min_app_build'),
+             'medicare_only': bool(FORMS[k].get('medicare_only'))}
+            for k in FORM_ORDER if k in FORMS]
 
 
 def fields(definition):
     return [f for page in definition['pages'] for f in page['fields']]
 
 
-def _shown(field, answers):
-    rule = field.get('show_if')
+# ---------------------------------------------------------------------------
+# Which questions are shown
+# ---------------------------------------------------------------------------
+#
+# A rule (`show_if` on a field or a page):
+#   {"key": k, "equals": v}          the answer is v
+#   {"key": k, "not_equals": v}      answered, and not v
+#   {"key": k, "any_of": [..]}       the answer (or one of a multichoice) is in the list
+#   {"key": k, "at_least": n}        a number answer of at least n
+#   {"key": k, "answered": true}     anything answered
+#   {"score": s, "at_least": n}      the scoring block s is complete and at least n
+#   {"all": [rules]} / {"any": [rules]} / {"not": rule}
+# A key starting "ctx." reads the context the server adds after the date of
+# birth check (age, sex, first_awv, medicare, has_meds_list, minicog); the
+# patient never sees it. A rule may only name a question that comes before
+# it (`validate_form`), so the iPad and the server can both decide in one
+# pass, top to bottom, from the answers shown so far.
+#
+# `patient_only: true` on a page or field hides it when the form's
+# `respondent_key` answer is anything but `respondent_patient` (someone
+# else is answering for the patient). Unanswered counts as the patient.
+
+def _rule_value(key, answers, context):
+    if key.startswith('ctx.'):
+        return (context or {}).get(key[4:])
+    return answers.get(key)
+
+
+def _quick_total(block, answers, by_key):
+    total = 0
+    for key in block['items']:
+        if key not in answers:
+            return None
+        field = by_key[key]
+        total += field['scores'][field['options'].index(answers[key])]
+    return total
+
+
+def rule_holds(rule, answers, context=None, definition=None):
     if not rule:
         return True
-    return answers.get(rule['key']) == rule['equals']
+    if 'all' in rule:
+        return all(rule_holds(r, answers, context, definition) for r in rule['all'])
+    if 'any' in rule:
+        return any(rule_holds(r, answers, context, definition) for r in rule['any'])
+    if 'not' in rule:
+        return not rule_holds(rule['not'], answers, context, definition)
+    if 'score' in rule:
+        block = next((b for b in (definition or {}).get('scoring', []) if b['key'] == rule['score']), None)
+        if block is None:
+            return False
+        total = _quick_total(block, answers, {f['key']: f for f in fields(definition)})
+        return total is not None and total >= rule.get('at_least', 0)
+    value = _rule_value(rule['key'], answers, context)
+    if 'equals' in rule:
+        return value == rule['equals']
+    if 'not_equals' in rule:
+        return value is not None and value != rule['not_equals']
+    if 'any_of' in rule:
+        chosen = value if isinstance(value, list) else [value]
+        return any(v in rule['any_of'] for v in chosen)
+    if 'at_least' in rule:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= rule['at_least']
+    if 'answered' in rule:
+        return (value not in (None, '', [])) == bool(rule['answered'])
+    return False
 
+
+def _patient_ok(item, definition, answers):
+    if not item.get('patient_only'):
+        return True
+    key = definition.get('respondent_key')
+    if not key or key not in answers:
+        return True
+    return answers[key] == definition.get('respondent_patient')
+
+
+def visible(definition, answers, context=None):
+    """(keys of the shown questions, the answers to them), deciding top to
+    bottom from the answers shown so far."""
+    shown = []
+    kept = {}
+    for page in definition['pages']:
+        page_on = rule_holds(page.get('show_if'), kept, context, definition) and _patient_ok(page, definition, kept)
+        for field in page['fields']:
+            if not page_on:
+                continue
+            if not rule_holds(field.get('show_if'), kept, context, definition):
+                continue
+            if not _patient_ok(field, definition, kept):
+                continue
+            shown.append(field['key'])
+            if field['key'] in answers:
+                kept[field['key']] = answers[field['key']]
+    return shown, kept
+
+
+def _shown(field, answers, context=None, definition=None):
+    """Kept for the simple forms' callers: one field against the answers."""
+    if definition is not None:
+        return field['key'] in visible(definition, answers, context)[0]
+    return rule_holds(field.get('show_if'), answers, context)
+
+
+def validate_form(definition):
+    """Problems with a form's own definition, as strings (empty = fine)."""
+    problems = []
+    seen = set()
+    by_key = {}
+    scoring_keys = {b['key'] for b in definition.get('scoring', [])}
+
+    def check_rule(rule, where):
+        if not rule:
+            return
+        for combo in ('all', 'any'):
+            if combo in rule:
+                for r in rule[combo]:
+                    check_rule(r, where)
+                return
+        if 'not' in rule:
+            check_rule(rule['not'], where)
+            return
+        if 'score' in rule:
+            if rule['score'] not in scoring_keys:
+                problems.append('%s: unknown score %s' % (where, rule['score']))
+            return
+        key = rule.get('key', '')
+        if key.startswith('ctx.'):
+            return
+        if key not in seen:
+            problems.append('%s: show_if names %r, which is not an earlier question' % (where, key))
+
+    for page in definition['pages']:
+        check_rule(page.get('show_if'), 'page %s' % page.get('title'))
+        for field in page['fields']:
+            key = field['key']
+            if key in by_key:
+                problems.append('duplicate key %s' % key)
+            if field['type'] not in FIELD_TYPES:
+                problems.append('%s: unknown type %s' % (key, field['type']))
+            if field['type'] in ('choice', 'multichoice') and not field.get('options'):
+                problems.append('%s: no options' % key)
+            if 'scores' in field and len(field['scores']) != len(field.get('options', [])):
+                problems.append('%s: scores and options differ in length' % key)
+            check_rule(field.get('show_if'), key)
+            by_key[key] = field
+            seen.add(key)
+    for block in definition.get('scoring', []):
+        for item in block['items']:
+            if item not in by_key or 'scores' not in by_key[item]:
+                problems.append('scoring %s: %s is not a scored question' % (block['key'], item))
+    for screen in definition.get('screens', []):
+        for block_key, _ in screen['from']:
+            if block_key not in scoring_keys:
+                problems.append('screen %s: unknown score %s' % (screen['key'], block_key))
+    if definition.get('respondent_key') and definition['respondent_key'] not in by_key:
+        problems.append('respondent_key names no question')
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# Cleaning answers
+# ---------------------------------------------------------------------------
 
 def normalize_phone(raw):
     """"231-555-1234" from any way of typing a US number, else None."""
@@ -424,11 +626,11 @@ class AnswerError(ValueError):
         self.field = field
 
 
-def clean_answers(definition, raw):
+def clean_answers(definition, raw, context=None, prefill=None, partial=False):
     """The answers the server keeps: known fields only, each the right type,
     hidden ones dropped, phone and email normalized. Raises AnswerError
     (`not_an_object`, `unknown_field`, `bad_value`, `too_long`, `required`)
-    naming the field."""
+    naming the field. `partial` (a draft) skips the required check."""
     if not isinstance(raw, dict):
         raise AnswerError('not_an_object')
     by_key = {f['key']: f for f in fields(definition)}
@@ -440,32 +642,77 @@ def clean_answers(definition, raw):
     for key, field in by_key.items():
         if key not in raw or raw[key] is None:
             continue
-        value = _typed(field, raw[key])
-        if value is not None:
+        value = _typed(field, raw[key], prefill)
+        if value is not None and value != '' and value != []:
             typed[key] = value
 
-    cleaned = {}
-    for key, field in by_key.items():
-        if not _shown(field, typed):
-            continue
-        value = typed.get(key)
-        empty = value is None or value == '' or value == []
-        if empty:
-            if field.get('required'):
+    shown, kept = visible(definition, typed, context)
+    if not partial:
+        for key in shown:
+            if by_key[key].get('required') and key not in kept:
                 raise AnswerError('required', key)
-            continue
-        cleaned[key] = value
-    return cleaned
+    return kept
 
 
-def _typed(field, value):
+def _number(field, value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AnswerError('bad_value', field['key'])
+    if field.get('integer', True):
+        if value != int(value):
+            raise AnswerError('bad_value', field['key'])
+        value = int(value)
+    if 'min' in field and value < field['min']:
+        raise AnswerError('bad_value', field['key'])
+    if 'max' in field and value > field['max']:
+        raise AnswerError('bad_value', field['key'])
+    return value
+
+
+def _short_text(value, limit, key):
+    if not isinstance(value, str):
+        raise AnswerError('bad_value', key)
+    value = value.strip()
+    if len(value) > limit:
+        raise AnswerError('too_long', key)
+    return value
+
+
+def _med_review(field, value, prefill):
+    key = field['key']
+    if not isinstance(value, dict):
+        raise AnswerError('bad_value', key)
+    known = {str(m.get('id')) for m in (prefill or {}).get('meds', [])}
+    items = []
+    for item in value.get('items') or []:
+        if not isinstance(item, dict):
+            raise AnswerError('bad_value', key)
+        med_id = str(item.get('id', ''))
+        if med_id not in known or item.get('status') not in MED_STATUSES:
+            raise AnswerError('bad_value', key)
+        items.append({'id': med_id, 'status': item['status'],
+                      'note': _short_text(item.get('note') or '', 500, key)})
+    added = []
+    for item in value.get('added') or []:
+        if not isinstance(item, dict):
+            raise AnswerError('bad_value', key)
+        name = _short_text(item.get('name') or '', 200, key)
+        if name:
+            added.append({'name': name, 'note': _short_text(item.get('note') or '', 500, key)})
+    if len(items) + len(added) > 100:
+        raise AnswerError('too_long', key)
+    if not items and not added:
+        return None
+    return {'items': items, 'added': added}
+
+
+def _typed(field, value, prefill=None):
     kind = field['type']
     key = field['key']
-    if kind in ('text', 'multiline', 'phone', 'email', 'date'):
+    if kind in ('text', 'multiline', 'phone', 'email', 'date', 'word_recall'):
         if not isinstance(value, str):
             raise AnswerError('bad_value', key)
         value = value.strip()
-        limit = field.get('max_length') or _DEFAULT_MAX.get(kind, 2000)
+        limit = field.get('max_length') or _DEFAULT_MAX.get(kind, 300 if kind == 'word_recall' else 2000)
         if len(value) > limit:
             raise AnswerError('too_long', key)
         if not value:
@@ -503,36 +750,135 @@ def _typed(field, value):
     if kind == 'multichoice':
         if not isinstance(value, list) or any(v not in field.get('options', []) for v in value):
             raise AnswerError('bad_value', key)
-        return [o for o in field['options'] if o in value]
+        chosen = [o for o in field['options'] if o in value]
+        if field.get('max_choices') and len(chosen) > field['max_choices']:
+            raise AnswerError('bad_value', key)
+        return chosen
+    if kind == 'number':
+        return _number(field, value)
+    if kind == 'drawing':
+        # The id the drawing upload answered; checked against the session
+        # by the caller.
+        if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', value):
+            raise AnswerError('bad_value', key)
+        return value
+    if kind == 'med_review':
+        return _med_review(field, value, prefill)
+    if kind == 'word_registration':
+        if not isinstance(value, dict):
+            raise AnswerError('bad_value', key)
+        tries = value.get('tries')
+        if isinstance(tries, bool) or not isinstance(tries, int) or not 0 <= tries <= 3:
+            raise AnswerError('bad_value', key)
+        if not isinstance(value.get('repeated'), bool) or not isinstance(value.get('shown', False), bool):
+            raise AnswerError('bad_value', key)
+        return {'tries': tries, 'repeated': value['repeated'], 'shown': value.get('shown', False)}
     raise AnswerError('bad_value', key)
 
 
-def answer_text(field, value):
-    if field['type'] == 'yesno':
+# ---------------------------------------------------------------------------
+# Reading answers back
+# ---------------------------------------------------------------------------
+
+def _word_forms(word):
+    return {word, word + 's', word + 'es'}
+
+
+def _close(a, b):
+    """At most one letter added, dropped or changed."""
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    short, long_ = (a, b) if len(a) < len(b) else (b, a)
+    return any(long_[:i] + long_[i + 1:] == short for i in range(len(long_)))
+
+
+def recalled_words(transcript, words):
+    """The list words the patient said back, in the list's order. Plurals
+    and one-letter slips (of words of five letters or more) count; the
+    physician confirms the count."""
+    said = re.findall(r'[a-z]+', (transcript or '').lower())
+    found = []
+    for word in words:
+        for token in said:
+            if token in _word_forms(word) or (len(word) >= 5 and _close(token, word)):
+                found.append(word)
+                break
+    return found
+
+
+def word_list(prefill):
+    version = (prefill or {}).get('minicog_list')
+    return version, MINICOG_WORD_LISTS.get(version, [])
+
+
+def answer_text(field, value, prefill=None):
+    kind = field['type']
+    if kind in ('yesno', 'agree'):
         return 'Yes' if value else 'No'
-    if field['type'] == 'agree':
-        return 'Yes' if value else 'No'
-    if field['type'] == 'multichoice':
+    if kind == 'multichoice':
         return ', '.join(value)
+    if kind == 'number':
+        return '%s %s' % (value, field['unit']) if field.get('unit') else str(value)
+    if kind == 'drawing':
+        return '(drawing — see the picture)'
+    if kind == 'med_review':
+        names = {str(m.get('id')): m for m in (prefill or {}).get('meds', [])}
+        lines = []
+        for item in value.get('items', []):
+            med = names.get(item['id'], {})
+            shown = ' '.join(x for x in (med.get('name', 'Unknown medicine'), med.get('dose', '')) if x)
+            line = '%s — %s' % (shown, MED_STATUSES[item['status']])
+            if item.get('note'):
+                line += ' (%s)' % item['note']
+            lines.append(line)
+        for item in value.get('added', []):
+            line = 'Not on our list: %s' % item['name']
+            if item.get('note'):
+                line += ' (%s)' % item['note']
+            lines.append(line)
+        return '\n'.join(lines)
+    if kind == 'word_registration':
+        text = ('Repeated the three words (%d %s)' % (value['tries'], 'try' if value['tries'] == 1 else 'tries')
+                if value['repeated'] else 'Could not repeat the three words after %d tries' % value['tries'])
+        if value.get('shown'):
+            text += '; the words were shown on screen (could not hear them)'
+        return text
+    if kind == 'word_recall':
+        version, words = word_list(prefill)
+        if not words:
+            return value
+        found = recalled_words(value, words)
+        return '"%s" — matched %d of 3 (%s; word list version %s). The physician confirms.' % (
+            value, len(found), ', '.join(found) or 'none', version)
     return str(value)
 
 
-def answered_lines(definition, answers):
+def answered_items(definition, answers, context=None, prefill=None):
+    """[(field, question, answer text)] in the form's order, for shown
+    questions only; an unanswered optional question reads "(not answered)"."""
+    shown, kept = visible(definition, answers, context)
+    items = []
+    for field in fields(definition):
+        if field['key'] not in shown:
+            continue
+        if field['key'] in kept:
+            items.append((field, field['label'], answer_text(field, kept[field['key']], prefill)))
+        else:
+            items.append((field, field['label'], '(not answered)'))
+    return items
+
+
+def answered_lines(definition, answers, context=None, prefill=None):
     """[(question, answer)] in the form's order, for shown questions only;
     an unanswered optional question reads "(not answered)"."""
-    lines = []
-    for field in fields(definition):
-        if not _shown(field, answers):
-            continue
-        if field['key'] in answers:
-            lines.append((field['label'], answer_text(field, answers[field['key']])))
-        else:
-            lines.append((field['label'], '(not answered)'))
-    return lines
+    return [(q, a) for _, q, a in answered_items(definition, answers, context, prefill)]
 
 
-def _flagged(field, value):
-    rule = field.get('flag_if')
+def _flagged(rule, value):
     if not rule:
         return False
     if 'equals' in rule:
@@ -540,63 +886,123 @@ def _flagged(field, value):
     if 'any_of' in rule:
         chosen = value if isinstance(value, list) else [value]
         return any(v in rule['any_of'] for v in chosen)
+    if 'at_least' in rule:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= rule['at_least']
     return False
 
 
-def flags(definition, answers):
+def flags(definition, answers, context=None, prefill=None):
     """What the care team should follow up on: "Food", "Asked for help with:
     Transportation, Food", in the form's order. PCMH 10.5: support staff alert
     the team to psychosocial needs."""
+    shown, kept = visible(definition, answers, context)
     out = []
     for field in fields(definition):
-        if field['key'] not in answers or not _shown(field, answers):
+        if field['key'] not in kept:
+            # A question hidden for privacy can still ask for a follow-up.
+            if field['key'] not in shown and field.get('flag_if_hidden') and \
+                    rule_holds(field['flag_if_hidden'], kept, context, definition):
+                out.append(field.get('flag_if_hidden_label') or field['label'])
             continue
-        value = answers[field['key']]
-        if not _flagged(field, value):
+        value = kept[field['key']]
+        if field['type'] == 'med_review':
+            asked = [i for i in value.get('items', []) if i['status'] in ('stopped', 'not_sure', 'question')]
+            if asked or value.get('added'):
+                out.append('Medicine list: %d to go over' % (len(asked) + len(value.get('added', []))))
+            continue
+        if not _flagged(field.get('flag_if'), value):
             continue
         label = field.get('flag_label') or field['label']
         if isinstance(value, list):
             label = '%s: %s' % (label, ', '.join(v for v in value if v in field['flag_if'].get('any_of', value)))
         out.append(label)
-    for score in scores(definition, answers):
+    for score in scores(definition, answers, context):
         if score['flagged']:
             out.append('%s %d (%s)' % (score['flag_label'], score['total'], score['band']))
     return out
 
 
-def scores(definition, answers):
-    """[{key, name, total, band}] for each scoring block whose items are all
-    answered. A partly answered instrument has no score."""
+def scores(definition, answers, context=None):
+    """[{key, name, total, band, flagged, flag_label}] for each scoring block
+    whose shown items are all answered. A partly answered instrument has no
+    score. `hidden_counts_zero` blocks count a hidden item as 0 (AUDIT-C's
+    later questions after "Never")."""
     by_key = {f['key']: f for f in fields(definition)}
+    shown, kept = visible(definition, answers, context)
+    sex = (context or {}).get('sex')
     out = []
     for block in definition.get('scoring', []):
         total = 0
         complete = True
         for key in block['items']:
             field = by_key[key]
-            if key not in answers:
+            if key not in kept:
+                if key not in shown and block.get('hidden_counts_zero'):
+                    continue
                 complete = False
                 break
-            total += field['scores'][field['options'].index(answers[key])]
+            total += field['scores'][field['options'].index(kept[key])]
         if not complete:
             continue
-        band = next((label for low, high, label in block['bands'] if low <= total <= high), '')
+        flag_at = block.get('flag_at_by_sex', {}).get(sex, block.get('flag_at', 10 ** 6))
+        band = next((label for low, high, label in block.get('bands', []) if low <= total <= high), '')
+        if block.get('flag_at_by_sex') and not band:
+            band = 'positive' if total >= flag_at else 'negative'
         out.append({'key': block['key'], 'name': block['name'], 'total': total, 'band': band,
-                    'flagged': total >= block.get('flag_at', 10 ** 6),
-                    'flag_label': block.get('flag_label', block['name'])})
+                    'flagged': total >= flag_at,
+                    'flag_label': block.get('flag_label', block['name']),
+                    'code': block.get('code')})
     return out
 
 
-def urgent(definition, answers):
+def urgent(definition, answers, context=None):
     """Answers someone must act on before the patient leaves."""
+    shown, kept = visible(definition, answers, context)
     out = []
     for field in fields(definition):
         rule = field.get('urgent_if')
-        if not rule or field['key'] not in answers or not _shown(field, answers):
+        if not rule or field['key'] not in kept:
             continue
-        value = answers[field['key']]
-        hit = value == rule['equals'] if 'equals' in rule else value in rule.get('any_of', [])
+        value = kept[field['key']]
+        hit = value == rule['equals'] if 'equals' in rule else _flagged(rule, value)
         if hit:
             out.append('%s (answered "%s")' % (field.get('urgent_label') or field['label'],
                                                answer_text(field, value)))
     return out
+
+
+def results(definition, answers, context=None):
+    """The coded results a submitted form yields, for `CheckInResult`:
+    [{key, system, code, value, value_system, value_code, unit}]. Scores with
+    a code, screens (CMS2's assessment with a positive or negative finding),
+    and questions that carry a `code`."""
+    out = []
+    totals = {}
+    for score in scores(definition, answers, context):
+        totals[score['key']] = score['total']
+        if score['code']:
+            out.append({'key': score['key'], 'system': score['code']['system'], 'code': score['code']['code'],
+                        'value': str(score['total']), 'value_system': '', 'value_code': '', 'unit': ''})
+    for screen in definition.get('screens', []):
+        for block_key, positive_at in screen['from']:
+            if block_key in totals:
+                finding = screen['positive'] if totals[block_key] >= positive_at else screen['negative']
+                out.append({'key': screen['key'], 'system': screen['code']['system'],
+                            'code': screen['code']['code'],
+                            'value': 'positive' if finding is screen['positive'] else 'negative',
+                            'value_system': finding['system'], 'value_code': finding['code'], 'unit': ''})
+                break
+    shown, kept = visible(definition, answers, context)
+    for field in fields(definition):
+        if not field.get('code') or field['key'] not in kept:
+            continue
+        value = kept[field['key']]
+        text = answer_text(field, value) if field['type'] != 'number' else str(value)
+        out.append({'key': field['key'], 'system': field['code']['system'], 'code': field['code']['code'],
+                    'value': text[:255], 'value_system': '', 'value_code': '', 'unit': field.get('unit', '')})
+    return out
+
+
+from emr.check_in_awv import AWV  # noqa: E402  (the form uses the helpers above)
+
+FORMS['awv'] = AWV

@@ -1,0 +1,443 @@
+"""The Medicare Annual Wellness Visit questionnaire for the check-in iPad
+(2026-11-26, SBR1 PLAN_MEDICARE_AWV_QUESTIONNAIRE_2026-11.md).
+
+The health risk assessment the AWV requires (self-rated health, activities
+of daily living, psychosocial and behavioral risks, safety, other providers,
+opioid review, cognition), built from the clinic's paper "Annual Health
+Questionnaire" and the instruments named in the plan. Owner rulings,
+2026-11-25, each load-bearing:
+
+  * **It also counts as the year's PCMH yearly update** for a Medicare
+    patient, so it carries every question of the `annual` form under the same
+    key and wording (copied from that form here, never retyped;
+    `CheckInAwvFormTests.test_every_annual_question_is_carried_unchanged`).
+  * **The iPad gives the Mini-Cog**: speaks one of the published word lists,
+    checks the repeat, takes the clock drawing, asks for the words back. The
+    physician scores the clock and confirms the recall. **Shown only while
+    `CHECK_IN_MINICOG_ENABLED` is on** (context `minicog`): the author's
+    permission for giving it on a tablet was asked for and not yet given.
+  * **"What matters most"**: open question first, then up to three choices
+    (Patient Priorities Care values, IHI Age-Friendly "What Matters").
+  * Code status is not asked; the stretching question sits with the falls
+    screen; the core-muscle question is dropped; prayer or meditation stays.
+
+Scored instruments keep their published wording: PHQ-2/PHQ-9, CDC STEADI
+"Stay Independent", AUDIT-C, the three-item loneliness scale, the Hunger
+Vital Sign. AD8 and HHIE-S are left out until their permissions are known.
+
+**Bump `version` when a question's meaning changes.**
+"""
+import copy
+
+from emr import check_in_forms as base
+from emr.check_in_forms import DEPRESSION_SCREEN, LOINC, FORMS, _FREQUENCY, _PHQ9_ITEMS, _item
+
+PATIENT = 'Me, the patient'
+
+
+def _annual(key, **changes):
+    """A question from the yearly update, unchanged unless `changes` add
+    display-only keys (show_if, flag_if_hidden...)."""
+    for field in base.fields(FORMS['annual']):
+        if field['key'] == key:
+            found = copy.deepcopy(field)
+            found.update(changes)
+            return found
+    raise KeyError(key)
+
+
+def _yes_no_scored(key, label, points, **extra):
+    field = {'key': key, 'type': 'choice', 'required': False, 'label': label,
+             'options': ['Yes', 'No'], 'scores': [points, 0]}
+    field.update(extra)
+    return field
+
+
+def _never_skip(key):
+    return {'key': key, 'not_equals': 'Never'}
+
+
+_STEADI = [
+    ('steadi_1', 'I have fallen in the past year.', 2),
+    ('steadi_2', 'I use or have been advised to use a cane or walker to get around safely.', 2),
+    ('steadi_3', 'Sometimes I feel unsteady when I am walking.', 1),
+    ('steadi_4', 'I steady myself by holding onto furniture when walking at home.', 1),
+    ('steadi_5', 'I am worried about falling.', 1),
+    ('steadi_6', 'I need to push with my hands to stand up from a chair.', 1),
+    ('steadi_7', 'I have some trouble stepping up onto a curb.', 1),
+    ('steadi_8', 'I often have to rush to the toilet.', 1),
+    ('steadi_9', 'I have lost some feeling in my feet.', 1),
+    ('steadi_10', 'I take medicine that sometimes makes me feel light-headed or more tired than usual.', 1),
+    ('steadi_11', 'I take medicine to help me sleep or improve my mood.', 1),
+    ('steadi_12', 'I often feel sad or depressed.', 1),
+]
+
+_LONELY = ['Hardly ever', 'Some of the time', 'Often']
+
+_MATTERS = [
+    'Being with family and friends',
+    'Doing things for myself',
+    'Staying in my own home',
+    'Hobbies and things I enjoy',
+    'Faith or spiritual life',
+    'Being comfortable, without pain',
+    'Keeping my mind sharp',
+    'Living as long as possible',
+    'Not being a burden',
+    'Driving and getting around',
+    'Work or volunteering',
+    'Something else',
+]
+
+_ADLS = ['Bathing', 'Getting dressed', 'Eating', 'Using the toilet',
+         'Getting in or out of bed or a chair', 'Walking around the house']
+_IADLS = ['Shopping', 'Cooking', 'Housework', 'Laundry', 'Using the telephone',
+          'Taking medicines the right way', 'Managing money', 'Getting places beyond walking distance']
+
+_HELPED = {'key': 'home_helper', 'equals': True}
+
+AWV = {
+    'key': 'awv',
+    'version': 1,
+    'title': 'Medicare wellness',
+    'minutes': 15,
+    'layout': 'one_per_screen',
+    'medicare_only': True,
+    'min_app_build': 92,
+    # Answering these too would repeat questions this form asks.
+    'includes': ['annual', 'phq9'],
+    # BCBSM PCMH 9.10 asks for a yearly screen that includes anxiety.
+    'suggests': ['gad7'],
+    'respondent_key': 'respondent',
+    'respondent_patient': PATIENT,
+    'intro': 'These questions help us plan your yearly wellness visit. It takes about 15 minutes. '
+             'Most questions can be skipped if you would rather not answer, and you can go back at any time.',
+    'photo': None,
+    'pages': [
+        {
+            'title': 'Who is answering',
+            'fields': [
+                {'key': 'respondent', 'type': 'choice', 'required': True,
+                 'label': 'Who is answering these questions?',
+                 'options': [PATIENT, 'A family member', 'A caregiver', 'Someone else']},
+                {'key': 'respondent_name', 'type': 'text', 'required': False, 'max_length': 120,
+                 'show_if': {'key': 'respondent', 'not_equals': PATIENT},
+                 'label': 'Your name and how you know the patient'},
+            ],
+        },
+        {
+            'title': 'How we work together',
+            'intro': FORMS['annual']['pages'][0]['intro'],
+            'fields': [_annual('partnership')],
+        },
+        {
+            'title': 'Your health',
+            'fields': [
+                {'key': 'general_health', 'type': 'choice', 'required': False,
+                 'label': 'Would you say that in general your health is:',
+                 'options': ['Excellent', 'Very good', 'Good', 'Fair', 'Poor'],
+                 'flag_if': {'any_of': ['Poor']}, 'flag_label': 'Rates own health as poor'},
+                {'key': 'hospital_er', 'type': 'yesno', 'required': False,
+                 'label': 'Since your last visit here, have you been in the hospital or an emergency room?',
+                 'flag_if': {'equals': True}, 'flag_label': 'Hospital or ER visit since last visit'},
+                {'key': 'hospital_er_detail', 'type': 'multiline', 'required': False,
+                 'show_if': {'key': 'hospital_er', 'equals': True},
+                 'label': 'Where, when, and what for?'},
+                {'key': 'new_diagnoses', 'type': 'multiline', 'required': False,
+                 'label': 'Have you had any new illnesses, diagnoses or surgeries in the past year that we may not know about?'},
+                {'key': 'other_providers', 'type': 'multiline', 'required': False,
+                 'label': 'Which other doctors, specialists, therapists, home health agencies or medical supply '
+                          'companies take care of you?',
+                 'help': 'For example: eye doctor, heart doctor, physical therapy, oxygen company.'},
+                {'key': 'past_history', 'type': 'multiline', 'required': False,
+                 'show_if': {'key': 'ctx.first_awv', 'equals': True},
+                 'label': 'Please list past surgeries and serious illnesses, with the year if you know it.'},
+                {'key': 'family_history', 'type': 'multiline', 'required': False,
+                 'show_if': {'key': 'ctx.first_awv', 'equals': True},
+                 'label': 'Have your parents, brothers, sisters or children had heart disease, stroke, '
+                          'cancer, diabetes, dementia or other serious illnesses? Who, and which?'},
+            ],
+        },
+        {
+            'title': 'About you',
+            'fields': [_annual(k) for k in (
+                'language', 'language_other', 'interpreter', 'forms_help', 'disability', 'support',
+                'caregiver', 'race', 'ethnicity', 'gender_identity', 'sexual_orientation')],
+        },
+        {
+            'title': 'Your medicines',
+            'fields': [
+                {'key': 'med_review', 'type': 'med_review', 'required': False,
+                 'show_if': {'key': 'ctx.has_meds_list', 'equals': True},
+                 'label': 'This is the list of medicines we have for you. For each one, tell us if you still '
+                          'take it.',
+                 'help': 'Tap "Add one" for any medicine, vitamin or supplement that is not on the list.'},
+                {'key': 'meds_changed', 'type': 'yesno', 'required': False,
+                 'show_if': {'not': {'key': 'ctx.has_meds_list', 'equals': True}},
+                 'label': 'Have any of your medicines changed since your last visit?'},
+                {'key': 'meds_changes', 'type': 'multiline', 'required': False,
+                 'show_if': {'key': 'meds_changed', 'equals': True},
+                 'label': 'What changed?', 'help': 'New medicines, stopped medicines, or a different dose.'},
+                {'key': 'meds_questions', 'type': 'multiline', 'required': False,
+                 'label': 'Do you have any questions about your medicines?'},
+                {'key': 'pain_medicine', 'type': 'yesno', 'required': False,
+                 'label': 'Do you take a prescription pain medicine such as oxycodone, hydrocodone, morphine '
+                          'or tramadol?'},
+                {'key': 'pain_medicine_more', 'type': 'yesno', 'required': False,
+                 'show_if': {'key': 'pain_medicine', 'equals': True},
+                 'label': 'Do you ever take more of it than prescribed, or take it for reasons other than pain?',
+                 'flag_if': {'equals': True}, 'flag_label': 'Opioid: takes more than prescribed'},
+                {'key': 'drug_use', 'type': 'number', 'required': False, 'min': 0, 'max': 365,
+                 'unit': 'times', 'code': LOINC('68524-8'),
+                 'label': 'How many times in the past year have you used an illegal drug or used a '
+                          'prescription medicine for non-medical reasons?',
+                 'help': 'For example, because of the experience or feeling it caused.',
+                 'flag_if': {'at_least': 1}, 'flag_label': 'Drug use in the past year'},
+            ],
+        },
+        {
+            'title': 'Everyday activities',
+            'fields': [
+                {'key': 'adl_help', 'type': 'multichoice', 'required': False,
+                 'label': 'Do you need help from another person with any of these?',
+                 'help': 'Choose all that apply. Leave them all unchosen if you need no help.',
+                 'options': list(_ADLS),
+                 'flag_if': {'any_of': list(_ADLS)}, 'flag_label': 'Needs help with'},
+                {'key': 'iadl_help', 'type': 'multichoice', 'required': False,
+                 'label': 'Do you need help from another person with any of these?',
+                 'help': 'Choose all that apply. Leave them all unchosen if you need no help.',
+                 'options': list(_IADLS),
+                 'flag_if': {'any_of': list(_IADLS)}, 'flag_label': 'Needs help with'},
+                {'key': 'helper', 'type': 'text', 'required': False, 'max_length': 200,
+                 'show_if': {'any': [{'key': 'adl_help', 'answered': True}, {'key': 'iadl_help', 'answered': True}]},
+                 'label': 'Who helps you?'},
+                {'key': 'help_enough', 'type': 'yesno', 'required': False,
+                 'show_if': {'any': [{'key': 'adl_help', 'answered': True}, {'key': 'iadl_help', 'answered': True}]},
+                 'label': 'Do you get all the help you need?',
+                 'flag_if': {'equals': False}, 'flag_label': 'Not getting the help needed at home'},
+            ],
+        },
+        {
+            'title': 'Getting around',
+            'intro': 'Please answer "Yes" or "No" for each statement.',
+            'fields': [
+                _yes_no_scored(k, label, points, **({'code': LOINC('52552-7')} if k == 'steadi_1' else {}))
+                for k, label, points in _STEADI
+            ] + [
+                {'key': 'stretching_days', 'type': 'number', 'required': False, 'min': 0, 'max': 7,
+                 'unit': 'days a week',
+                 'label': 'How many days a week do you do stretching or balance exercises (such as tai chi '
+                          'or yoga)?'},
+                {'key': 'hearing', 'type': 'yesno', 'required': False,
+                 'label': 'Do you or your family think you have trouble hearing?',
+                 'flag_if': {'equals': True}, 'flag_label': 'Hearing trouble'},
+                {'key': 'vision', 'type': 'yesno', 'required': False,
+                 'label': 'Do you have trouble seeing, even with glasses?',
+                 'flag_if': {'equals': True}, 'flag_label': 'Vision trouble'},
+                {'key': 'driving', 'type': 'choice', 'required': False,
+                 'label': 'Do you drive?',
+                 'options': ['Yes', 'No, I stopped', 'I have never driven']},
+                {'key': 'driving_worry', 'type': 'yesno', 'required': False,
+                 'show_if': {'key': 'driving', 'equals': 'Yes'},
+                 'label': 'In the past year, have you had a near miss or accident, or has anyone worried about '
+                          'your driving?',
+                 'flag_if': {'equals': True}, 'flag_label': 'Driving safety'},
+                _annual('transportation'),
+            ],
+        },
+        {
+            'title': 'Your mood',
+            'intro': 'Over the last 2 weeks, how often have you been bothered by any of the following problems?',
+            'fields': [_item(k, l) for k, l in _PHQ9_ITEMS[:2]] + [
+                _item(k, l, show_if={'score': 'phq2', 'at_least': 3}) for k, l in _PHQ9_ITEMS[2:8]
+            ] + [
+                _item('phq9_9', _PHQ9_ITEMS[8][1], code=LOINC('44260-8'),
+                      show_if={'score': 'phq2', 'at_least': 3},
+                      urgent_if={'any_of': _FREQUENCY[1:]},
+                      urgent_label='PHQ-9 item 9: thoughts of being better off dead or of self-harm — '
+                                   'speak with the patient before they leave'),
+                {'key': 'lonely_companionship', 'type': 'choice', 'required': False,
+                 'label': 'How often do you feel that you lack companionship?',
+                 'options': list(_LONELY), 'scores': [1, 2, 3]},
+                {'key': 'lonely_left_out', 'type': 'choice', 'required': False,
+                 'label': 'How often do you feel left out?',
+                 'options': list(_LONELY), 'scores': [1, 2, 3]},
+                {'key': 'lonely_isolated', 'type': 'choice', 'required': False,
+                 'label': 'How often do you feel isolated from others?',
+                 'options': list(_LONELY), 'scores': [1, 2, 3]},
+                {'key': 'prayer_days', 'type': 'number', 'required': False, 'min': 0, 'max': 7,
+                 'unit': 'days a week',
+                 'label': 'How many days a week do you take time for prayer, meditation or quiet reflection?'},
+            ],
+        },
+        {
+            'title': 'Habits',
+            'fields': [
+                {'key': 'exercise_days', 'type': 'number', 'required': False, 'min': 0, 'max': 7,
+                 'unit': 'days a week', 'code': LOINC('89555-7'),
+                 'label': 'On average, how many days a week do you do moderate or strenuous exercise, '
+                          'like a brisk walk?'},
+                {'key': 'exercise_minutes', 'type': 'number', 'required': False, 'min': 0, 'max': 300,
+                 'unit': 'minutes',
+                 'show_if': {'key': 'exercise_days', 'at_least': 1},
+                 'label': 'On those days, for how many minutes, on average?'},
+                {'key': 'exercise_learn', 'type': 'yesno', 'required': False,
+                 'label': 'Would you like to learn more about exercise that is right for you?'},
+                {'key': 'fruit_veg', 'type': 'number', 'required': False, 'min': 0, 'max': 20,
+                 'unit': 'servings a day',
+                 'label': 'How many servings of fruits and vegetables do you eat on a typical day?'},
+                {'key': 'nutrition_questions', 'type': 'yesno', 'required': False,
+                 'label': 'Do you have questions about eating well, or your weight?'},
+                {'key': 'tobacco', 'type': 'choice', 'required': False, 'code': LOINC('72166-2'),
+                 'label': 'Do you smoke cigarettes, cigars or a pipe, chew tobacco, or vape?',
+                 'options': ['Yes, every day', 'Yes, some days', 'I used to, but I quit', 'I have never used it'],
+                 'flag_if': {'any_of': ['Yes, every day', 'Yes, some days']}, 'flag_label': 'Uses tobacco'},
+                {'key': 'tobacco_quit', 'type': 'yesno', 'required': False,
+                 'show_if': {'key': 'tobacco', 'any_of': ['Yes, every day', 'Yes, some days']},
+                 'label': 'Would you like help to quit?'},
+                {'key': 'auditc_1', 'type': 'choice', 'required': False,
+                 'label': 'How often do you have a drink containing alcohol?',
+                 'options': ['Never', 'Monthly or less', '2-4 times a month', '2-3 times a week',
+                             '4 or more times a week'], 'scores': [0, 1, 2, 3, 4]},
+                {'key': 'auditc_2', 'type': 'choice', 'required': False, 'show_if': _never_skip('auditc_1'),
+                 'label': 'How many standard drinks containing alcohol do you have on a typical day?',
+                 'options': ['1 or 2', '3 or 4', '5 or 6', '7 to 9', '10 or more'], 'scores': [0, 1, 2, 3, 4]},
+                {'key': 'auditc_3', 'type': 'choice', 'required': False, 'show_if': _never_skip('auditc_1'),
+                 'label': 'How often do you have six or more drinks on one occasion?',
+                 'options': ['Never', 'Less than monthly', 'Monthly', 'Weekly', 'Daily or almost daily'],
+                 'scores': [0, 1, 2, 3, 4]},
+                {'key': 'cannabis', 'type': 'choice', 'required': False,
+                 'label': 'In the past year, how often have you used marijuana or cannabis?',
+                 'options': ['Never', 'Less than monthly', 'Monthly', 'Weekly', 'Daily or almost daily']},
+                {'key': 'sleep_hours', 'type': 'number', 'required': False, 'min': 0, 'max': 24,
+                 'unit': 'hours', 'label': 'How many hours do you usually sleep at night?'},
+                {'key': 'snoring', 'type': 'yesno', 'required': False,
+                 'label': 'Has anyone told you that you snore loudly or stop breathing in your sleep?',
+                 'flag_if': {'equals': True}, 'flag_label': 'Possible sleep apnea'},
+                {'key': 'urine_leak', 'type': 'yesno', 'required': False,
+                 'label': 'In the past 6 months, have you leaked urine, even a small amount?'},
+                {'key': 'urine_leak_bother', 'type': 'choice', 'required': False,
+                 'show_if': {'key': 'urine_leak', 'equals': True},
+                 'label': 'How much does it bother you?',
+                 'options': ['Not at all', 'A little', 'A medium amount', 'A lot'],
+                 'flag_if': {'any_of': ['A medium amount', 'A lot']}, 'flag_label': 'Bothered by urine leakage'},
+            ],
+        },
+        {
+            'title': 'Home and life',
+            'intro': 'Many people have trouble with these. Your answers help us connect you with help '
+                     'if you want it.',
+            'fields': [
+                {'key': 'home_helper', 'type': 'yesno', 'required': False,
+                 'show_if': {'key': 'respondent', 'equals': PATIENT},
+                 'label': 'Is someone helping you answer these questions right now?'},
+                _annual('housing', code=LOINC('71802-3')),
+                _annual('food_worry', code=LOINC('88122-7')),
+                {'key': 'food_ran_out', 'type': 'yesno', 'required': False,
+                 'label': "In the past 12 months, did the food you bought just not last, and you didn't have "
+                          'money to get more?',
+                 'flag_if': {'equals': True}, 'flag_label': 'Food'},
+                _annual('utilities'),
+                {'key': 'money_basics', 'type': 'choice', 'required': False,
+                 'label': 'How hard is it for you to pay for the very basics like food, housing, medical care '
+                          'and heating?',
+                 'options': ['Very hard', 'Somewhat hard', 'Not hard at all'],
+                 'flag_if': {'any_of': ['Very hard', 'Somewhat hard']}, 'flag_label': 'Trouble paying for basics'},
+                _annual('safety', patient_only=True, show_if={'not': _HELPED},
+                        flag_if_hidden={'key': 'home_helper', 'equals': True},
+                        flag_if_hidden_label='Ask about safety at home privately (someone was helping answer)'),
+                {'key': 'elder_harm', 'type': 'yesno', 'required': False, 'patient_only': True,
+                 'show_if': {'not': _HELPED},
+                 'label': 'Has anyone close to you taken your money or belongings without asking, made you '
+                          'afraid, or failed to help you when you needed it?',
+                 'flag_if': {'equals': True}, 'flag_label': 'Possible elder mistreatment'},
+                {'key': 'smoke_detector', 'type': 'yesno', 'required': False,
+                 'label': 'Do you have working smoke detectors at home?',
+                 'flag_if': {'equals': False}, 'flag_label': 'No working smoke detector'},
+                {'key': 'grab_bars', 'type': 'yesno', 'required': False,
+                 'label': 'Do you have grab bars or non-slip mats in your bathroom?'},
+                {'key': 'firearms', 'type': 'yesno', 'required': False,
+                 'label': 'Are there guns in your home?'},
+                {'key': 'firearms_locked', 'type': 'yesno', 'required': False,
+                 'show_if': {'key': 'firearms', 'equals': True},
+                 'label': 'Are they stored locked and unloaded?',
+                 'flag_if': {'equals': False}, 'flag_label': 'Guns not stored locked'},
+                _annual('want_help'),
+            ],
+        },
+        {
+            'title': 'Planning ahead',
+            'fields': [
+                _annual('advance_directive', code=LOINC('75320-2')),
+                _annual('advance_directive_copy'),
+                {'key': 'patient_advocate', 'type': 'choice', 'required': False,
+                 'label': 'Have you named a patient advocate (someone to make medical decisions for you if '
+                          'you cannot)?', 'options': ['Yes', 'No', 'Not sure']},
+                {'key': 'mi_post', 'type': 'choice', 'required': False,
+                 'label': 'Do you have a MI-POST form (a medical order about life-sustaining treatment)?',
+                 'options': ['Yes', 'No', 'Not sure']},
+                _annual('advance_directive_talk'),
+                {'key': 'what_matters', 'type': 'multiline', 'required': False, 'code': LOINC('81363-4'),
+                 'label': 'What matters most to you in your life right now?',
+                 'help': 'You can type or tap the microphone and speak.'},
+                {'key': 'matters_most', 'type': 'multichoice', 'required': False, 'max_choices': 3,
+                 'label': 'Which of these matter most to you? Pick up to three.', 'options': list(_MATTERS)},
+                _annual('health_goal', code=LOINC('87528-6')),
+                {'key': 'health_worry', 'type': 'multiline', 'required': False,
+                 'label': 'What worries you most about your health?'},
+            ],
+        },
+        {
+            'title': 'Memory',
+            'patient_only': True,
+            'show_if': {'key': 'ctx.minicog', 'equals': True},
+            'intro': 'Please put down anything you are holding, and make sure no one helps you with this part.',
+            'fields': [
+                {'key': 'memory_change', 'type': 'yesno', 'required': False,
+                 'label': 'Has your memory or thinking changed in the past year?',
+                 'flag_if': {'equals': True}, 'flag_label': 'Reports memory change'},
+                {'key': 'minicog_register', 'type': 'word_registration', 'required': False,
+                 'label': 'Listen to three words, then say them back.'},
+                {'key': 'minicog_clock', 'type': 'drawing', 'required': False,
+                 'label': 'Draw a clock. Put in all the numbers, then set the hands to 10 past 11.',
+                 'help': 'Use your finger or the pencil inside the circle.', 'time_limit_seconds': 180},
+                {'key': 'minicog_recall', 'type': 'word_recall', 'required': False,
+                 'label': 'What were the three words?',
+                 'help': 'Say them, or type them.'},
+            ],
+        },
+        {
+            'title': 'Memory',
+            'show_if': {'key': 'respondent', 'not_equals': PATIENT},
+            'fields': [
+                {'key': 'informant_memory', 'type': 'yesno', 'required': False,
+                 'label': "In the past year, have you noticed changes in the patient's memory or thinking?",
+                 'flag_if': {'equals': True}, 'flag_label': 'Family or caregiver notices memory change'},
+                {'key': 'informant_memory_detail', 'type': 'multiline', 'required': False,
+                 'show_if': {'key': 'informant_memory', 'equals': True},
+                 'label': 'What have you noticed?'},
+            ],
+        },
+    ],
+    'scoring': [
+        {'key': 'phq2', 'name': 'PHQ-2', 'items': ['phq9_1', 'phq9_2'],
+         'bands': [[0, 2, 'negative'], [3, 6, 'positive']],
+         'flag_at': 3, 'flag_label': 'PHQ-2 positive', 'code': LOINC('55758-7')},
+        {'key': 'phq9', 'name': 'PHQ-9', 'items': [k for k, _ in _PHQ9_ITEMS],
+         'bands': [[0, 4, 'minimal'], [5, 9, 'mild'], [10, 14, 'moderate'],
+                   [15, 19, 'moderately severe'], [20, 27, 'severe']],
+         'flag_at': 10, 'flag_label': 'PHQ-9 depression score', 'code': LOINC('44261-6')},
+        {'key': 'steadi', 'name': 'STEADI Stay Independent', 'items': [k for k, _, _ in _STEADI],
+         'bands': [[0, 3, 'lower risk'], [4, 14, 'at risk of falling']],
+         'flag_at': 4, 'flag_label': 'Fall risk (STEADI)', 'code': LOINC('97885-8')},
+        {'key': 'auditc', 'name': 'AUDIT-C', 'items': ['auditc_1', 'auditc_2', 'auditc_3'],
+         'hidden_counts_zero': True, 'flag_at': 3, 'flag_at_by_sex': {'male': 4},
+         'flag_label': 'AUDIT-C positive', 'code': LOINC('75626-2')},
+        {'key': 'loneliness', 'name': 'Loneliness (3-item)',
+         'items': ['lonely_companionship', 'lonely_left_out', 'lonely_isolated'],
+         'bands': [[3, 5, 'not lonely'], [6, 9, 'lonely']],
+         'flag_at': 6, 'flag_label': 'Lonely', 'code': LOINC('106421-1')},
+    ],
+    'screens': [DEPRESSION_SCREEN],
+    'done': 'Thank you. Please hand the iPad back to the front desk.',
+}

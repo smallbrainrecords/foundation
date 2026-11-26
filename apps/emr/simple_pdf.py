@@ -71,7 +71,8 @@ class Document:
 
     def __init__(self):
         self._pages = []
-        self._image = None  # (jpeg bytes, width px, height px, page index, x, y, w, h)
+        self._image = None  # the top-right photo: (jpeg, width px, height px, page index, x, y, w, h)
+        self._images = []   # every image, same shape (the photo and any inline images)
         self._new_page()
 
     def _new_page(self):
@@ -106,7 +107,18 @@ class Document:
         x = PAGE_W - MARGIN - w
         y = PAGE_H - MARGIN - h
         self._image = (jpeg, width_px, height_px, len(self._pages) - 1, x, y, w, h)
+        self._images.append(self._image)
         return w + 18
+
+    def image(self, jpeg, width_px, height_px, box=200, indent=0, gap_after=10):
+        """A JPEG in the flow of text, at most `box` points on its longer
+        side (a drawing the patient made, 2026-11-26)."""
+        scale = box / float(max(width_px, height_px))
+        w, h = width_px * scale, height_px * scale
+        self._ensure(h)
+        self._y -= h
+        self._images.append((jpeg, width_px, height_px, len(self._pages) - 1, MARGIN + indent, self._y, w, h))
+        self._y -= gap_after
 
     def below_image(self, gap=12):
         """Move down past the photo, if it is on this page and lower."""
@@ -124,22 +136,23 @@ class Document:
 
         font1 = add(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>')
         font2 = add(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>')
-        image_ref = None
-        if self._image:
-            jpeg, wpx, hpx = self._image[:3]
-            image_ref = add(
+        image_refs = []
+        for jpeg, wpx, hpx in (img[:3] for img in self._images):
+            image_refs.append(add(
                 b'<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB '
                 b'/BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n' % (wpx, hpx, len(jpeg))
-                + jpeg + b'\nendstream')
+                + jpeg + b'\nendstream'))
         pages_index = add(None)  # filled below
         page_refs = []
         for index, ops in enumerate(self._pages):
             content = list(ops)
             resources = b'/Font << /F1 %d 0 R /F2 %d 0 R >>' % (font1, font2)
-            if self._image and self._image[3] == index:
-                _, _, _, _, x, y, w, h = self._image
-                content.insert(0, b'q %.2f 0 0 %.2f %.2f %.2f cm /Im1 Do Q' % (w, h, x, y))
-                resources += b' /XObject << /Im1 %d 0 R >>' % image_ref
+            on_page = [(n, img) for n, img in enumerate(self._images) if img[3] == index]
+            if on_page:
+                for n, (_, _, _, _, x, y, w, h) in on_page:
+                    content.insert(0, b'q %.2f 0 0 %.2f %.2f %.2f cm /Im%d Do Q' % (w, h, x, y, n + 1))
+                resources += b' /XObject << ' + b' '.join(
+                    b'/Im%d %d 0 R' % (n + 1, image_refs[n]) for n, _ in on_page) + b' >>'
             stream = b'\n'.join(content)
             content_ref = add(b'<< /Length %d >>\nstream\n' % len(stream) + stream + b'\nendstream')
             page_refs.append(add(

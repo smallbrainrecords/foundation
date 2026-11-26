@@ -16,8 +16,16 @@ load-bearing:
     chart with no date of birth), the iPad knows only that a form is
     waiting: no name, no form, no prefilled phone. Three wrong tries lock
     the form (`locked`) and the Mac says so.
-  * **One form per iPad at a time.** Sending a new one cancels the one that
-    was waiting or open on that iPad.
+  * **One hand-off per iPad at a time.** A send may carry several forms
+    (2026-11-26): they share a `batch`, open one after another in the
+    server's form order after one date-of-birth check, and each is filed and
+    reviewed on its own. Sending again cancels whatever was waiting or open
+    on that iPad. A form queued behind an open one doesn't expire while it
+    waits; its time starts when it opens.
+  * **An iPad too old for what is sent is refused** (`update_ipad`): the
+    iPad reports its build in its User-Agent, and an old build would show a
+    new kind of question as a text box, or say "hand it back" after the
+    first of several forms.
   * **Submitting files the form to the chart at once**, as a PDF document
     written here, with its text stored as the document's text so chart
     search finds it without OCR. The staff member who sent it is the
@@ -42,6 +50,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import secrets
 import uuid
 
@@ -56,7 +65,7 @@ from django.views.decorators.csrf import csrf_exempt
 
 from emr import check_in_forms as forms
 from emr import simple_pdf
-from emr.models import CheckInDevice, CheckInSession, Document, PortraitHistory, UserProfile
+from emr.models import CheckInDevice, CheckInResult, CheckInSession, Document, PortraitHistory, UserProfile
 from emr.mutation_stamp import touch_patient_stamp
 from emr.portrait_history import set_new_portrait
 from problems_app.operations import add_problem_activity
@@ -74,6 +83,38 @@ PHOTO_MAX_SIDE = 1200
 RECENT_HOURS = 12          # closed sessions still listed, so the Mac can say what happened
 _CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'  # no 0/O, 1/I/L
 OPEN = ('waiting', 'verified')
+MAX_FORMS_PER_SEND = 5
+# The first Small Brain Check-In build with the between-forms screen and the
+# AWV's answer types. Both clinic iPads must run it before either is used.
+MULTI_FORM_MIN_APP_BUILD = 92
+DRAWING_MAX_BYTES = 5 * 1024 * 1024
+STROKES_MAX_BYTES = 2 * 1024 * 1024
+_UA_BUILD = re.compile(r'SBRCheckIn(?:-debug)?/(\d+)')
+
+RESPONDENTS = {'Me, the patient': 'patient', 'A family member': 'family',
+               'A caregiver': 'caregiver', 'Someone else': 'other'}
+# What the physician records beside a positive screen (review sheet). The
+# measures' value sets are confirmed in VSAC before the quality feed codes
+# these; until then they are kept by key.
+FOLLOW_UP_TOPICS = ('depression', 'anxiety', 'falls', 'tobacco', 'alcohol', 'drugs', 'bmi',
+                    'blood_pressure', 'social_needs', 'elder_safety', 'urinary', 'cognition',
+                    'advance_care_planning')
+FOLLOW_UP_CHOICES = ('referral', 'counselling', 'medicine', 'education', 'recheck', 'declined',
+                     'none_needed')
+
+
+def minicog_enabled():
+    """The AWV's memory topic (the iPad gives the Mini-Cog). Off until the
+    author's permission for giving it on a tablet arrives."""
+    return bool(getattr(settings, 'CHECK_IN_MINICOG_ENABLED', False))
+
+
+def awv_enabled():
+    return bool(getattr(settings, 'AWV_FORM_ENABLED', True))
+
+
+def _offered(key):
+    return key in forms.FORMS and (key != 'awv' or awv_enabled())
 
 
 def enabled():
@@ -144,21 +185,58 @@ def _profile(user):
 # Expiry, done lazily: nothing on the server runs on a schedule.
 # ---------------------------------------------------------------------------
 
+def _kiosk_data(session):
+    return _json_dict(session.kiosk_data)
+
+
+def _parse_iso(text):
+    try:
+        return datetime.datetime.fromisoformat(text) if text else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_queued(session):
+    """A form of a several-form hand-off waiting behind an earlier one that
+    is still open: it doesn't expire, and it opens when that one is in."""
+    return (bool(session.batch) and session.status == 'waiting'
+            and CheckInSession.objects.filter(batch=session.batch, device_id=session.device_id,
+                                              id__lt=session.id, status__in=OPEN).exists())
+
+
 def _deadline(session):
     if session.status == 'waiting':
+        if _is_queued(session):
+            return None
         return session.created_at + datetime.timedelta(minutes=WAIT_MINUTES)
     if session.status == 'verified':
-        return (session.verified_at or session.created_at) + datetime.timedelta(minutes=FILL_MINUTES)
+        started = session.verified_at or session.created_at
+        draft_at = _parse_iso(_kiosk_data(session).get('draft_at'))
+        if draft_at and draft_at > started:
+            started = draft_at
+        return started + datetime.timedelta(minutes=FILL_MINUTES)
     return None
+
+
+def _close_rest(session, status, now):
+    """The forms queued behind `session` in its hand-off end with it."""
+    if not session.batch:
+        return []
+    rest = list(CheckInSession.objects.filter(batch=session.batch, device_id=session.device_id,
+                                              id__gt=session.id, status__in=OPEN).values_list('id', flat=True))
+    CheckInSession.objects.filter(id__in=rest).update(status=status, closed_at=now)
+    return rest
 
 
 def _expire_if_due(session, now=None):
     deadline = _deadline(session)
     if deadline is not None and (now or timezone.now()) >= deadline:
+        now = now or timezone.now()
         session.status = 'expired'
-        session.closed_at = now or timezone.now()
+        session.closed_at = now
         session.save(update_fields=['status', 'closed_at'])
-        _log('checkin_expired', session_id=session.id, device_id=session.device_id)
+        rest = _close_rest(session, 'expired', now)
+        _log('checkin_expired', session_id=session.id, device_id=session.device_id, also=rest)
         return True
     return False
 
@@ -184,6 +262,7 @@ def device_json(device, now=None):
         'paired_at': _iso(device.paired_at),
         'last_seen_at': _iso(device.last_seen_at),
         'pairing_expires_at': _iso(device.pairing_expires_at) if state == 'pairing' else None,
+        'app_build': device.app_build,
     }
 
 
@@ -197,6 +276,8 @@ def session_json(session, include_answers=False):
         'device_name': session.device.name if session.device_id else '',
         'form_key': session.form_key,
         'form_title': definition['title'] if definition else session.form_key,
+        'form_version': session.form_version,
+        'batch': session.batch,
         'status': session.status,
         'sent_by_name': _display(session.sent_by),
         'created_at': _iso(session.created_at),
@@ -211,17 +292,60 @@ def session_json(session, include_answers=False):
     }
     if include_answers:
         answers = _json_dict(session.answers)
+        kiosk = _kiosk_data(session)
+        context = kiosk.get('context') or {}
         data['answers'] = [
             {'question': q, 'answer': a}
-            for q, a in (forms.answered_lines(definition, answers) if definition else [])
+            for q, a in (forms.answered_lines(definition, answers, context, kiosk) if definition else [])
         ]
         profile = _profile(session.patient)
         data['proposed'] = _proposed_changes(session.patient, profile, answers)
-        data['flags'] = forms.flags(definition, answers) if definition else []
-        data['urgent'] = forms.urgent(definition, answers) if definition else []
-        data['scores'] = [{'name': x['name'], 'total': x['total'], 'band': x['band']}
-                          for x in (forms.scores(definition, answers) if definition else [])]
+        data['flags'] = forms.flags(definition, answers, context, kiosk) if definition else []
+        data['urgent'] = forms.urgent(definition, answers, context) if definition else []
+        data['scores'] = [{'key': x['key'], 'name': x['name'], 'total': x['total'], 'band': x['band'],
+                           'flagged': x['flagged']}
+                          for x in (forms.scores(definition, answers, context) if definition else [])]
+        data['respondent'] = _respondent(definition, answers) if definition else 'patient'
+        data['drawings'] = sorted((kiosk.get('drawings') or {}).keys())
+        data['results'] = [_result_json(r) for r in session.results.filter(superseded_by__isnull=True)
+                           .select_related('entered_by').order_by('id')]
+        minicog = _minicog_review(definition, answers, kiosk) if definition else None
+        if minicog:
+            data['minicog'] = minicog
     return data
+
+
+def _respondent(definition, answers):
+    key = definition.get('respondent_key')
+    if not key or key not in answers:
+        return 'patient'
+    return RESPONDENTS.get(answers[key], 'other')
+
+
+def _result_json(row):
+    return {'id': row.id, 'key': row.key, 'code_system': row.code_system, 'code': row.code,
+            'value': row.value, 'value_code': row.value_code, 'unit': row.unit,
+            'effective_at': _iso(row.effective_at), 'respondent': row.respondent,
+            'entered_by_name': _display(row.entered_by) if row.entered_by_id else ''}
+
+
+def _minicog_review(definition, answers, kiosk):
+    """What the review sheet needs to score the Mini-Cog: the list given,
+    what the patient said back, the suggested count (the physician confirms
+    it), and whether a clock drawing came in."""
+    version, words = forms.word_list(kiosk)
+    keys = {f['type']: f['key'] for f in forms.fields(definition)
+            if f['type'] in ('word_registration', 'word_recall', 'drawing')}
+    if not version or 'word_recall' not in keys:
+        return None
+    said = answers.get(keys['word_recall'], '')
+    drawing = (kiosk.get('drawings') or {}).get(keys.get('drawing', ''), {})
+    return {'list_version': version, 'words': words, 'said': said,
+            'suggested_words': len(forms.recalled_words(said, words)),
+            'registration': answers.get(keys.get('word_registration', '')),
+            'clock_field': keys.get('drawing'), 'has_clock': bool(drawing),
+            'clock_seconds': round((drawing.get('duration_ms') or 0) / 1000) if drawing else None,
+            'clock_pauses': drawing.get('pause_count') if drawing else None}
 
 
 def _json_list(text):
@@ -266,8 +390,14 @@ def _device_for(request):
     if device is None:
         return None
     now = timezone.now()
+    updates = {}
     if device.last_seen_at is None or now - device.last_seen_at > datetime.timedelta(seconds=60):
-        CheckInDevice.objects.filter(pk=device.pk).update(last_seen_at=now)
+        updates['last_seen_at'] = now
+    match = _UA_BUILD.search(request.META.get('HTTP_USER_AGENT', ''))
+    if match and int(match.group(1)) != device.app_build:
+        updates['app_build'] = device.app_build = int(match.group(1))
+    if updates:
+        CheckInDevice.objects.filter(pk=device.pk).update(**updates)
     return device
 
 
@@ -325,7 +455,11 @@ def kiosk_current(request):
         return _disabled()
     now = timezone.now()
     session = (CheckInSession.objects.filter(device=device, status__in=OPEN)
-               .select_related('patient').order_by('-created_at').first())
+               .select_related('patient').order_by('-created_at', '-id').first())
+    if session is not None and session.batch:
+        # The earliest form still open in the newest hand-off.
+        session = (CheckInSession.objects.filter(device=device, batch=session.batch, status__in=OPEN)
+                   .select_related('patient').order_by('id').first())
     if session is not None and _expire_if_due(session, now):
         session = None
     payload = {'success': True, 'device_name': device.name, 'session': None}
@@ -344,7 +478,23 @@ def _kiosk_session_json(session):
     }
     if session.status == 'verified':
         data.update(_kiosk_open_form(session, profile))
+        data['batch'] = _batch_json(session)
     return data
+
+
+def _batch_json(session):
+    """Where this form sits in its hand-off: "Form 2 of 3", and what comes
+    next (the between-forms screen)."""
+    if not session.batch:
+        return {'index': 1, 'count': 1, 'next_title': None, 'next_minutes': None}
+    keys = list(CheckInSession.objects.filter(batch=session.batch, device_id=session.device_id)
+                .order_by('id').values_list('id', 'form_key'))
+    ids = [i for i, _ in keys]
+    index = ids.index(session.id)
+    nxt = forms.FORMS.get(keys[index + 1][1]) if index + 1 < len(keys) else None
+    return {'index': index + 1, 'count': len(keys),
+            'next_title': nxt['title'] if nxt else None,
+            'next_minutes': nxt.get('minutes') if nxt else None}
 
 
 def _kiosk_open_form(session, profile):
@@ -356,11 +506,20 @@ def _kiosk_open_form(session, profile):
             prefill[field['key']] = forms.normalize_phone(profile.phone_number) or profile.phone_number
         elif source == 'email' and session.patient.email:
             prefill[field['key']] = session.patient.email
+    kiosk = _kiosk_data(session)
+    context = kiosk.get('context') or {}
+    version, words = forms.word_list(kiosk)
     return {
         'first_name': session.patient.first_name or '',
         'form': definition,
         'prefill': prefill,
         'has_photo': bool(session.photo and session.photo.name),
+        # Read by the form's show_if rules; never shown to the patient.
+        'context': context,
+        'meds': kiosk.get('meds') or [],
+        'minicog_words': words if context.get('minicog') else [],
+        'draft': _json_dict(session.answers),
+        'drawings': {k: v.get('ref') for k, v in (kiosk.get('drawings') or {}).items()},
     }
 
 
@@ -382,7 +541,7 @@ def kiosk_verify(request, session_id):
             return _not_found()
         if session.status == 'verified':
             return JsonResponse(dict(success=True, session=_kiosk_session_json(session)))
-        if session.status != 'waiting' or _expire_if_due(session):
+        if session.status != 'waiting' or _is_queued(session) or _expire_if_due(session):
             return _refuse('not_open', 409, status=session.status)
         profile = _profile(session.patient)
         dob = _civil_dob(profile)
@@ -403,6 +562,8 @@ def kiosk_verify(request, session_id):
                 session.closed_at = timezone.now()
                 fields += ['status', 'closed_at']
             session.save(update_fields=fields)
+            if session.status == 'locked':
+                _close_rest(session, 'locked', session.closed_at)
             _log('checkin_verify_failed', session_id=session.id, attempts=session.verify_attempts)
             if session.status == 'locked':
                 return _refuse('locked', 409, status='locked')
@@ -499,10 +660,17 @@ def kiosk_submit(request, session_id):
         if session.status != 'verified' or _expire_if_due(session):
             return _refuse('not_open', 409, status=session.status)
         definition = forms.form(session.form_key)
+        kiosk = _kiosk_data(session)
+        context = kiosk.get('context') or {}
         try:
-            answers = forms.clean_answers(definition, body.get('answers', {}))
+            answers = forms.clean_answers(definition, body.get('answers', {}), context, kiosk)
         except forms.AnswerError as error:
             return _refuse(error.code, 400, field=error.field)
+        drawings = kiosk.get('drawings') or {}
+        for field in forms.fields(definition):
+            if field['type'] == 'drawing' and field['key'] in answers and \
+                    drawings.get(field['key'], {}).get('ref') != answers[field['key']]:
+                return _refuse('bad_value', 400, field=field['key'])
         has_photo = bool(session.photo and session.photo.name)
         if definition['photo'] and definition['photo'].get('required') and not has_photo:
             return _refuse('photo_required', 400)
@@ -516,8 +684,10 @@ def kiosk_submit(request, session_id):
         if forms.fields(definition):
             session.document = _file_form(session, definition, answers, now)
         session.save(update_fields=['answers', 'status', 'submitted_at', 'submit_client_uuid', 'document'])
+        _write_results(session, definition, answers, context, now)
+        opened = _open_next(session, now)
         touch_patient_stamp(session.patient_id)
-    _log('checkin_submitted', session_id=session.id, form=session.form_key,
+    _log('checkin_submitted', session_id=session.id, form=session.form_key, next_session=opened,
          answered=len(answers), photo=has_photo, document_id=session.document_id,
          urgent=bool(forms.urgent(definition, answers)))
     return JsonResponse({'success': True, 'already': False})
@@ -543,10 +713,17 @@ def _file_form(session, definition, answers, now):
     header.append('Sent by %s' % _display(session.sent_by))
     if session.photo and session.photo.name:
         header.append('A photo was taken (it reaches the chart only when staff apply it).')
-    lines = forms.answered_lines(definition, answers)
-    flagged = forms.flags(definition, answers)
-    urgent = forms.urgent(definition, answers)
-    scored = forms.scores(definition, answers)
+    kiosk = _kiosk_data(session)
+    context = kiosk.get('context') or {}
+    items = forms.answered_items(definition, answers, context, kiosk)
+    lines = [(q, a) for _, q, a in items]
+    flagged = forms.flags(definition, answers, context, kiosk)
+    urgent = forms.urgent(definition, answers, context)
+    scored = forms.scores(definition, answers, context)
+    respondent = _respondent(definition, answers)
+    if respondent != 'patient':
+        header.append('Answered by %s (%s), not the patient' % (
+            answers.get('respondent_name') or 'someone else', answers.get(definition['respondent_key'])))
 
     doc = simple_pdf.Document()
     free = 0
@@ -574,9 +751,15 @@ def _file_form(session, definition, answers, now):
         for item in flagged:
             doc.text('- %s' % item, size=11, gap_after=2, indent=12)
         doc.space(10)
-    for question, answer in lines:
+    drawings = kiosk.get('drawings') or {}
+    for field, question, answer in items:
         doc.text(question, size=11, bold=True, gap_after=2)
-        doc.text(answer, size=11, gap_after=10, indent=12)
+        drawing = drawings.get(field['key']) if field['type'] == 'drawing' else None
+        if drawing and field['key'] in answers and _place_drawing(doc, drawing):
+            continue
+        for part in answer.split('\n'):
+            doc.text(part, size=11, gap_after=2, indent=12)
+        doc.space(8)
     if not lines:
         doc.text('(This form has no questions.)', size=11)
 
@@ -602,6 +785,167 @@ def _file_form(session, definition, answers, now):
     add_problem_activity(None, session.sent_by or patient,
                          'Added document: %s (filled in by the patient on the check-in iPad)' % name)
     return document
+
+
+def _place_drawing(doc, drawing):
+    from django.core.files.storage import default_storage
+    from PIL import Image
+    try:
+        with default_storage.open(drawing['image'], 'rb') as handle:
+            jpeg = handle.read()
+        width, height = Image.open(io.BytesIO(jpeg)).size
+    except Exception:
+        LOGGER.exception('check-in drawing unreadable while filing (non-fatal)')
+        return False
+    doc.image(jpeg, width, height, box=220, indent=12)
+    return True
+
+
+def _write_results(session, definition, answers, context, now):
+    respondent = _respondent(definition, answers)
+    rows = [CheckInResult(session=session, patient_id=session.patient_id, key=r['key'],
+                          code_system=r['system'], code=r['code'], value=r['value'],
+                          value_system=r['value_system'], value_code=r['value_code'], unit=r['unit'],
+                          effective_at=now, respondent=respondent)
+            for r in forms.results(definition, answers, context)]
+    CheckInResult.objects.bulk_create(rows)
+    return len(rows)
+
+
+def _open_next(session, now):
+    """The next form of the hand-off opens at once: the patient already
+    proved who they are. Its time starts now."""
+    if not session.batch:
+        return None
+    nxt = (CheckInSession.objects.select_for_update()
+           .filter(batch=session.batch, device_id=session.device_id, id__gt=session.id, status='waiting')
+           .order_by('id').first())
+    if nxt is None:
+        return None
+    nxt.status = 'verified'
+    nxt.verified_at = now
+    nxt.save(update_fields=['status', 'verified_at'])
+    return nxt.id
+
+
+@csrf_exempt
+def kiosk_draft(request, session_id):
+    """POST {answers} -> the answers so far, kept while the form is open, so
+    a patient called in mid-form carries on where they stopped. Counts as
+    activity for the form's time limit. Required questions aren't checked."""
+    if request.method != 'POST':
+        return _refuse('method_not_allowed', 405)
+    device = _device_for(request)
+    if device is None:
+        return _unpaired()
+    if not enabled():
+        return _disabled()
+    body = _body(request)
+    with transaction.atomic():
+        session = _device_session(device, session_id, lock=True)
+        if session is None:
+            return _not_found()
+        if session.status != 'verified' or _expire_if_due(session):
+            return _refuse('not_open', 409, status=session.status)
+        definition = forms.form(session.form_key)
+        kiosk = _kiosk_data(session)
+        try:
+            answers = forms.clean_answers(definition, body.get('answers', {}), kiosk.get('context') or {},
+                                          kiosk, partial=True)
+        except forms.AnswerError as error:
+            return _refuse(error.code, 400, field=error.field)
+        kiosk['draft_at'] = timezone.now().isoformat()
+        session.answers = json.dumps(answers)
+        session.kiosk_data = json.dumps(kiosk)
+        session.save(update_fields=['answers', 'kiosk_data'])
+    return JsonResponse({'success': True, 'saved': len(answers)})
+
+
+def _clean_drawing(raw):
+    """JPEG bytes of a drawing, on white (a transparent PNG would turn
+    black), at most PHOTO_MAX_SIDE px. None when not an image."""
+    from PIL import Image
+    try:
+        image = Image.open(io.BytesIO(raw))
+        image.load()
+    except Exception:
+        return None
+    if image.mode in ('RGBA', 'LA', 'P'):
+        image = image.convert('RGBA')
+        white = Image.new('RGB', image.size, (255, 255, 255))
+        white.paste(image, mask=image.split()[3])
+        image = white
+    else:
+        image = image.convert('RGB')
+    image.thumbnail((PHOTO_MAX_SIDE, PHOTO_MAX_SIDE))
+    out = io.BytesIO()
+    image.save(out, format='JPEG', quality=90)
+    return out.getvalue()
+
+
+@csrf_exempt
+def kiosk_drawing(request, session_id, field_key):
+    """POST multipart `image` (PNG or JPEG), optional `strokes` (JSON: the
+    strokes with their times), `duration_ms`, `pause_count` -> {ref}. The
+    iPad puts `ref` in the answers; a later upload replaces the earlier."""
+    if request.method != 'POST':
+        return _refuse('method_not_allowed', 405)
+    device = _device_for(request)
+    if device is None:
+        return _unpaired()
+    if not enabled():
+        return _disabled()
+    upload = request.FILES.get('image')
+    if upload is None:
+        return _refuse('no_file', 400)
+    if upload.size > DRAWING_MAX_BYTES:
+        return _refuse('too_large', 400)
+    jpeg = _clean_drawing(upload.read())
+    if jpeg is None:
+        return _refuse('not_an_image', 400)
+    strokes_raw = request.FILES['strokes'].read() if 'strokes' in request.FILES else \
+        request.POST.get('strokes', '').encode('utf-8')
+    if len(strokes_raw) > STROKES_MAX_BYTES:
+        return _refuse('too_large', 400)
+    try:
+        strokes = json.loads(strokes_raw) if strokes_raw else None
+    except ValueError:
+        return _refuse('bad_strokes', 400)
+
+    def _count(name):
+        try:
+            return max(0, int(request.POST.get(name, 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    from django.core.files.storage import default_storage
+    with transaction.atomic():
+        session = _device_session(device, session_id, lock=True)
+        if session is None:
+            return _not_found()
+        if session.status != 'verified' or _expire_if_due(session):
+            return _refuse('not_open', 409, status=session.status)
+        definition = forms.form(session.form_key)
+        if not any(f['key'] == field_key and f['type'] == 'drawing' for f in forms.fields(definition)):
+            return _refuse('unknown_field', 400, field=field_key)
+        kiosk = _kiosk_data(session)
+        drawings = kiosk.setdefault('drawings', {})
+        old = drawings.get(field_key) or {}
+        stem = 'check_in_drawings/%s' % uuid.uuid4().hex
+        image_name = default_storage.save(stem + '.jpg', ContentFile(jpeg))
+        strokes_name = default_storage.save(stem + '.json', ContentFile(json.dumps(strokes).encode('utf-8'))) \
+            if strokes is not None else ''
+        ref = secrets.token_urlsafe(12)
+        drawings[field_key] = {'ref': ref, 'image': image_name, 'strokes': strokes_name,
+                               'duration_ms': _count('duration_ms'), 'pause_count': _count('pause_count'),
+                               'uploaded_at': timezone.now().isoformat()}
+        session.kiosk_data = json.dumps(kiosk)
+        session.save(update_fields=['kiosk_data'])
+    for name in (old.get('image'), old.get('strokes')):
+        if name:
+            _delete_quietly(name)
+    _log('checkin_drawing', session_id=session.id, field=field_key, bytes=len(jpeg))
+    return JsonResponse({'success': True, 'ref': ref})
 
 
 def _place_photo(doc, session):
@@ -633,7 +977,8 @@ def kiosk_abandon(request, session_id):
             session.status = 'abandoned'
             session.closed_at = timezone.now()
             session.save(update_fields=['status', 'closed_at'])
-            _log('checkin_abandoned', session_id=session.id)
+            rest = _close_rest(session, 'abandoned', session.closed_at)
+            _log('checkin_abandoned', session_id=session.id, also=rest)
     return JsonResponse({'success': True, 'status': session.status})
 
 
@@ -662,7 +1007,11 @@ def mobile_check_in_devices(request):
         devices = CheckInDevice.objects.filter(revoked_at__isnull=True).order_by('name', 'id')
         return JsonResponse({'success': True, 'enabled': True,
                              'devices': [device_json(d, now) for d in devices],
-                             'forms': forms.summaries()})
+                             'forms': [f for f in forms.summaries() if _offered(f['key'])],
+                             'max_forms_per_send': MAX_FORMS_PER_SEND,
+                             'multi_form_min_app_build': MULTI_FORM_MIN_APP_BUILD,
+                             'follow_up_topics': list(FOLLOW_UP_TOPICS),
+                             'follow_up_choices': list(FOLLOW_UP_CHOICES)})
     if request.method != 'POST':
         return _refuse('method_not_allowed', 405)
     if not enabled():
@@ -723,11 +1072,57 @@ def mobile_check_in_device_remove(request, device_id):
     return JsonResponse({'success': True})
 
 
+def _clean_meds(raw):
+    """The patient's medicine list as the Mac read it from OpenEMR, kept as
+    shown: [{id, name, dose, directions}]. None when it isn't one."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 100:
+        return None
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        med_id = str(item.get('id') or '').strip()[:40]
+        name = str(item.get('name') or '').strip()[:200]
+        if not med_id or not name:
+            return None
+        out.append({'id': med_id, 'name': name, 'dose': str(item.get('dose') or '').strip()[:100],
+                    'directions': str(item.get('directions') or '').strip()[:300]})
+    if len({m['id'] for m in out}) != len(out):
+        return None
+    return out
+
+
+def _age(profile, today):
+    dob = _civil_dob(profile)
+    if dob is None:
+        return None
+    return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+
+
+def _next_word_list(patient):
+    """A different Mini-Cog list from the patient's last one (the form says
+    to use an alternative list for repeat testing)."""
+    for text in (CheckInSession.objects.filter(patient=patient, form_key='awv')
+                 .order_by('-created_at').values_list('kiosk_data', flat=True)[:5]):
+        last = _json_dict(text).get('minicog_list')
+        if last in forms.MINICOG_WORD_LISTS:
+            return last % len(forms.MINICOG_WORD_LISTS) + 1
+    return 1
+
+
+def _sessions_reply(sessions, already):
+    rows = [session_json(x) for x in sessions]
+    return JsonResponse({'success': True, 'already': already, 'session': rows[0], 'sessions': rows})
+
+
 @csrf_exempt
 @login_required
 def mobile_check_in_send(request, patient_id):
-    """POST {device_id, form_key, client_uuid} -> the session. Cancels
-    whatever was waiting or open on that iPad."""
+    """POST {device_id, form_keys: [..] (or form_key), client_uuid,
+    medicare?, first_awv?, meds?} -> the sessions, in the order they open.
+    Cancels whatever was waiting or open on that iPad."""
     if request.method != 'POST':
         return _refuse('method_not_allowed', 405)
     if not (_is_staff(request.user) and api._assert_patient_access(request.user, patient_id)):
@@ -738,23 +1133,53 @@ def mobile_check_in_send(request, patient_id):
     client_uuid = str(body.get('client_uuid') or '').strip()
     if not client_uuid or len(client_uuid) > 64:
         return _refuse('client_uuid_required', 400)
-    existing = CheckInSession.objects.filter(client_uuid=client_uuid).select_related('patient', 'device', 'sent_by').first()
-    if existing is not None:
-        if existing.patient_id != int(patient_id):
+    existing = list(CheckInSession.objects.filter(batch=client_uuid)
+                    .select_related('patient', 'device', 'sent_by').order_by('id')) or \
+        list(CheckInSession.objects.filter(client_uuid=client_uuid).select_related('patient', 'device', 'sent_by'))
+    if existing:
+        if existing[0].patient_id != int(patient_id):
             return _refuse('client_uuid_reused', 409)
-        return JsonResponse({'success': True, 'already': True, 'session': session_json(existing)})
-    form_key = str(body.get('form_key') or '')
-    definition = forms.form(form_key)
-    if definition is None:
+        return _sessions_reply(existing, True)
+
+    keys = body.get('form_keys')
+    if keys is None:
+        keys = [body.get('form_key')]
+    if not isinstance(keys, list) or not keys or not all(isinstance(k, str) for k in keys):
         return _refuse('unknown_form', 400)
+    if len(keys) > MAX_FORMS_PER_SEND:
+        return _refuse('too_many_forms', 400, most=MAX_FORMS_PER_SEND)
+    if len(set(keys)) != len(keys):
+        return _refuse('repeated_form', 400)
+    if not all(_offered(k) for k in keys):
+        return _refuse('unknown_form', 400)
+    keys.sort(key=forms.FORM_ORDER.index)
+    definitions = [forms.form(k) for k in keys]
+    for definition in definitions:
+        for included in definition.get('includes', []):
+            if included in keys:
+                return _refuse('form_included', 400, form=definition['key'], included=included)
+    meds = _clean_meds(body.get('meds'))
+    if meds is None:
+        return _refuse('bad_meds', 400)
     try:
         device_id = int(body.get('device_id'))
     except (TypeError, ValueError):
         return _refuse('device_required', 400)
-    patient = User.objects.filter(pk=patient_id).first()
+    patient = User.objects.filter(pk=patient_id).select_related('profile').first()
     if patient is None:
         return _not_found()
+    profile = _profile(patient)
     now = timezone.now()
+    context = {
+        'age': _age(profile, timezone.localdate(now)),
+        'sex': (profile.sex if profile else '') or '',
+        'medicare': body.get('medicare') is True,
+        'first_awv': body.get('first_awv') is True,
+        'has_meds_list': bool(meds),
+        'minicog': minicog_enabled(),
+    }
+    needed = max([d.get('min_app_build') or 0 for d in definitions]
+                 + ([MULTI_FORM_MIN_APP_BUILD] if len(keys) > 1 else []))
     try:
         with transaction.atomic():
             device = CheckInDevice.objects.select_for_update().filter(pk=device_id, revoked_at__isnull=True).first()
@@ -762,20 +1187,32 @@ def mobile_check_in_send(request, patient_id):
                 return _refuse('unknown_device', 400)
             if not device.token_hash:
                 return _refuse('device_not_paired', 409)
+            if needed and (device.app_build or 0) < needed:
+                return _refuse('update_ipad', 409, min_app_build=needed, app_build=device.app_build)
             replaced = list(CheckInSession.objects.filter(device=device, status__in=OPEN).values_list('id', flat=True))
             CheckInSession.objects.filter(id__in=replaced).update(status='cancelled', closed_at=now)
-            session = CheckInSession.objects.create(
-                device=device, patient=patient, sent_by=request.user,
-                form_key=definition['key'], form_version=definition['version'],
-                client_uuid=client_uuid)
+            sessions = []
+            for definition in definitions:
+                kinds = {f['type'] for f in forms.fields(definition)}
+                kiosk = {'context': context}
+                if 'med_review' in kinds:
+                    kiosk['meds'] = meds
+                if 'word_recall' in kinds:
+                    kiosk['minicog_list'] = _next_word_list(patient)
+                sessions.append(CheckInSession.objects.create(
+                    device=device, patient=patient, sent_by=request.user,
+                    form_key=definition['key'], form_version=definition['version'],
+                    client_uuid=client_uuid if len(keys) == 1 else str(
+                        uuid.uuid5(uuid.NAMESPACE_URL, 'smallbrain-checkin/%s/%s' % (client_uuid, definition['key']))),
+                    batch=client_uuid, kiosk_data=json.dumps(kiosk)))
     except IntegrityError:
-        existing = CheckInSession.objects.filter(client_uuid=client_uuid).first()
-        if existing is None:
+        existing = list(CheckInSession.objects.filter(batch=client_uuid).order_by('id'))
+        if not existing:
             raise
-        return JsonResponse({'success': True, 'already': True, 'session': session_json(existing)})
-    _log('checkin_sent', session_id=session.id, device_id=device.id, form=session.form_key,
-         actor_id=request.user.id, replaced=replaced)
-    return JsonResponse({'success': True, 'already': False, 'session': session_json(session)})
+        return _sessions_reply(existing, True)
+    _log('checkin_sent', session_ids=[x.id for x in sessions], device_id=device.id, forms=keys,
+         actor_id=request.user.id, replaced=replaced, meds=len(meds))
+    return _sessions_reply(sessions, False)
 
 
 @csrf_exempt
@@ -852,7 +1289,8 @@ def mobile_check_in_cancel(request, session_id):
             session.status = 'cancelled'
             session.closed_at = timezone.now()
             session.save(update_fields=['status', 'closed_at'])
-            _log('checkin_cancelled', session_id=session.id, actor_id=request.user.id)
+            rest = _close_rest(session, 'cancelled', session.closed_at)
+            _log('checkin_cancelled', session_id=session.id, actor_id=request.user.id, also=rest)
     return JsonResponse({'success': True, 'session': session_json(session)})
 
 
@@ -893,6 +1331,13 @@ def mobile_check_in_apply(request, session_id):
         patient = session.patient
         profile, _ = UserProfile.objects.get_or_create(user=patient)
         answers = _json_dict(session.answers)
+        # Results first: a bad entry refuses the whole review before anything
+        # reaches the chart.
+        try:
+            written = _review_results(session, body.get('results'), request.user, timezone.now())
+        except ValueError as error:
+            transaction.set_rollback(True)
+            return _refuse(str(error), 400)
         applied = []
         old = {'phone': profile.phone_number, 'email': patient.email}
         if body.get('photo') is True:
@@ -918,8 +1363,9 @@ def mobile_check_in_apply(request, session_id):
         session.reviewed_by = request.user
         session.applied = json.dumps(applied)
         session.save(update_fields=['status', 'reviewed_at', 'closed_at', 'reviewed_by', 'applied'])
-        if applied:
+        if applied or written:
             touch_patient_stamp(patient.id)
+        if applied:
             add_problem_activity(None, request.user, 'Updated from check-in: %s' % ', '.join(
                 {'photo': 'chart photo', 'phone': 'phone number', 'email': 'email address'}[a] for a in applied))
     if applied:
@@ -932,6 +1378,108 @@ def mobile_check_in_apply(request, session_id):
     _log('checkin_reviewed', session_id=session.id, applied=applied, actor_id=request.user.id)
     return JsonResponse({'success': True, 'session': session_json(session),
                          'portrait_version': portrait_version(profile)})
+
+
+def _review_results(session, raw, user, now):
+    """What the physician records on review, as coded results: the Mini-Cog
+    clock (0 or 2) and confirmed words (0-3), with the list version and the
+    total once both are in; a follow-up plan per topic. A second entry for
+    the same key replaces the first (`superseded_by`). Raises ValueError
+    naming the problem. Returns how many rows were written."""
+    if raw is None:
+        return 0
+    if not isinstance(raw, dict):
+        raise ValueError('bad_results')
+    entries = []
+    clock = raw.get('minicog_clock')
+    words = raw.get('minicog_words')
+    if clock is not None and (isinstance(clock, bool) or clock not in (0, 2)):
+        raise ValueError('bad_minicog_clock')
+    if words is not None and (isinstance(words, bool) or words not in (0, 1, 2, 3)):
+        raise ValueError('bad_minicog_words')
+    kiosk = _kiosk_data(session)
+    version = kiosk.get('minicog_list')
+    if (clock is not None or words is not None) and not version:
+        raise ValueError('no_minicog')
+    if clock is not None:
+        entries.append(('minicog_clock', '', '', str(clock)))
+    if words is not None:
+        entries.append(('minicog_words', '', '', str(words)))
+    follow = raw.get('follow_up') or {}
+    if not isinstance(follow, dict):
+        raise ValueError('bad_follow_up')
+    for topic, choice in follow.items():
+        if topic not in FOLLOW_UP_TOPICS or choice not in FOLLOW_UP_CHOICES:
+            raise ValueError('bad_follow_up')
+        entries.append(('follow_up.%s' % topic, '', '', choice))
+    if not entries:
+        return 0
+    current = {r.key: r for r in session.results.filter(superseded_by__isnull=True)}
+
+    def put(key, system, code, value):
+        row = CheckInResult.objects.create(
+            session=session, patient_id=session.patient_id, key=key, code_system=system, code=code,
+            value=value, effective_at=now, respondent='staff', entered_by=user)
+        if key in current:
+            CheckInResult.objects.filter(pk=current[key].pk).update(superseded_by=row)
+        current[key] = row
+
+    for key, system, code, value in entries:
+        put(key, system, code, value)
+    written = len(entries)
+    if clock is not None or words is not None:
+        if 'minicog_clock' in current and 'minicog_words' in current:
+            put('minicog_list', '', '', str(version))
+            total = int(current['minicog_clock'].value) + int(current['minicog_words'].value)
+            put('minicog', 'LOINC', '72233-0', str(total))
+            written += 2
+    return written
+
+
+@csrf_exempt
+@login_required
+def mobile_check_in_results(request, session_id):
+    """POST {results: {minicog_clock, minicog_words, follow_up: {topic:
+    choice}}} -> records the physician's entries on a submitted or reviewed
+    form (the review sheet can come back to them). Moves the chart's stamp."""
+    if request.method != 'POST':
+        return _refuse('method_not_allowed', 405)
+    if not enabled():
+        return _disabled()
+    body = _body(request)
+    with transaction.atomic():
+        session = _staff_session(request, session_id, lock=True)
+        if session is None:
+            return _not_found()
+        if session.status not in ('submitted', 'reviewed'):
+            return _refuse('not_submitted', 409, status=session.status)
+        try:
+            written = _review_results(session, body.get('results'), request.user, timezone.now())
+        except ValueError as error:
+            transaction.set_rollback(True)
+            return _refuse(str(error), 400)
+        if written:
+            touch_patient_stamp(session.patient_id)
+    _log('checkin_results', session_id=session.id, written=written, actor_id=request.user.id)
+    return JsonResponse({'success': True, 'session': session_json(session, include_answers=True)})
+
+
+@csrf_exempt
+@login_required
+def mobile_check_in_drawing(request, session_id, field_key):
+    """GET -> a drawing the patient made (the Mini-Cog clock), for the
+    review sheet."""
+    session = _staff_session(request, session_id)
+    if session is None:
+        return _not_found()
+    drawing = (_kiosk_data(session).get('drawings') or {}).get(field_key)
+    if not drawing:
+        return _not_found()
+    from django.core.files.storage import default_storage
+    try:
+        return FileResponse(default_storage.open(drawing['image'], 'rb'), content_type='image/jpeg')
+    except Exception:
+        return _not_found()
 
 
 # ---------------------------------------------------------------------------
