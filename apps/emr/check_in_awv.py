@@ -139,8 +139,13 @@ AWV = {
             ],
         },
         {
+            # Right after who is answering (owner 2026-11-28): language first.
+            'title': 'Your language',
+            'fields': [_annual(k) for k in ('language', 'language_other', 'interpreter')],
+        },
+        {
             'title': 'How we work together',
-            'intro': FORMS['annual']['pages'][0]['intro'],
+            'intro': base._PARTNERSHIP,
             'fields': [_annual('partnership')],
         },
         {
@@ -174,7 +179,7 @@ AWV = {
         {
             'title': 'About you',
             'fields': [_annual(k) for k in (
-                'language', 'language_other', 'interpreter', 'forms_help', 'disability', 'support',
+                'forms_help', 'disability', 'support',
                 'caregiver', 'race', 'ethnicity', 'gender_identity', 'sexual_orientation')],
         },
         {

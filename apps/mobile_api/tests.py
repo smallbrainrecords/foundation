@@ -11045,6 +11045,17 @@ class CheckInFormEngineTests(TestCase):
         for key in forms.FORM_ORDER:
             self.assertEqual(forms.validate_form(forms.form(key)), [], key)
 
+    def test_the_language_questions_come_first(self):
+        """Owner 2026-11-28: the language question earlier in the
+        questionnaire — first in the yearly update, right after "Who is
+        answering" in the wellness form, with its interpreter question."""
+        forms = self._forms()
+        annual = [f['key'] for f in forms.fields(forms.form('annual'))]
+        self.assertEqual(annual[:3], ['language', 'language_other', 'interpreter'])
+        awv = [f['key'] for f in forms.fields(forms.form('awv'))]
+        self.assertEqual(awv[:5], ['respondent', 'respondent_name', 'language', 'language_other', 'interpreter'])
+        self.assertTrue(forms.form('awv')['pages'][2]['intro'].startswith(forms._PARTNERSHIP[:40]))
+
     def test_a_rule_naming_a_later_question_is_refused(self):
         forms = self._forms()
         bad = {'pages': [{'title': 'x', 'fields': [

@@ -166,6 +166,10 @@ FORMS = {
 # structured data on the session so a feed can be built), 5.9 (interpreters),
 # 5.10 (forms in every language spoken by 5% of established patients, at a
 # plain reading level — this form is English only for now) and 10.6.
+# **Language comes first** (owner 2026-11-28): the preferred-language and
+# interpreter questions open the form (the wellness form: right after "Who
+# is answering"), so a patient who would rather use another language says so
+# before the long questions, not halfway through.
 # Depression screening is NOT here: the guidelines name PHQ-2/9 only as an
 # example tool, and the owner took PHQ-2 out of the product (2026-06-14).
 # **The partnership text describes practice policy (after-hours calls, test
@@ -192,15 +196,7 @@ FORMS['annual'] = {
     'photo': None,
     'pages': [
         {
-            'title': 'How we work together',
-            'intro': _PARTNERSHIP,
-            'fields': [
-                {'key': 'partnership', 'type': 'agree', 'required': True,
-                 'label': 'I have read how we work together.'},
-            ],
-        },
-        {
-            'title': 'About you',
+            'title': 'Your language',
             'fields': [
                 {'key': 'language', 'type': 'choice', 'required': False,
                  'label': 'What language do you prefer for your health care?',
@@ -211,6 +207,19 @@ FORMS['annual'] = {
                 {'key': 'interpreter', 'type': 'yesno', 'required': False,
                  'label': 'Would you like an interpreter at your visits?',
                  'flag_if': {'equals': True}, 'flag_label': 'Wants an interpreter'},
+            ],
+        },
+        {
+            'title': 'How we work together',
+            'intro': _PARTNERSHIP,
+            'fields': [
+                {'key': 'partnership', 'type': 'agree', 'required': True,
+                 'label': 'I have read how we work together.'},
+            ],
+        },
+        {
+            'title': 'About you',
+            'fields': [
                 {'key': 'forms_help', 'type': 'choice', 'required': False,
                  'label': 'How sure are you about filling out medical forms by yourself?',
                  'options': ['Very sure', 'Somewhat sure', 'A little sure', 'Not sure at all'],
