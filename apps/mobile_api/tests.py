@@ -10562,7 +10562,7 @@ class CheckInDeviceTests(_CheckInBase):
         data = self.client.get('/api/checkin/devices').json()
         self.assertTrue(data['enabled'])
         self.assertEqual([(d['name'], d['state']) for d in data['devices']], [('Front desk iPad', 'paired')])
-        self.assertEqual([f['key'] for f in data['forms']], ['checkin', 'annual', 'awv', 'phq9', 'gad7', 'photo'])
+        self.assertEqual([f['key'] for f in data['forms']], ['checkin', 'annual', 'awv', 'physical', 'phq9', 'gad7', 'photo'])
 
     def test_a_code_works_once_and_a_wrong_or_late_code_does_not(self):
         self._login(self.team_nurse)
@@ -11497,6 +11497,328 @@ class CheckInAwvReviewTests(_HandOffBase):
                           {'results': {'follow_up': {'depression': 'none_needed'}}})
         self.assertEqual(good.status_code, 200)
         self.assertTrue(CheckInResult.objects.filter(session_id=sid, key='follow_up.depression').exists())
+
+
+class CheckInPhysicalFormTests(TestCase):
+    """The Yearly physical's definition (2026-11-30, SBR1
+    PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part A): the wellness form's
+    questions under the same keys, values third, GAD-2 then GAD-7, smoking
+    history on both forms, and screening questions only at the right age and
+    sex."""
+
+    def _forms(self):
+        from emr import check_in_forms
+        return check_in_forms
+
+    def _fields(self, key):
+        forms = self._forms()
+        return {f['key']: f for f in forms.fields(forms.form(key))}
+
+    def test_the_topics_are_the_plans_with_values_third(self):
+        forms = self._forms()
+        self.assertEqual([p['title'] for p in forms.form('physical')['pages']], [
+            'Your language', 'How we work together', 'What matters to you', 'Your health', 'About you',
+            'Your medicines', 'Your mood', 'Habits', 'Home and life', 'Screenings', 'Planning ahead'])
+        values = forms.form('physical')['pages'][2]
+        self.assertEqual([f['key'] for f in values['fields']], ['what_matters', 'matters_most'])
+        self.assertEqual(values['fields'][0]['code'], {'system': 'LOINC', 'code': '81363-4'})
+
+    def test_every_annual_question_is_carried_unchanged(self):
+        """It counts as the PCMH yearly update, like the wellness form."""
+        forms = self._forms()
+        display_only = {'show_if', 'patient_only', 'flag_if_hidden', 'flag_if_hidden_label', 'code'}
+        physical = self._fields('physical')
+        for field in forms.fields(forms.form('annual')):
+            self.assertIn(field['key'], physical)
+            carried = {k: v for k, v in physical[field['key']].items() if k not in display_only}
+            original = {k: v for k, v in field.items() if k not in display_only}
+            self.assertEqual(carried, original, field['key'])
+        self.assertEqual(forms.form('physical')['includes'], ['annual', 'phq9', 'gad7'])
+
+    def test_shared_questions_are_carried_unchanged(self):
+        """Same key, same wording as the wellness form and the GAD-7 form,
+        so answers line up across forms."""
+        display_only = {'show_if', 'patient_only', 'flag_if_hidden', 'flag_if_hidden_label', 'lead_in', 'code'}
+        physical, awv, gad7 = self._fields('physical'), self._fields('awv'), self._fields('gad7')
+        shared = 0
+        for key, field in physical.items():
+            for other in (awv, gad7):
+                if key in other:
+                    shared += 1
+                    self.assertEqual({k: v for k, v in field.items() if k not in display_only},
+                                     {k: v for k, v in other[key].items() if k not in display_only}, key)
+        new = set(physical) - set(awv) - set(gad7)
+        self.assertEqual(new, {'colon_screened', 'colon_test', 'colon_when', 'mammogram_last', 'hysterectomy',
+                               'cervix_last', 'lung_ct_past_year'})
+        self.assertEqual(shared, len(physical) - len(new))
+        for key in ['gad7_%d' % i for i in range(1, 8)]:
+            self.assertEqual(physical[key]['label'], gad7[key]['label'])
+
+    def test_no_vaccine_sexual_health_or_pregnancy_questions(self):
+        words = re.compile(r'vaccin|immuniz|\bshots?\b|\bHIV\b|hepatitis|pregnan|sexually|\bSTI\b|condom|'
+                           r'mini-cog|clock|\bfalls?\b|\bfallen\b|hearing|\bdriv|leak', re.I)
+        for key, field in self._fields('physical').items():
+            if key == 'sexual_orientation':
+                continue  # a PCMH demographic, asked on the yearly update
+            self.assertIsNone(words.search(field['label'] + ' ' + field.get('help', '')), key)
+
+    def test_screening_questions_follow_age_and_sex(self):
+        forms = self._forms()
+        physical = forms.form('physical')
+        screening = {'colon_screened', 'mammogram_last', 'hysterectomy', 'cervix_last'}
+
+        def shown(age, sex):
+            return screening & set(forms.visible(physical, {}, {'age': age, 'sex': sex})[0])
+
+        self.assertEqual(shown(20, 'female'), set())
+        self.assertEqual(shown(21, 'female'), {'hysterectomy', 'cervix_last'})
+        self.assertEqual(shown(39, 'female'), {'hysterectomy', 'cervix_last'})
+        self.assertEqual(shown(40, 'female'), {'mammogram_last', 'hysterectomy', 'cervix_last'})
+        self.assertEqual(shown(45, 'female'), {'colon_screened', 'mammogram_last', 'hysterectomy', 'cervix_last'})
+        self.assertEqual(shown(66, 'female'), {'colon_screened', 'mammogram_last'})
+        self.assertEqual(shown(74, 'female'), {'colon_screened', 'mammogram_last'})
+        self.assertEqual(shown(75, 'female'), {'colon_screened'})
+        self.assertEqual(shown(76, 'female'), set())
+        self.assertEqual(shown(50, 'male'), {'colon_screened'})
+        self.assertEqual(shown(30, 'male'), set())
+        self.assertEqual(shown(None, 'female'), set())
+        self.assertEqual(shown(50, ''), {'colon_screened'})
+
+    def test_screening_questions_have_five_choices_or_fewer(self):
+        fields = self._fields('physical')
+        for key in ('colon_test', 'colon_when', 'mammogram_last', 'cervix_last'):
+            self.assertLessEqual(len(fields[key]['options']), 5, key)
+        self.assertEqual(fields['colon_when']['options'][1], '1 to 3 years ago')
+
+    def test_the_colon_follow_ups_and_a_hysterectomy_skip(self):
+        forms = self._forms()
+        physical = forms.form('physical')
+        ctx = {'age': 50, 'sex': 'female'}
+        shown, _ = forms.visible(physical, {'colon_screened': True}, ctx)
+        self.assertIn('colon_test', shown)
+        self.assertIn('colon_when', shown)
+        shown, _ = forms.visible(physical, {'colon_screened': False, 'hysterectomy': True}, ctx)
+        self.assertNotIn('colon_when', shown)
+        self.assertNotIn('cervix_last', shown)
+        shown, _ = forms.visible(physical, {'hysterectomy': False}, ctx)
+        self.assertIn('cervix_last', shown)
+
+    def test_smoking_history_is_asked_on_both_forms_of_smokers_50_to_80(self):
+        forms = self._forms()
+        from emr import check_in_awv
+        for key in ('awv', 'physical'):
+            fields = self._fields(key)
+            for expected in check_in_awv.SMOKING_HISTORY:
+                self.assertEqual(fields[expected['key']], expected, (key, expected['key']))
+            order = [f['key'] for f in forms.fields(forms.form(key))]
+            self.assertEqual(order.index('pack_years'), order.index('tobacco_quit') + 1, key)
+            self.assertEqual(order.index('quit_year'), order.index('pack_years') + 1, key)
+
+            def shown(age, tobacco):
+                answers = {'tobacco': tobacco, 'respondent': 'Me, the patient'}
+                return {'pack_years', 'quit_year'} & set(forms.visible(forms.form(key), answers,
+                                                                                 {'age': age})[0])
+
+            self.assertEqual(shown(60, 'I used to, but I quit'), {'pack_years', 'quit_year'}, key)
+            self.assertEqual(shown(50, 'Yes, every day'), {'pack_years'}, key)
+            self.assertEqual(shown(80, 'Yes, some days'), {'pack_years'}, key)
+            self.assertEqual(shown(49, 'Yes, every day'), set(), key)
+            self.assertEqual(shown(81, 'I used to, but I quit'), set(), key)
+            self.assertEqual(shown(60, 'I have never used it'), set(), key)
+            self.assertEqual(shown(None, 'Yes, every day'), set(), key)
+
+    def test_the_lung_question_needs_twenty_pack_years(self):
+        forms = self._forms()
+        physical = forms.form('physical')
+        ctx = {'age': 62}
+        answers = {'tobacco': 'I used to, but I quit', 'pack_years': 20}
+        self.assertIn('lung_ct_past_year', forms.visible(physical, answers, ctx)[0])
+        self.assertNotIn('lung_ct_past_year', forms.visible(physical, dict(answers, pack_years=19), ctx)[0])
+        # Pack-years from someone too young to be asked them don't count.
+        self.assertNotIn('lung_ct_past_year', forms.visible(physical, answers, {'age': 45})[0])
+        with self.assertRaises(forms.AnswerError):
+            forms.clean_answers(physical, dict(answers, quit_year=1900), ctx, partial=True)
+
+    def test_gad2_then_the_rest_of_the_gad7_scored_like_the_phq(self):
+        forms = self._forms()
+        physical = forms.form('physical')
+        calm = {'gad7_1': 'Several days', 'gad7_2': 'Several days'}
+        shown, _ = forms.visible(physical, calm)
+        self.assertNotIn('gad7_3', shown)
+        self.assertEqual([(s['key'], s['total'], s['band']) for s in forms.scores(physical, calm)],
+                         [('gad2', 2, 'negative')])
+        worried = {'gad7_%d' % i: 'More than half the days' for i in range(1, 8)}
+        shown, _ = forms.visible(physical, worried)
+        self.assertIn('gad7_7', shown)
+        scored = {s['key']: s for s in forms.scores(physical, worried)}
+        self.assertEqual((scored['gad2']['total'], scored['gad2']['band']), (4, 'positive'))
+        self.assertEqual((scored['gad7']['total'], scored['gad7']['band']), (14, 'moderate'))
+        self.assertIn('GAD-2 positive 4 (positive)', forms.flags(physical, worried))
+        self.assertIn('GAD-7 anxiety score 14 (moderate)', forms.flags(physical, worried))
+        # A positive GAD-2 with the rest unanswered has no GAD-7 total.
+        partial = dict(worried)
+        del partial['gad7_5']
+        self.assertNotIn('gad7', {s['key'] for s in forms.scores(physical, partial)})
+        with self.assertRaises(forms.AnswerError):
+            forms.clean_answers(physical, dict(partial, partnership=True, phq9_1='Not at all',
+                                               phq9_2='Not at all'))
+
+    def test_coded_results(self):
+        forms = self._forms()
+        physical = forms.form('physical')
+        answers = {'phq9_1': 'Not at all', 'phq9_2': 'Several days',
+                   'gad7_1': 'Nearly every day', 'gad7_2': 'Several days',
+                   'gad7_3': 'Not at all', 'gad7_4': 'Not at all', 'gad7_5': 'Not at all',
+                   'gad7_6': 'Not at all', 'gad7_7': 'Several days',
+                   'what_matters': 'Coaching my daughter', 'tobacco': 'I used to, but I quit',
+                   'pack_years': 25, 'quit_year': 2015}
+        rows = {r['key']: r for r in forms.results(physical, answers, {'age': 58})}
+        self.assertEqual((rows['phq2']['code'], rows['phq2']['value']), ('55758-7', '1'))
+        self.assertEqual(rows['depression_screen']['value_code'], '428171000124102')
+        self.assertEqual((rows['gad7']['code'], rows['gad7']['value']), ('70274-6', '5'))
+        self.assertNotIn('gad2', rows)  # no confirmed code yet
+        self.assertEqual(rows['what_matters']['code'], '81363-4')
+        self.assertEqual((rows['pack_years']['code'], rows['pack_years']['value'], rows['pack_years']['unit']),
+                         ('8664-5', '25', 'pack-years'))
+        self.assertEqual((rows['quit_year']['code'], rows['quit_year']['value']),
+                         ('74010-0', '2015'))
+        self.assertEqual(rows['tobacco']['code'], '72166-2')
+
+    def test_past_and_family_history_only_on_a_first_physical(self):
+        forms = self._forms()
+        physical = forms.form('physical')
+        shown, _ = forms.visible(physical, {}, {'first_physical': True})
+        self.assertIn('past_history', shown)
+        self.assertIn('family_history', shown)
+        shown, _ = forms.visible(physical, {}, {'first_physical': False, 'first_awv': True})
+        self.assertNotIn('past_history', shown)
+
+    def test_the_summaries_say_who_each_wellness_form_is_for(self):
+        forms = self._forms()
+        listed = {s['key']: s for s in forms.summaries()}
+        self.assertEqual((listed['physical']['non_medicare_only'], listed['physical']['min_age'],
+                          listed['physical']['medicare_only'], listed['physical']['min_app_build']),
+                         (True, 18, False, 92))
+        self.assertEqual((listed['awv']['medicare_only'], listed['awv']['non_medicare_only'],
+                          listed['awv']['min_age']), (True, False, None))
+        self.assertEqual(list(listed), ['checkin', 'annual', 'awv', 'physical', 'phq9', 'gad7', 'photo'])
+
+
+class CheckInPhysicalTests(_HandOffBase):
+    """The Yearly physical end to end: who it may be sent for, the context it
+    reads, filing and coded results."""
+
+    MEDS = [{'id': 'oe-9', 'name': 'Sertraline', 'dose': '50 mg', 'directions': 'daily'}]
+
+    def _set_patient(self, dob=None, sex=None):
+        profile = self.patient.profile
+        if dob is not None:
+            profile.date_of_birth = timezone.make_aware(datetime.datetime.combine(dob, datetime.time()),
+                                                        timezone.get_default_timezone())
+        if sex is not None:
+            profile.sex = sex
+        profile.save()
+
+    def _years_ago(self, years):
+        today = timezone.localdate()
+        if (today.month, today.day) == (2, 29):
+            today = today.replace(day=28)
+        return today.replace(year=today.year - years)
+
+    def test_the_list_offers_it_with_who_it_is_for(self):
+        self._login(self.team_nurse)
+        listed = {f['key']: f for f in self.client.get('/api/checkin/devices').json()['forms']}
+        self.assertEqual((listed['physical']['non_medicare_only'], listed['physical']['min_age'],
+                          listed['physical']['title']), (True, 18, 'Yearly physical'))
+        with override_settings(PHYSICAL_FORM_ENABLED=False):
+            keys = [f['key'] for f in self.client.get('/api/checkin/devices').json()['forms']]
+            self.assertNotIn('physical', keys)
+            self.assertEqual(self._send_many(['physical']).json()['error'], 'unknown_form')
+
+    def test_who_it_may_be_sent_for(self):
+        cases = [
+            (['physical', 'awv'], {}, 'form_conflict'),
+            (['physical'], {'medicare': True}, 'form_not_for_medicare'),
+            (['physical', 'annual'], {}, 'form_included'),
+            (['physical', 'gad7'], {}, 'form_included'),
+        ]
+        for n, (keys, extra, error) in enumerate(cases):
+            response = self._send_many(keys, client_uuid='refused-%d' % n, **extra)
+            self.assertEqual((response.status_code, response.json()['error']), (400, error), keys)
+        self._set_patient(dob=self._years_ago(17))
+        response = self._send_many(['physical'], client_uuid='too-young')
+        self.assertEqual((response.status_code, response.json()['error'], response.json()['min_age']),
+                         (400, 'form_not_for_age', 18))
+        self.assertEqual(CheckInSession.objects.count(), 0)
+        # Eighteen today is old enough; so is a chart with no date of birth.
+        self._set_patient(dob=self._years_ago(18))
+        self.assertEqual(self._send_many(['physical'], client_uuid='eighteen').status_code, 200)
+        self.patient.profile.date_of_birth = None
+        self.patient.profile.save()
+        self.assertEqual(self._send_many(['physical'], client_uuid='no-dob').status_code, 200)
+        # An iPad too old for one-a-screen forms is refused it.
+        CheckInDevice.objects.filter(pk=self.device_id).update(app_build=88)
+        self.assertEqual(self._send_many(['physical'], client_uuid='old-ipad').json()['error'], 'update_ipad')
+
+    def test_the_ipad_gets_its_context_and_a_first_physical_asks_history(self):
+        self._set_patient(dob=self._years_ago(52), sex='female')
+        sid = self._sent_ids(['physical'], client_uuid='p-1', meds=self.MEDS)[0]
+        opened = self._verify(sid, dob=self._years_ago(52).isoformat()).json()['session']
+        self.assertEqual(opened['form']['key'], 'physical')
+        context = opened['context']
+        self.assertEqual((context['age'], context['sex'], context['first_physical'], context['has_meds_list']),
+                         (52, 'female', True, True))
+        self.assertEqual([m['name'] for m in opened['meds']], ['Sertraline'])
+        answers = {'partnership': True, 'phq9_1': 'Not at all', 'phq9_2': 'Not at all',
+                   'gad7_1': 'Not at all', 'gad7_2': 'Not at all', 'past_history': 'Appendix out 1990'}
+        self.assertEqual(self._submit(sid, answers=answers).status_code, 200)
+        self.assertIn('Appendix out 1990', CheckInSession.objects.get(pk=sid).document.extracted_text)
+        # The next one is not a first: past history isn't asked, and a stray
+        # answer to it is dropped.
+        nxt = self._sent_ids(['physical'], client_uuid='p-2')[0]
+        opened = self._verify(nxt, dob=self._years_ago(52).isoformat()).json()['session']
+        self.assertFalse(opened['context']['first_physical'])
+        self.assertEqual(self._submit(nxt, answers=answers, client_uuid='sub-2').status_code, 200)
+        self.assertNotIn('past_history', json.loads(CheckInSession.objects.get(pk=nxt).answers))
+
+    def test_submitting_files_the_form_and_writes_coded_results(self):
+        self._set_patient(dob=self._years_ago(58), sex='female')
+        sid = self._sent_ids(['physical'], client_uuid='p-3', meds=self.MEDS)[0]
+        self._verify(sid, dob=self._years_ago(58).isoformat())
+        answers = {
+            'language': 'English', 'partnership': True,
+            'what_matters': 'Hiking with my husband', 'matters_most': ['Being with family and friends',
+                                                                       'Hobbies and things I enjoy'],
+            'med_review': {'items': [{'id': 'oe-9', 'status': 'taking'}]},
+            'phq9_1': 'Not at all', 'phq9_2': 'Not at all',
+            'gad7_1': 'More than half the days', 'gad7_2': 'Several days',
+            'gad7_3': 'Several days', 'gad7_4': 'Not at all', 'gad7_5': 'Not at all',
+            'gad7_6': 'Not at all', 'gad7_7': 'Not at all',
+            'tobacco': 'I used to, but I quit', 'pack_years': 30, 'quit_year': 2016,
+            'lung_ct_past_year': False, 'colon_screened': True, 'colon_test': 'Colonoscopy',
+            'colon_when': '5 to 10 years ago', 'mammogram_last': '1 to 2 years ago', 'hysterectomy': True,
+            'cervix_last': 'Never',  # hidden by the hysterectomy answer: dropped
+        }
+        response = self._submit(sid, answers=answers)
+        self.assertEqual(response.status_code, 200, response.content)
+        session = CheckInSession.objects.get(pk=sid)
+        kept = json.loads(session.answers)
+        self.assertNotIn('cervix_last', kept)
+        self.assertEqual(kept['colon_when'], '5 to 10 years ago')
+        rows = {r.key: r for r in CheckInResult.objects.filter(session=session)}
+        self.assertEqual((rows['gad7'].code, rows['gad7'].value), ('70274-6', '4'))
+        self.assertEqual((rows['pack_years'].value, rows['quit_year'].value), ('30', '2016'))
+        self.assertEqual(rows['what_matters'].value, 'Hiking with my husband')
+        self.assertEqual(rows['depression_screen'].value_code, '428171000124102')
+        document = session.document
+        self.assertTrue(document.document_name.startswith('Yearly physical form '))
+        text = document.extracted_text
+        self.assertIn('GAD-2: 3 (positive)', text)
+        self.assertIn('Have you had a low-dose CT scan of your lungs in the past year?\nNo', text)
+        self._login(self.team_nurse)
+        review = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]
+        self.assertIn('GAD-2 positive 3 (positive)', review['flags'])
+        self.assertEqual(review['form_key'], 'physical')
 
 
 class UserPortraitUploadTests(_RBACTestBase):

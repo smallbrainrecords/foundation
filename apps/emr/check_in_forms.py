@@ -45,6 +45,13 @@ A form may carry `scoring`: [{key, name, items: [field keys], bands:
 [[low, high, label]], flag_at, flag_label}] — a total is reported only when
 every item is answered; a total at or above `flag_at` is flagged.
 
+Who a form is for (2026-11-30): `medicare_only` (the Medicare wellness form)
+or `non_medicare_only` with `min_age` (the Yearly physical: adults not on
+Medicare). The Mac's Check-In list offers a form by these, and the send
+refuses one that breaks them (`form_conflict`, `form_not_for_medicare`,
+`form_not_for_age`). `includes` names forms whose questions a form already
+asks, so they aren't sent with it.
+
 Owner decisions still open (PLAN_IPAD_CHECK_IN_2026-11.md): which questions
 the clinic wants. These two forms are the starting point.
 """
@@ -411,7 +418,7 @@ FORMS['gad7'] = {
 }
 
 
-FORM_ORDER = ('checkin', 'annual', 'awv', 'phq9', 'gad7', 'photo')
+FORM_ORDER = ('checkin', 'annual', 'awv', 'physical', 'phq9', 'gad7', 'photo')
 
 # The Mini-Cog's published word lists (standardized form v. 01.19.16). A
 # repeat test uses a different list; the version is recorded with the score.
@@ -446,7 +453,9 @@ def summaries():
              'includes': list(FORMS[k].get('includes', [])),
              'suggests': list(FORMS[k].get('suggests', [])),
              'min_app_build': FORMS[k].get('min_app_build'),
-             'medicare_only': bool(FORMS[k].get('medicare_only'))}
+             'medicare_only': bool(FORMS[k].get('medicare_only')),
+             'non_medicare_only': bool(FORMS[k].get('non_medicare_only')),
+             'min_age': FORMS[k].get('min_age')}
             for k in FORM_ORDER if k in FORMS]
 
 
@@ -1015,3 +1024,7 @@ def results(definition, answers, context=None):
 from emr.check_in_awv import AWV  # noqa: E402  (the form uses the helpers above)
 
 FORMS['awv'] = AWV
+
+from emr.check_in_physical import PHYSICAL  # noqa: E402  (copies questions from the forms above)
+
+FORMS['physical'] = PHYSICAL

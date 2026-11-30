@@ -20,6 +20,9 @@ Questionnaire" and the instruments named in the plan. Owner rulings,
     (Patient Priorities Care values, IHI Age-Friendly "What Matters").
   * Code status is not asked; the stretching question sits with the falls
     screen; the core-muscle question is dropped; prayer or meditation stays.
+  * **Smoking history** (pack-years, the year they quit) for current and
+    former smokers aged 50-80, for lung screening (owner, 2026-11-29; the
+    Yearly physical asks the same two questions, `SMOKING_HISTORY`).
 
 Scored instruments keep their published wording: PHQ-2/PHQ-9, CDC STEADI
 "Stay Independent", AUDIT-C, the three-item loneliness scale, the Hunger
@@ -108,6 +111,33 @@ _IADLS = ['Shopping', 'Cooking', 'Housework', 'Laundry', 'Using the telephone',
           'Taking medicines the right way', 'Managing money', 'Getting places beyond walking distance']
 
 _HELPED = {'key': 'home_helper', 'equals': True}
+
+# Smoking history for lung screening (owner, 2026-11-29: asked on this form
+# and the Yearly physical, of current and former smokers aged 50-80). The
+# lung screening rule is 20 or more pack-years, smoking now or quit within 15
+# years; the form asks, and the screening module decides.
+EVER_SMOKED = ['Yes, every day', 'Yes, some days', 'I used to, but I quit']
+
+
+def ages(low, high):
+    """`ctx.age` from `low` to `high`, both included. An unknown age (a chart
+    with no date of birth) shows nothing."""
+    return {'all': [{'key': 'ctx.age', 'at_least': low}, {'not': {'key': 'ctx.age', 'at_least': high + 1}}]}
+
+
+SMOKING_HISTORY = [
+    {'key': 'pack_years', 'type': 'number', 'required': False, 'min': 0, 'max': 200,
+     'unit': 'pack-years', 'code': LOINC('8664-5'),
+     'show_if': {'all': [ages(50, 80), {'key': 'tobacco', 'any_of': list(EVER_SMOKED)}]},
+     'label': 'About how many pack-years have you smoked?',
+     'help': 'Packs a day times the number of years you smoked. For example, 1 pack a day for 20 years is 20; '
+             'half a pack a day for 30 years is 15. Use 0 if you never smoked cigarettes.'},
+    {'key': 'quit_year', 'type': 'number', 'required': False, 'min': 1920, 'max': 2100,
+     'code': LOINC('74010-0'),
+     'show_if': {'all': [ages(50, 80), {'key': 'tobacco', 'equals': 'I used to, but I quit'}]},
+     'label': 'In what year did you quit smoking?',
+     'help': 'Your best guess is fine.'},
+]
 
 AWV = {
     'key': 'awv',
@@ -316,6 +346,7 @@ AWV = {
                 {'key': 'tobacco_quit', 'type': 'yesno', 'required': False,
                  'show_if': {'key': 'tobacco', 'any_of': ['Yes, every day', 'Yes, some days']},
                  'label': 'Would you like help to quit?'},
+            ] + copy.deepcopy(SMOKING_HISTORY) + [
                 {'key': 'auditc_1', 'type': 'choice', 'required': False,
                  'label': 'How often do you have a drink containing alcohol?',
                  'options': ['Never', 'Monthly or less', '2-4 times a month', '2-3 times a week',

@@ -114,8 +114,20 @@ def awv_enabled():
     return bool(getattr(settings, 'AWV_FORM_ENABLED', True))
 
 
+def physical_enabled():
+    """The Yearly physical (2026-11-30); `PHYSICAL_FORM_ENABLED=false` hides
+    it from the Mac's list and refuses a send of it."""
+    return bool(getattr(settings, 'PHYSICAL_FORM_ENABLED', True))
+
+
 def _offered(key):
-    return key in forms.FORMS and (key != 'awv' or awv_enabled())
+    if key not in forms.FORMS:
+        return False
+    if key == 'awv':
+        return awv_enabled()
+    if key == 'physical':
+        return physical_enabled()
+    return True
 
 
 def enabled():
@@ -1123,7 +1135,15 @@ def _sessions_reply(sessions, already):
 def mobile_check_in_send(request, patient_id):
     """POST {device_id, form_keys: [..] (or form_key), client_uuid,
     medicare?, first_awv?, meds?} -> the sessions, in the order they open.
-    Cancels whatever was waiting or open on that iPad."""
+    Cancels whatever was waiting or open on that iPad.
+
+    Who a form is for is checked here too (2026-11-30), so an older Mac that
+    lists every form can't break the rule: a form for Medicare patients and
+    one for patients without Medicare never go together (`form_conflict`), a
+    form for patients without Medicare isn't sent with `medicare: true`
+    (`form_not_for_medicare`), and a form with `min_age` isn't sent for a
+    younger patient (`form_not_for_age`; a chart with no date of birth is
+    let through, as the Mac can't tell either)."""
     if request.method != 'POST':
         return _refuse('method_not_allowed', 405)
     if not (_is_staff(request.user) and api._assert_patient_access(request.user, patient_id)):
@@ -1159,6 +1179,12 @@ def mobile_check_in_send(request, patient_id):
         for included in definition.get('includes', []):
             if included in keys:
                 return _refuse('form_included', 400, form=definition['key'], included=included)
+    for_medicare = [d['key'] for d in definitions if d.get('medicare_only')]
+    not_for_medicare = [d['key'] for d in definitions if d.get('non_medicare_only')]
+    if for_medicare and not_for_medicare:
+        return _refuse('form_conflict', 400, form=not_for_medicare[0], other=for_medicare[0])
+    if not_for_medicare and body.get('medicare') is True:
+        return _refuse('form_not_for_medicare', 400, form=not_for_medicare[0])
     meds = _clean_meds(body.get('meds'))
     if meds is None:
         return _refuse('bad_meds', 400)
@@ -1171,11 +1197,19 @@ def mobile_check_in_send(request, patient_id):
         return _not_found()
     profile = _profile(patient)
     now = timezone.now()
+    age = _age(profile, timezone.localdate(now))
+    for definition in definitions:
+        if definition.get('min_age') and age is not None and age < definition['min_age']:
+            return _refuse('form_not_for_age', 400, form=definition['key'], min_age=definition['min_age'])
     context = {
-        'age': _age(profile, timezone.localdate(now)),
+        'age': age,
         'sex': (profile.sex if profile else '') or '',
         'medicare': body.get('medicare') is True,
         'first_awv': body.get('first_awv') is True,
+        # Past and family history are asked on a first Yearly physical: none
+        # filled in before (open question 1 of the plan, its default).
+        'first_physical': not CheckInSession.objects.filter(
+            patient=patient, form_key='physical', status__in=('submitted', 'reviewed')).exists(),
         'has_meds_list': bool(meds),
         'minicog': minicog_enabled(),
     }
