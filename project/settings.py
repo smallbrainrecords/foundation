@@ -97,6 +97,15 @@ DOCUMENT_EDIT_ENABLED = env.bool('DOCUMENT_EDIT_ENABLED', default=True)
 # each chart as it is opened, with no app update.
 OFFLINE_COPY_ENABLED = env.bool('OFFLINE_COPY_ENABLED', default=True)
 
+# The screening module on Fit and well (emr.screening, apps.mobile_api.screening;
+# SBR1 PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B, 2026-11-30). OFF unless
+# set, so deploying the code changes nothing: the screening routes answer
+# `enabled: false` (the list) or 503 (every write), and check-in answers are not
+# turned into screening events (`screening_from_check_ins` converts them later).
+# SCREENING_ENABLED=true on the service switches it on; false again quiets every
+# Mac with no app update.
+SCREENING_ENABLED = env.bool('SCREENING_ENABLED', default=False)
+
 # Per-patient access check on the mobile chart endpoint (mobile_patient_full).
 # ON since 2026-11-22, after a month report-only with nobody it would have
 # refused. PATIENT_FULL_ACCESS_ENFORCED=false on the service is the emergency

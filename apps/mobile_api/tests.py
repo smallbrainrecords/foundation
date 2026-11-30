@@ -43,6 +43,7 @@ from emr.models import (
     TodoProblem,
     ProblemLabel,
     MyStoryTab, MyStoryTextComponent, MyStoryTextComponentEntry,
+    ScreeningEvent, ScreeningNote, ScreeningPlan,
 )
 
 
@@ -3704,6 +3705,7 @@ class StampCoverageSweepTests(TestCase):
         'mobile_offline_charts',
         'mobile_offline_files',
         'mobile_offline_file_urls',
+        'mobile_patient_screenings',
     }
 
     @staticmethod
@@ -13763,6 +13765,7 @@ class CommandStampSweepTests(TestCase):
         'doc_stats': 'read-only report',
         'dump_encounter_family_subset': 'read-only export',
         'encounter_stats': 'read-only report',
+        'import_colon_screening': 'screening rows, which no chart copy holds (the app reads the screening list)',
         'import_inbound_faxes': 'pool documents, on no chart until assign (which stamps)',
         'inactivate_dormant_patients': 'active flags, which every offline chart list carries',
         'list_encounter_ids': 'read-only report',
@@ -13778,6 +13781,7 @@ class CommandStampSweepTests(TestCase):
         'report_chart_access': 'read-only report',
         'report_document_renames': 'read-only report',
         'report_search_list_timing': 'read-only report',
+        'screening_from_check_ins': 'screening rows, which no chart copy holds (the app reads the screening list)',
         'sync_team': 'access, which every offline chart list carries',
         'todo_stats': 'read-only report',
         'user_stats': 'read-only report',
@@ -13939,3 +13943,341 @@ class MobileProblemOrderTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         orders = {p['id']: p['sort_order'] for p in json.loads(resp.content)['problems']}
         self.assertEqual(orders, {self.a.id: 1, self.b.id: 0, self.c.id: None})
+
+
+def _screening_dob(age, days_after_birthday=10):
+    """A Detroit-midnight date of birth (the storage canon) for someone `age` today."""
+    from emr.screening import add_years
+    day = add_years(timezone.localdate(), -age) - datetime.timedelta(days=days_after_birthday)
+    return timezone.make_aware(datetime.datetime(day.year, day.month, day.day), timezone.get_default_timezone())
+
+
+@override_settings(SCREENING_ENABLED=True)
+class MobileScreeningRouteTests(TestCase):
+    """The screening module's routes (2026-11-30; apps.mobile_api.screening).
+
+    Owner decisions this pins: staff read and record; only physicians and
+    mid-levels mark "not appropriate" or set a next due date or high risk; a
+    report must be this chart's document; the status is worked out on read.
+    """
+
+    PW = 'top_secret'
+
+    def setUp(self):
+        def user(name, role):
+            person = User.objects.create_user(username=name, password=self.PW, email='%s@example.com' % name)
+            UserProfile.objects.create(user=person, role=role)
+            return person
+        self.doctor = user('scr_doc', 'physician')
+        self.nurse = user('scr_nurse', 'nurse')
+        self.midlevel = user('scr_np', 'mid-level')
+        self.secretary = user('scr_sec', 'secretary')
+        self.admin = user('scr_admin', 'admin')
+        self.patient = user('scr_pt', 'patient')
+        self.second = user('scr_pt2', 'patient')
+        for member in (self.nurse, self.midlevel, self.secretary):
+            PhysicianTeam.objects.create(physician=self.doctor, member=member)
+        for patient in (self.patient, self.second):
+            PatientController.objects.create(physician=self.doctor, patient=patient)
+        UserProfile.objects.filter(user=self.patient).update(sex='female', date_of_birth=_screening_dob(56))
+        UserProfile.objects.filter(user=self.second).update(sex='male', date_of_birth=_screening_dob(70))
+        self.report = Document.objects.create(patient=self.patient, author=self.doctor,
+                                              document_name='Colonoscopy report')
+        self.their_report = Document.objects.create(patient=self.second, author=self.doctor,
+                                                    document_name='SECOND CHART colonoscopy')
+
+    def send(self, user, method, path, body=None):
+        client = Client()
+        if user is not None:
+            client.force_login(user)
+        return client.generic(method, path, json.dumps(body or {}), content_type='application/json')
+
+    def url(self, tail, patient=None):
+        return '/api/patient/%d/%s' % ((patient or self.patient).id, tail)
+
+    def screenings(self, user=None, patient=None):
+        response = self.send(user or self.nurse, 'GET', self.url('screenings', patient))
+        self.assertEqual(response.status_code, 200, response.content)
+        return {row['screening']: row for row in response.json()['screenings']}
+
+    def record(self, user=None, screening='colon', **body):
+        body.setdefault('test_type', 'colonoscopy')
+        body.setdefault('performed_on', (timezone.localdate() - datetime.timedelta(days=400)).isoformat())
+        return self.send(user or self.nurse, 'POST', self.url('screening/%s/event' % screening), body)
+
+    def test_switched_off_the_list_is_empty_and_writes_refused(self):
+        with override_settings(SCREENING_ENABLED=False):
+            listed = self.send(self.doctor, 'GET', self.url('screenings'))
+            self.assertEqual(listed.json(), {'success': True, 'enabled': False, 'screenings': []})
+            refused = self.record(self.doctor)
+            self.assertEqual((refused.status_code, refused.json()), (503, {'error': 'screening_disabled'}))
+        self.assertFalse(ScreeningEvent.objects.exists())
+
+    def test_the_list_has_the_six_screenings_worked_out_today(self):
+        response = self.send(self.secretary, 'GET', self.url('screenings')).json()
+        self.assertEqual(response['rule_version'], 1)
+        self.assertEqual([r['screening'] for r in response['screenings']],
+                         ['colon', 'breast', 'cervix', 'lung', 'bone_density', 'aaa'])
+        rows = {r['screening']: r for r in response['screenings']}
+        self.assertEqual({k: r['status'] for k, r in rows.items()},
+                         {'colon': 'due', 'breast': 'due', 'cervix': 'due', 'lung': 'needs_info',
+                          'bone_density': 'not_yet_due', 'aaa': 'does_not_apply'})
+        self.assertEqual(rows['lung']['missing'], ['smoking history'])
+        self.assertEqual(response['patient']['age'], 56)
+        self.assertIn('USPSTF', rows['colon']['rule']['source'])
+        self.assertIn('DIFFERS', rows['colon']['rule']['aafp'])
+        self.assertEqual(rows['colon']['rule']['code'], 'Z12.11')
+        self.assertGreater(rows['colon']['days_overdue'], 0)
+
+    def test_staff_record_a_result_and_it_counts(self):
+        response = self.record(self.nurse, result='normal', result_detail='no polyps')
+        self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()
+        self.assertEqual(body['screening']['status'], 'up_to_date')
+        self.assertEqual((body['event']['source'], body['event']['entered_by_name'], body['already']),
+                         ('staff', 'scr_nurse', False))
+        self.assertEqual(body['screening']['covering_event_id'], body['event']['id'])
+        self.assertTrue(PatientMutationStamp.objects.filter(patient=self.patient).exists())
+
+    def test_with_a_chart_document_it_is_a_report(self):
+        event = self.record(document_id=self.report.id).json()['event']
+        self.assertEqual((event['source'], event['document_id'], event['document_name'], event['patient_reported']),
+                         ('report', self.report.id, 'Colonoscopy report', False))
+
+    def test_another_chart_s_document_is_refused(self):
+        response = self.record(self.doctor, document_id=self.their_report.id)
+        self.assertEqual((response.status_code, response.json()['error']), (404, 'document_not_on_chart'))
+        self.assertFalse(ScreeningEvent.objects.exists())
+
+    def test_what_is_not_a_screening_test_is_refused(self):
+        cases = [
+            (dict(screening='nose'), 404, 'unknown_screening'),
+            (dict(test_type='mammogram'), 400, 'bad_test_type'),
+            (dict(performed_on=(timezone.localdate() + datetime.timedelta(days=1)).isoformat()), 400, 'date_in_future'),
+            (dict(performed_on='1950-01-01'), 400, 'before_birth'),
+            (dict(performed_on='last spring'), 400, 'bad_date'),
+            (dict(result='fine'), 400, 'bad_result'),
+        ]
+        for body, status, error in cases:
+            response = self.record(**body)
+            with self.subTest(body=body):
+                self.assertEqual((response.status_code, response.json()['error']), (status, error))
+        self.assertFalse(ScreeningEvent.objects.exists())
+        self.assertFalse(PatientMutationStamp.objects.filter(patient=self.patient).exists())
+
+    def test_a_retry_returns_the_first_row_and_another_chart_s_key_is_refused(self):
+        key = '5c1e3a2b-8d4f-4c6a-9b7e-0f1a2b3c4d5e'
+        first = self.record(client_uuid=key).json()
+        again = self.record(client_uuid=key).json()
+        self.assertEqual((again['already'], again['event']['id']), (True, first['event']['id']))
+        self.assertEqual(ScreeningEvent.objects.count(), 1)
+        response = self.send(self.doctor, 'POST', self.url('screening/colon/event', self.second),
+                             {'test_type': 'fit', 'performed_on': '2025-01-02', 'client_uuid': key})
+        self.assertEqual((response.status_code, response.json()['error']), (409, 'client_uuid_reused'))
+        self.assertEqual(ScreeningEvent.objects.get().patient_id, self.patient.id)
+
+    def test_declined_is_due_again_in_a_year_and_can_be_taken_back(self):
+        body = self.send(self.secretary, 'POST', self.url('screening/breast/declined'), {}).json()
+        row = body['screening']
+        self.assertEqual((row['status'], row['plan']['declined_by_name']), ('declined', 'scr_sec'))
+        from emr.screening import add_years
+        self.assertEqual(row['due_on'], add_years(timezone.localdate(), 1).isoformat())
+        back = self.send(self.secretary, 'POST', self.url('screening/breast/declined'), {'declined': False}).json()
+        self.assertEqual((back['screening']['status'], back['screening']['plan']['declined_on']), ('due', None))
+
+    def test_only_physicians_and_mid_levels_mark_not_appropriate(self):
+        path = self.url('screening/cervix/not-appropriate')
+        for user in (self.nurse, self.secretary, self.admin):
+            response = self.send(user, 'POST', path, {'reason': 'Hysterectomy'})
+            with self.subTest(user=user.username):
+                self.assertEqual((response.status_code, response.json()['error']),
+                                 (404, 'physicians_and_mid_levels_only'))
+        self.assertFalse(ScreeningPlan.objects.exists())
+        marked = self.send(self.midlevel, 'POST', path, {'reason': 'Hysterectomy'}).json()['screening']
+        self.assertEqual((marked['status'], marked['plan']['not_appropriate_by_name'], marked['reason']),
+                         ('not_appropriate', 'scr_np', 'Not appropriate: Hysterectomy.'))
+        undone = self.send(self.doctor, 'POST', path, {'not_appropriate': False}).json()['screening']
+        self.assertEqual((undone['status'], undone['plan']['not_appropriate']), ('due', False))
+
+    def test_a_physician_sets_the_next_due_date_or_high_risk(self):
+        path = self.url('screening/colon/plan')
+        refused = self.send(self.nurse, 'POST', path, {'next_due': '2030-05-01'})
+        self.assertEqual(refused.status_code, 404)
+        row = self.send(self.doctor, 'POST', path, {'next_due': '2030-05-01'}).json()['screening']
+        self.assertEqual((row['due_on'], row['due_basis'], row['plan']['next_due_set_by_name']),
+                         ('2030-05-01', 'physician', 'scr_doc'))
+        cleared = self.send(self.doctor, 'POST', path, {'next_due': None}).json()['screening']
+        self.assertEqual((cleared['due_basis'], cleared['plan']['next_due']), ('start', None))
+        self.assertEqual(self.send(self.doctor, 'POST', path, {}).json()['error'], 'nothing_to_change')
+        risky = self.send(self.midlevel, 'POST', path, {'risk': 'high', 'risk_factors': 'Father, colon cancer at 52'})
+        plan = risky.json()['screening']['plan']
+        self.assertEqual((plan['risk'], plan['risk_set_by_name'], plan['risk_factors']),
+                         ('high', 'scr_np', 'Father, colon cancer at 52'))
+
+    def test_high_risk_screens_outside_the_group(self):
+        aaa = self.screenings()['aaa']
+        self.assertEqual(aaa['status'], 'does_not_apply')
+        self.send(self.doctor, 'POST', self.url('screening/aaa/plan'), {'risk': 'high'})
+        self.assertEqual(self.screenings()['aaa']['status'], 'due')
+
+    def test_notes(self):
+        key = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d'
+        body = self.send(self.secretary, 'POST', self.url('screening/colon/note'),
+                         {'text': 'Wants to do Cologuard', 'client_uuid': key}).json()
+        self.assertEqual((body['note']['text'], body['note']['author_name']), ('Wants to do Cologuard', 'scr_sec'))
+        again = self.send(self.secretary, 'POST', self.url('screening/colon/note'),
+                          {'text': 'Wants to do Cologuard', 'client_uuid': key}).json()
+        self.assertTrue(again['already'])
+        self.assertEqual(ScreeningNote.objects.count(), 1)
+        empty = self.send(self.secretary, 'POST', self.url('screening/colon/note'), {'text': '  '})
+        self.assertEqual(empty.json()['error'], 'text_required')
+        self.assertEqual(len(self.screenings()['colon']['notes']), 1)
+
+    def test_a_report_linked_to_what_the_patient_said(self):
+        told = ScreeningEvent.objects.create(
+            patient=self.patient, screening='colon', test_type='colonoscopy',
+            performed_on=timezone.localdate() - datetime.timedelta(days=3 * 365),
+            reported_range='1–3 years ago', source='patient')
+        listed = self.screenings()['colon']['events'][0]
+        self.assertTrue(listed['patient_reported'])
+        path = self.url('screening-event/%d/document' % told.id)
+        linked = self.send(self.nurse, 'POST', path, {'document_id': self.report.id,
+                                                      'performed_on': '2024-02-03', 'result': 'normal'}).json()
+        event = linked['event']
+        self.assertEqual((event['source'], event['patient_reported'], event['document_id'],
+                          event['performed_on'], event['reported_range']),
+                         ('patient', False, self.report.id, '2024-02-03', ''))
+        unlinked = self.send(self.nurse, 'DELETE', path).json()['event']
+        self.assertEqual((unlinked['document_id'], unlinked['patient_reported']), (None, True))
+
+    def test_a_link_never_crosses_charts(self):
+        theirs = ScreeningEvent.objects.create(patient=self.second, screening='colon', test_type='fit',
+                                               performed_on='2025-01-02', source='staff')
+        mine = ScreeningEvent.objects.create(patient=self.patient, screening='colon', test_type='fit',
+                                             performed_on='2025-01-02', source='staff')
+        through_mine = self.send(self.doctor, 'POST', self.url('screening-event/%d/document' % theirs.id),
+                                 {'document_id': self.report.id})
+        self.assertEqual(through_mine.status_code, 404)
+        their_document = self.send(self.doctor, 'POST', self.url('screening-event/%d/document' % mine.id),
+                                   {'document_id': self.their_report.id})
+        self.assertEqual((their_document.status_code, their_document.json()['error']),
+                         (404, 'document_not_on_chart'))
+        self.assertFalse(ScreeningEvent.objects.filter(document__isnull=False).exists())
+
+    def test_a_report_moved_to_another_chart_is_no_longer_named(self):
+        self.record(document_id=self.report.id)
+        Document.objects.filter(pk=self.report.pk).update(patient=self.second, document_name='MOVED AWAY')
+        response = self.send(self.nurse, 'GET', self.url('screenings'))
+        event = {r['screening']: r for r in response.json()['screenings']}['colon']['events'][0]
+        self.assertEqual((event['document_id'], event['document_moved'], event['document_name']), (None, True, ''))
+        self.assertNotIn(b'MOVED AWAY', response.content)
+
+    def test_patients_get_json_404_and_the_signed_out_the_sign_in_page(self):
+        own = self.send(self.patient, 'GET', self.url('screenings'))
+        self.assertEqual((own.status_code, own.json()), (404, {'error': 'not_found'}))
+        self.assertEqual(self.send(self.patient, 'POST', self.url('screening/colon/note'), {'text': 'x'}).status_code, 404)
+        signed_out = self.send(None, 'GET', self.url('screenings'))
+        self.assertEqual(signed_out.status_code, 302)
+
+    def test_staff_without_the_chart_are_refused_by_the_gate(self):
+        outsider = User.objects.create_user(username='scr_out', password=self.PW)
+        UserProfile.objects.create(user=outsider, role='nurse')
+        response = self.send(outsider, 'GET', self.url('screenings'))
+        self.assertEqual((response.status_code, response.json()), (404, {'error': 'patient_unavailable'}))
+
+    def test_smoking_answers_on_the_wellness_form_decide_lung_screening(self):
+        CheckInSession.objects.create(
+            patient=self.second, form_key='awv', status='submitted', client_uuid='awv-smoke',
+            submitted_at=timezone.now() - datetime.timedelta(days=3),
+            answers=json.dumps({'tobacco': 'I used to, but I quit', 'pack_years': 30,
+                                'quit_year': timezone.localdate().year - 5}))
+        response = self.send(self.doctor, 'GET', self.url('screenings', self.second)).json()
+        rows = {r['screening']: r for r in response['screenings']}
+        self.assertEqual((rows['lung']['status'], rows['aaa']['status']), ('due', 'due'))
+        self.assertEqual(response['patient']['smoking']['status'], 'former')
+        self.assertIn('Medicare wellness form', response['patient']['smoking']['from'])
+
+
+class CheckInScreeningHistoryTests(_HandOffBase):
+    """Screening history the patient gives on a wellness form becomes
+    patient-reported screening events (2026-11-30; emr.screening_check_in).
+
+    The questions themselves are segment A's; here the wellness form is
+    given fixture questions under the keys the module reads.
+    """
+
+    SCREENING_PAGE = {'title': 'Screenings', 'fields': [
+        {'key': 'colon_screened', 'type': 'yesno', 'required': False,
+         'label': 'Have you had a colonoscopy or a stool test for colon cancer?'},
+        {'key': 'colon_test', 'type': 'choice', 'required': False,
+         'show_if': {'key': 'colon_screened', 'equals': True}, 'label': 'Which one?',
+         'options': ['A colonoscopy', 'A stool test, such as FIT or Cologuard', 'A CT colonography', 'Not sure']},
+        {'key': 'colon_when', 'type': 'choice', 'required': False,
+         'show_if': {'key': 'colon_screened', 'equals': True}, 'label': 'When?',
+         'options': ['In the past year', '1–3 years ago', '3–5 years ago', '5–10 years ago',
+                     'More than 10 years ago']},
+        {'key': 'mammogram_last', 'type': 'choice', 'required': False, 'label': 'Your last mammogram',
+         'options': ['In the past year', '1–2 years ago', 'More than 2 years ago', 'Never', 'Not sure']},
+        {'key': 'hysterectomy', 'type': 'yesno', 'required': False,
+         'label': 'Have you had a hysterectomy that removed your cervix?'},
+        {'key': 'pack_years', 'type': 'number', 'required': False, 'min': 0, 'max': 200, 'label': 'Pack-years'},
+    ]}
+    SCREENING_ANSWERS = {'colon_screened': True, 'colon_test': 'A colonoscopy', 'colon_when': '5–10 years ago',
+                         'mammogram_last': '1–2 years ago', 'hysterectomy': True, 'pack_years': 30}
+
+    def setUp(self):
+        super().setUp()
+        import copy
+        from emr import check_in_forms
+        awv = copy.deepcopy(check_in_forms.FORMS['awv'])
+        awv['pages'].append(copy.deepcopy(self.SCREENING_PAGE))
+        patcher = mock.patch.dict(check_in_forms.FORMS, {'awv': awv})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _submitted_awv(self, client_uuid='awv-scr'):
+        sid = self._sent_ids(['awv'], client_uuid=client_uuid, meds=CheckInAwvTests.MEDS, medicare=True)[0]
+        self.assertEqual(self._verify(sid).status_code, 200)
+        answers = dict(CheckInAwvTests.STEADI_ALL, **CheckInAwvTests.ANSWERS)
+        answers.update(self.SCREENING_ANSWERS)
+        response = self._submit(sid, answers=answers)
+        self.assertEqual(response.status_code, 200, response.content)
+        return sid
+
+    @override_settings(SCREENING_ENABLED=True)
+    def test_submitting_records_what_the_patient_said(self):
+        sid = self._submitted_awv()
+        events = {e.screening: e for e in ScreeningEvent.objects.filter(patient=self.patient)}
+        self.assertEqual(set(events), {'colon', 'breast'})
+        from emr.screening import add_years
+        today = timezone.localdate()
+        self.assertEqual((events['colon'].test_type, events['colon'].performed_on, events['colon'].reported_range),
+                         ('colonoscopy', add_years(today, -10), '5–10 years ago'))
+        self.assertEqual((events['breast'].performed_on, events['breast'].source), (add_years(today, -2), 'patient'))
+        self.assertEqual({e.check_in_session_id for e in events.values()}, {sid})
+        note = ScreeningNote.objects.get(patient=self.patient)
+        self.assertIn('hysterectomy', note.text)
+        # The form itself is filed as always.
+        self.assertIsNotNone(CheckInSession.objects.get(pk=sid).document_id)
+
+    def test_with_the_module_off_nothing_is_recorded_until_the_catch_up(self):
+        sid = self._submitted_awv()
+        self.assertFalse(ScreeningEvent.objects.exists())
+        from django.core.management import call_command
+        out = io.StringIO()
+        call_command('screening_from_check_ins', stdout=out)
+        self.assertIn('%-30s: 2' % 'events to record', out.getvalue())
+        self.assertFalse(ScreeningEvent.objects.exists())
+        call_command('screening_from_check_ins', '--apply', stdout=io.StringIO())
+        self.assertEqual(ScreeningEvent.objects.filter(check_in_session_id=sid).count(), 2)
+        call_command('screening_from_check_ins', '--apply', stdout=out)
+        self.assertEqual(ScreeningEvent.objects.count(), 2)
+
+    @override_settings(SCREENING_ENABLED=True)
+    def test_a_failure_here_never_costs_the_patient_the_form(self):
+        with mock.patch('emr.screening_check_in.record', side_effect=RuntimeError('broken')):
+            sid = self._submitted_awv()
+        session = CheckInSession.objects.get(pk=sid)
+        self.assertEqual(session.status, 'submitted')
+        self.assertIsNotNone(session.document_id)
+        self.assertFalse(ScreeningEvent.objects.exists())
