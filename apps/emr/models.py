@@ -2450,3 +2450,126 @@ class MissingStoredFile(models.Model):
     key = models.CharField(max_length=40, unique=True)
     file_path = models.TextField()
     checked_on = models.DateTimeField(default=timezone.now)
+
+
+# ---------------------------------------------------------------------------
+# The screening module on Fit and well (2026-11-30; SBR1
+# PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B): colon, breast, cervix,
+# lung, bone density and the one-time aortic aneurysm ultrasound. The rules
+# and the status are `emr.screening`; the routes `apps.mobile_api.screening`.
+# A screening is named by its key in `emr.screening.SCREENINGS` ('colon',
+# 'breast', 'cervix', 'lung', 'bone_density', 'aaa'), never by a choice list
+# here: the rule table is the one place the keys and test types live.
+# ---------------------------------------------------------------------------
+
+class ScreeningPlan(models.Model):
+    """What the practice decided about one screening for one patient
+    (2026-11-30). One row per (patient, screening), made the first time
+    anything is decided; a screening with no row follows the routine rules.
+
+    **The status is never stored.** It moves with the calendar (a screening
+    comes due on a day nobody writes anything), so `emr.screening.status`
+    works it out on every read from this row, the patient's
+    `ScreeningEvent`s, age, sex and today. These fields are its inputs:
+
+      * `risk` 'high' (a physician or mid-level): screen this patient even
+        outside the routine group (colon before 45, a woman under 65 for
+        bone density). `risk_set_*` says who and when; the old colon module's
+        risk assessment comes over the same way.
+      * `next_due`: a date a physician or mid-level set (after an abnormal
+        result, or a repeat interval of their choosing). It holds until a
+        test performed after the day it was set.
+      * `declined_on`: the patient declined; due again 12 months later.
+      * `not_appropriate_at`: stops the screening until someone undoes it
+        (a hysterectomy, limited life expectancy). Physicians and mid-levels
+        only; `not_appropriate_reason` says why.
+      * `ordered_on`: an order is out; no new reminder until a result
+        arrives or 90 days pass. Nothing writes it yet: the screening todo's
+        check-off will (SBR1 plan, "Todos").
+      * `risk_factors`: text, one factor a line (the old module's factors).
+      * `rule_version`: the rules in force when the row was last written.
+    """
+    patient = models.ForeignKey(User, related_name='screening_plans', on_delete=models.CASCADE)
+    screening = models.CharField(max_length=20)
+    risk = models.CharField(max_length=10, default='normal')
+    risk_set_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    risk_set_at = models.DateTimeField(null=True, blank=True)
+    risk_factors = models.TextField(blank=True, default='')
+    next_due = models.DateField(null=True, blank=True)
+    next_due_set_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    next_due_set_at = models.DateTimeField(null=True, blank=True)
+    declined_on = models.DateField(null=True, blank=True)
+    declined_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    not_appropriate_at = models.DateTimeField(null=True, blank=True)
+    not_appropriate_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    not_appropriate_reason = models.CharField(max_length=255, blank=True, default='')
+    ordered_on = models.DateField(null=True, blank=True)
+    ordered_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    rule_version = models.PositiveSmallIntegerField(default=1)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['patient', 'screening'], name='emr_screeningplan_one')]
+
+
+class ScreeningEvent(models.Model):
+    """One screening test for a patient (2026-11-30): a colonoscopy, a FIT,
+    a mammogram, dated the day it was done.
+
+    `source` says who entered it:
+      * 'report'  — from a filed report (recorded with a chart document);
+      * 'patient' — the patient's answer on the check-in iPad (a Yearly
+        physical or Medicare wellness form). A range ("1–3 years ago")
+        counts as its older end, so a reminder is never late; the patient's
+        words stay in `reported_range`. It stops the reminder (owner
+        decision 7) but shows as patient-reported until a report is linked;
+      * 'staff'   — "record a result" or "done elsewhere" on Fit and well;
+      * 'legacy'  — imported from the old colon module.
+    `document` is the linked report, whatever the source. `test_type` ''
+    means not stated (the patient was not sure which test); it counts with
+    the shortest interval of its screening. `result` is 'normal',
+    'abnormal' or 'not_stated'; `result_detail` keeps the words ("adenomatous
+    polyps", "BI-RADS 2"). `client_uuid` makes a retried write return the
+    first row: the app's key, or one derived from the check-in session or the
+    old module's row. `check_in_session` is the form a patient answer came
+    from.
+    """
+    patient = models.ForeignKey(User, related_name='screening_events', on_delete=models.CASCADE)
+    screening = models.CharField(max_length=20)
+    test_type = models.CharField(max_length=30, blank=True, default='')
+    performed_on = models.DateField()
+    reported_range = models.CharField(max_length=60, blank=True, default='')
+    result = models.CharField(max_length=12, default='not_stated')
+    result_detail = models.CharField(max_length=255, blank=True, default='')
+    note = models.TextField(blank=True, default='')
+    source = models.CharField(max_length=10)
+    document = models.ForeignKey('Document', null=True, blank=True, related_name='screening_events',
+                                 on_delete=models.SET_NULL)
+    check_in_session = models.ForeignKey('CheckInSession', null=True, blank=True, related_name='+',
+                                         on_delete=models.SET_NULL)
+    entered_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    entered_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+    client_uuid = models.UUIDField(null=True, blank=True, unique=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['patient', 'screening', 'performed_on'], name='emr_screenevent_pat')]
+
+
+class ScreeningNote(models.Model):
+    """A note on one screening for one patient (2026-11-30): staff's "add a
+    note" ('staff'), the old colon module's notes ('legacy'), or something a
+    check-in form said that a person must act on ('patient': a reported
+    hysterectomy, which only a physician or mid-level may turn into "not
+    appropriate"). Notes are never edited; `client_uuid` as on events."""
+    patient = models.ForeignKey(User, related_name='screening_notes', on_delete=models.CASCADE)
+    screening = models.CharField(max_length=20)
+    text = models.TextField()
+    source = models.CharField(max_length=10, default='staff')
+    author = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(default=timezone.now)
+    client_uuid = models.UUIDField(null=True, blank=True, unique=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['patient', 'screening', 'created_at'], name='emr_screennote_pat')]

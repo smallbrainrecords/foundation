@@ -7,6 +7,7 @@ from . import office
 from . import waiting_faxes
 from . import chart_fax
 from . import offline_copy
+from . import screening
 
 urlpatterns = [
     url(r'^healthz/?$', views.mobile_healthz),
@@ -129,6 +130,18 @@ urlpatterns = [
     # of problem (read-only; emr.todo_suggestions)
     url(r'^patient/(?P<patient_id>\d+)/problem/(?P<problem_id>\d+)/todo-suggestions$',
         views.mobile_todo_suggestions),
+    # The screening module on Fit and well (2026-11-30): the six screenings
+    # with their status, and staff's decisions. Off unless SCREENING_ENABLED.
+    # See apps/mobile_api/screening.py.
+    url(r'^patient/(?P<patient_id>\d+)/screenings$', screening.mobile_patient_screenings),
+    url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/event$', screening.mobile_screening_record),
+    url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/declined$', screening.mobile_screening_declined),
+    url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/not-appropriate$',
+        screening.mobile_screening_not_appropriate),
+    url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/plan$', screening.mobile_screening_plan),
+    url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/note$', screening.mobile_screening_note),
+    url(r'^patient/(?P<patient_id>\d+)/screening-event/(?P<event_id>\d+)/document$',
+        screening.mobile_screening_event_document),
     # Label catalog
     url(r'^labels/$', views.mobile_create_label),
     url(r'^labels/(?P<label_id>\d+)$', views.mobile_update_label),

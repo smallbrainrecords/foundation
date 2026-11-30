@@ -24,8 +24,8 @@ from emr.models import (
     MyStoryTextComponentEntry, Observation, ObservationComponent,
     ObservationPinToProblem, ObservationValue, PatientController, PatientImage,
     PatientMutationStamp, PhysicianTeam, Problem, ProblemActivity, ProblemLabel,
-    ProblemNote, ProblemRelationship, TaggedToDoOrder, ToDo, ToDoComment,
-    TodoActivity, TodoProblem, UserProfile,
+    ProblemNote, ProblemRelationship, ScreeningEvent, ScreeningNote, ScreeningPlan,
+    TaggedToDoOrder, ToDo, ToDoComment, TodoActivity, TodoProblem, UserProfile,
 )
 from apps.mobile_api import urls as api_urls
 
@@ -64,6 +64,9 @@ def body_of(response):
     return response.content
 
 
+# The screening routes answer only with the module switched on; the sweeps
+# must reach their real code, not the "switched off" refusal.
+@override_settings(SCREENING_ENABLED=True)
 class Clinic(TestCase):
     """A physician with a patient and a team; the people who are none of those."""
 
@@ -148,6 +151,15 @@ class Clinic(TestCase):
             device=device, patient=patient, sent_by=by, form_key='check_in',
             status='submitted', client_uuid=str(uuid.uuid4()),
             answers=json.dumps({'reason': mark}))
+        c['screening_plan'] = ScreeningPlan.objects.create(
+            patient=patient, screening='colon', risk='high', risk_factors=mark + ' factors')
+        c['screening_event'] = ScreeningEvent.objects.create(
+            patient=patient, screening='colon', test_type='colonoscopy',
+            performed_on='2024-03-01', result='normal', note=mark + ' result', source='report',
+            document=d, entered_by=by, client_uuid=uuid.uuid4())
+        c['screening_note'] = ScreeningNote.objects.create(
+            patient=patient, screening='colon', text=mark + ' screening note', author=by,
+            client_uuid=uuid.uuid4())
         return c
 
     def url_ids(self, patient, chart, story=False):
@@ -163,6 +175,7 @@ class Clinic(TestCase):
             'component_id': (chart['story'] if story else chart['component']).id,
             'value_id': chart['value'].id, 'session_id': chart['session'].id,
             'device_id': chart['device'].id, 'team_id': self.doctor.id,
+            'event_id': chart['screening_event'].id, 'screening': 'colon',
         }
 
 
@@ -327,6 +340,13 @@ class ChartIsolationSweepTests(Clinic):
             rows(MyStoryTextComponentEntry.objects.filter(component_id=c['story'].id), 'id', 'text'),
             rows(MyStoryTextComponentEntry.objects.filter(patient_id=pid), 'id', 'text'),
             rows(CheckInSession.objects.filter(id=c['session'].id), 'status', 'applied'),
+            rows(ScreeningPlan.objects.filter(patient_id=pid),
+                 'id', 'screening', 'risk', 'risk_factors', 'next_due', 'declined_on',
+                 'not_appropriate_at', 'ordered_on'),
+            rows(ScreeningEvent.objects.filter(patient_id=pid),
+                 'id', 'screening', 'test_type', 'performed_on', 'result', 'note', 'document_id'),
+            rows(ScreeningEvent.objects.filter(document_id=c['document'].id), 'id', 'patient_id'),
+            rows(ScreeningNote.objects.filter(patient_id=pid), 'id', 'text'),
             rows(PatientMutationStamp.objects.filter(patient_id=pid), 'last_mutation_at'),
         ]
 
@@ -356,6 +376,10 @@ class ChartIsolationSweepTests(Clinic):
             'accomplished': True, 'is_active': False, 'is_controlled': True,
             'is_all': True, 'new_password': 'changed-pass-9', 'email': 'changed@example.test',
             'username': 'made%d' % n, 'password': 'changed-pass-9', 'role': 'physician',
+            'test_type': 'colonoscopy', 'performed_on': '2025-01-02', 'result': 'abnormal',
+            'result_detail': 'changed', 'declined': n % 2 == 0, 'declined_on': '2025-01-02',
+            'not_appropriate': n % 2 == 0, 'reason': 'changed', 'next_due': '2030-01-02',
+            'risk': 'normal', 'risk_factors': 'changed',
         }
 
     def sweep(self, attacker):

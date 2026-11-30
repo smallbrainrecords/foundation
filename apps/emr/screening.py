@@ -1,0 +1,508 @@
+"""The screening module's rules and status (2026-11-30).
+
+SBR1 PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B: colon, breast,
+cervix, lung, bone density and the one-time abdominal aortic aneurysm
+ultrasound, tracked on every Fit and well problem.
+
+Pure: nothing here reads or writes the database. `status()` takes the
+patient's plan row for the screening (or None), its screening events, the
+date of birth, sex, smoking history and today, and says where the screening
+stands. The models (`emr.models.ScreeningPlan`, `ScreeningEvent`) fit its
+arguments as they are; so does any object with the same attributes, which is
+how the tests and the import's dry run call it.
+
+**Rules version 1** is the USPSTF's routine screening. The owner follows his
+association, the AAFP (decision 18), which adopts the USPSTF's
+recommendations; each rule names its source and says where the AAFP differs.
+A new version is a reviewed code change: move `RULE_VERSION` and say what
+changed. The plan asks for the owner's read of every rule before launch.
+
+Statuses (the first seven are the plan's; the last three exist so the
+function never has to guess):
+
+  due              the due date has come (overdue included)
+  coming_due       due within the next 30 days
+  up_to_date       done within its interval (or once, for a one-time test)
+  declined         the patient declined; due again 12 months after
+  not_appropriate  stopped by a physician or mid-level until undone
+  not_yet_due      the patient reaches the starting age later
+  ordered          an order is out: no new reminder until a result arrives
+                   or 90 days pass
+  abnormal         the last result was abnormal: a physician or mid-level
+                   sets the next due date (decision 9)
+  does_not_apply   outside the screened group: the other sex, past the upper
+                   age, never smoked, too few pack-years, quit too long ago
+  needs_info       the rule cannot decide without a date of birth, the sex
+                   or a smoking history
+
+Load-bearing rules:
+  * A test whose type was not stated counts with the shortest interval of its
+    screening, and a patient's time range counts as its older end (the caller
+    dates it so): a reminder is never late because of what wasn't said.
+  * The due date is the latest day any normal (or not-stated) test covers, so
+    a FIT after a colonoscopy never shortens the colonoscopy's ten years.
+  * An abnormal last result ends the routine interval: the screening waits
+    for a physician's date and says so.
+  * A physician's date (`next_due`) or high risk puts the patient in the
+    screened group whatever the age, sex or smoking rules say. The date holds
+    until a test performed after the day it was set (a test of that same day
+    is the one the physician was answering).
+  * "Ordered" and "declined" count only when they are no older than the last
+    test: a test performed after them answers them.
+  * Tests dated after today are ignored (they cannot have been done).
+"""
+import datetime
+from dataclasses import dataclass
+
+from django.conf import settings
+
+RULE_VERSION = 1
+
+COMING_DUE_DAYS = 30
+DECLINED_YEARS = 1          # due again 12 months after declining (decision 8)
+ORDERED_DAYS = 90           # an open order quiets the reminder this long
+
+ONCE = 'once'               # a one-time test, or a repeat only a physician sets
+
+COLON = 'colon'
+BREAST = 'breast'
+CERVIX = 'cervix'
+LUNG = 'lung'
+BONE_DENSITY = 'bone_density'
+AAA = 'aaa'
+SCREENINGS = (COLON, BREAST, CERVIX, LUNG, BONE_DENSITY, AAA)
+
+NORMAL, ABNORMAL, NOT_STATED = 'normal', 'abnormal', 'not_stated'
+RESULTS = (NORMAL, ABNORMAL, NOT_STATED)
+SOURCES = ('report', 'patient', 'staff', 'legacy')
+
+DUE = 'due'
+COMING_DUE = 'coming_due'
+UP_TO_DATE = 'up_to_date'
+DECLINED = 'declined'
+NOT_APPROPRIATE = 'not_appropriate'
+NOT_YET_DUE = 'not_yet_due'
+ORDERED = 'ordered'
+ABNORMAL_RESULT = 'abnormal'
+DOES_NOT_APPLY = 'does_not_apply'
+NEEDS_INFO = 'needs_info'
+STATUSES = (DUE, COMING_DUE, UP_TO_DATE, DECLINED, NOT_APPROPRIATE, NOT_YET_DUE, ORDERED,
+            ABNORMAL_RESULT, DOES_NOT_APPLY, NEEDS_INFO)
+
+TEST_NAMES = {
+    'colonoscopy': 'colonoscopy',
+    'fit': 'FIT',
+    'fobt': 'guaiac stool test',
+    'stool_dna': 'stool DNA test (Cologuard)',
+    'stool_test': 'stool test (FIT or Cologuard, not stated)',
+    'ct_colonography': 'CT colonography',
+    'flexible_sigmoidoscopy': 'flexible sigmoidoscopy',
+    'mammogram': 'mammogram',
+    'cytology': 'Pap test (cytology)',
+    'hpv': 'HPV test',
+    'cotest': 'Pap and HPV co-test',
+    'ldct': 'low-dose CT of the chest',
+    'dexa': 'DEXA scan',
+    'aaa_ultrasound': 'aortic ultrasound',
+}
+
+
+@dataclass(frozen=True)
+class Rule:
+    key: str
+    title: str
+    sex: str | None              # 'female' / 'male'; None for everyone
+    min_age: int
+    max_age: int | None          # the last year of age screened; None = no end
+    intervals: dict              # test type -> years, or ONCE
+    code: str                    # the ICD-10-CM screening code an order carries
+    source: str
+    url: str
+    aafp: str                    # where the AAFP stands, and any difference
+    note: str = ''
+    under_30_years: int | None = None    # cervix: every test counts this many years before 30
+    min_pack_years: int | None = None    # lung
+    quit_within_years: int | None = None  # lung
+    ever_smoked: bool = False            # aaa
+
+    def shortest(self):
+        years = [y for y in self.intervals.values() if y != ONCE]
+        return min(years) if years else ONCE
+
+    def population(self):
+        """The screened group in words."""
+        who = {None: 'Adults', 'female': 'Women', 'male': 'Men'}[self.sex]
+        ages = '%d and older' % self.min_age if self.max_age is None else '%d to %d' % (self.min_age, self.max_age)
+        extra = ''
+        if self.min_pack_years:
+            extra = ' with %d or more pack-years who smoke now or quit within %d years' % (
+                self.min_pack_years, self.quit_within_years)
+        elif self.ever_smoked:
+            extra = ' who have ever smoked'
+        return '%s %s%s' % (who, ages, extra)
+
+
+RULES = {
+    COLON: Rule(
+        key=COLON, title='Colon cancer screening', sex=None, min_age=45, max_age=75,
+        intervals={'colonoscopy': 10, 'fit': 1, 'fobt': 1, 'stool_dna': 3, 'stool_test': 1,
+                   'ct_colonography': 5, 'flexible_sigmoidoscopy': 5},
+        code='Z12.11',
+        source='USPSTF 2021, Colorectal Cancer: Screening (grade A at 50 to 75, grade B at 45 to 49): '
+               'colonoscopy every 10 years, FIT or high-sensitivity guaiac test every year, stool DNA '
+               'every 1 to 3 years, CT colonography or flexible sigmoidoscopy every 5 years.',
+        url='https://www.uspreventiveservicestaskforce.org/uspstf/recommendation/colorectal-cancer-screening',
+        aafp='DIFFERS at 45 to 49: the AAFP (2021) recommends screening at 50 to 75 and finds the '
+             'evidence insufficient at 45 to 49 (an "I" statement, not a recommendation against). This '
+             'table starts at 45, as the plan says, until the owner decides.',
+        note='Stool DNA uses 3 years (the labelled interval). A stool test whose type was not stated '
+             'counts as a FIT (1 year). High risk is set by a physician.',
+    ),
+    BREAST: Rule(
+        key=BREAST, title='Breast cancer screening', sex='female', min_age=40, max_age=74,
+        intervals={'mammogram': 2},
+        code='Z12.31',
+        source='USPSTF 2024, Breast Cancer: Screening (grade B): a mammogram every 2 years at 40 to 74.',
+        url='https://www.uspreventiveservicestaskforce.org/uspstf/recommendation/breast-cancer-screening',
+        aafp='Same: the AAFP backed it in 2024.',
+    ),
+    CERVIX: Rule(
+        key=CERVIX, title='Cervical cancer screening', sex='female', min_age=21, max_age=65,
+        intervals={'cytology': 3, 'hpv': 5, 'cotest': 5}, under_30_years=3,
+        code='Z12.4',
+        source='USPSTF 2018, Cervical Cancer: Screening (grade A): cytology every 3 years at 21 to 29; '
+               'at 30 to 65 cytology every 3 years, high-risk HPV every 5, or co-testing every 5.',
+        url='https://www.uspreventiveservicestaskforce.org/uspstf/recommendation/cervical-cancer-screening',
+        aafp='No separate AAFP statement was found; American Family Physician publishes the USPSTF one (2019).',
+        note='Ends after 65 (adequate prior screening is a physician\'s judgment). A hysterectomy that '
+             'removed the cervix is "not appropriate", marked by a physician or mid-level.',
+    ),
+    LUNG: Rule(
+        key=LUNG, title='Lung cancer screening', sex=None, min_age=50, max_age=80,
+        intervals={'ldct': 1}, min_pack_years=20, quit_within_years=15,
+        code='Z12.2',
+        source='USPSTF 2021, Lung Cancer: Screening (grade B): low-dose CT every year at 50 to 80 with a '
+               '20 pack-year history who smoke now or quit within the past 15 years.',
+        url='https://www.uspreventiveservicestaskforce.org/uspstf/recommendation/lung-cancer-screening',
+        aafp='Same: the AAFP adopted it in 2021.',
+        note='Stops 15 years after quitting. Smoking history comes from the latest Yearly physical or '
+             'Medicare wellness form.',
+    ),
+    BONE_DENSITY: Rule(
+        key=BONE_DENSITY, title='Bone density screening', sex='female', min_age=65, max_age=None,
+        intervals={'dexa': ONCE},
+        code='Z13.820',
+        source='USPSTF 2025, Osteoporosis to Prevent Fractures: Screening (grade B for women 65 and older).',
+        url='https://www.uspreventiveservicestaskforce.org/uspstf/recommendation/osteoporosis-screening',
+        aafp='Not checked against a separate AAFP statement.',
+        note='The physician sets any repeat interval (a next due date). A younger woman at risk is added '
+             'by a physician (a next due date or high risk).',
+    ),
+    AAA: Rule(
+        key=AAA, title='Abdominal aortic aneurysm screening', sex='male', min_age=65, max_age=75,
+        intervals={'aaa_ultrasound': ONCE}, ever_smoked=True,
+        code='Z13.6',
+        source='USPSTF 2019, Abdominal Aortic Aneurysm: Screening (grade B): one ultrasound for men 65 '
+               'to 75 who have ever smoked.',
+        url='https://www.uspreventiveservicestaskforce.org/uspstf/recommendation/abdominal-aortic-aneurysm-screening',
+        aafp='Same, as far as American Family Physician\'s summary of the USPSTF statement shows.',
+    ),
+}
+
+#: test type -> the screening it belongs to
+TEST_SCREENING = {test: key for key, rule in RULES.items() for test in rule.intervals}
+
+
+def enabled():
+    """The module's switch, `SCREENING_ENABLED` (off unless set)."""
+    return bool(getattr(settings, 'SCREENING_ENABLED', False))
+
+
+# ---------------------------------------------------------------------------
+# Dates
+# ---------------------------------------------------------------------------
+
+def add_years(day, years):
+    """`day` moved by whole calendar years (29 February -> 28 February)."""
+    try:
+        return day.replace(year=day.year + years)
+    except ValueError:
+        return day.replace(year=day.year + years, day=28)
+
+
+def age_on(birth_date, day):
+    if birth_date is None or day is None:
+        return None
+    return day.year - birth_date.year - ((day.month, day.day) < (birth_date.month, birth_date.day))
+
+
+def fmt(day):
+    return '%d/%d/%d' % (day.month, day.day, day.year) if day else ''
+
+
+def _every(years):
+    return 'every year' if years == 1 else 'every %d years' % years
+
+
+def _local_date(moment):
+    if moment is None:
+        return None
+    if isinstance(moment, datetime.datetime):
+        from django.utils import timezone
+        return timezone.localtime(moment).date() if timezone.is_aware(moment) else moment.date()
+    return moment
+
+
+# ---------------------------------------------------------------------------
+# Inputs
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Smoking:
+    """What is known of the patient's smoking (lung and AAA). `status` is
+    'current', 'former', 'never' or None (not known); `source` says where it
+    came from, for the reply."""
+    status: str | None = None
+    pack_years: float | None = None
+    quit_year: int | None = None
+    source: str = ''
+
+    def ever(self):
+        if self.status in ('current', 'former'):
+            return True
+        if self.status == 'never':
+            return False
+        if self.pack_years is not None:
+            return self.pack_years > 0
+        return None
+
+
+@dataclass
+class Status:
+    screening: str
+    status: str
+    applies: bool | None
+    due_on: datetime.date | None = None
+    basis: str = ''              # routine, start, physician, high_risk, declined, once
+    reason: str = ''
+    missing: tuple = ()
+    last: object = None          # the most recent test
+    covering: object = None      # the test the due date comes from
+    interval: object = None      # years (or ONCE) the covering test carries
+    start: datetime.date | None = None
+
+
+def interval_for(screening, test_type, birth_date=None, performed_on=None):
+    """Years (or ONCE) a test of `test_type` covers. A type not stated, or
+    not this screening's, counts as the shortest interval."""
+    rule = RULES[screening]
+    if rule.under_30_years is not None:
+        age = age_on(birth_date, performed_on)
+        if age is None or age < 30:
+            return rule.under_30_years
+    return rule.intervals.get(test_type or '', rule.shortest())
+
+
+def _covered_until(rule, event, birth_date):
+    years = interval_for(rule.key, event.test_type, birth_date, event.performed_on)
+    return (None if years == ONCE else add_years(event.performed_on, years)), years
+
+
+def _sort_key(event):
+    entered = getattr(event, 'entered_at', None)
+    if isinstance(entered, datetime.datetime) and entered.tzinfo is not None:
+        entered = entered.replace(tzinfo=None)
+    return (event.performed_on, entered or datetime.datetime.min, getattr(event, 'id', None) or 0)
+
+
+def _tests(screening, events, today):
+    kept = [e for e in events
+            if getattr(e, 'screening', screening) == screening
+            and e.performed_on is not None and e.performed_on <= today]
+    return sorted(kept, key=_sort_key)
+
+
+def _test_words(event):
+    name = TEST_NAMES.get(event.test_type or '', 'test (type not stated)')
+    words = '%s %s' % (name, fmt(event.performed_on))
+    if getattr(event, 'source', '') == 'patient' and not getattr(event, 'document_id', None):
+        words += ' (patient-reported)'
+    return words
+
+
+def _physician_due(plan, tests):
+    """The physician's date, while no test has been performed after the day
+    it was set."""
+    if plan is None or not plan.next_due:
+        return None
+    set_on = _local_date(plan.next_due_set_at)
+    if set_on is not None and any(t.performed_on > set_on for t in tests):
+        return None
+    return plan.next_due
+
+
+def _population(rule, age, sex, smoking, birth_date, today):
+    """-> (status, start, reason, missing): DOES_NOT_APPLY or NEEDS_INFO with
+    a reason, or None with the day the patient enters the group."""
+    missing = []
+    if rule.sex is not None:
+        if sex not in ('female', 'male'):
+            missing.append('sex')
+        elif sex != rule.sex:
+            return DOES_NOT_APPLY, None, 'For %s only.' % ('women' if rule.sex == 'female' else 'men'), ()
+    if age is None:
+        missing.append('date of birth')
+    elif rule.max_age is not None and age > rule.max_age:
+        return DOES_NOT_APPLY, None, 'Ends at %d.' % rule.max_age, ()
+    smokes = rule.min_pack_years is not None or rule.ever_smoked
+    ever = smoking.ever()
+    if smokes:
+        if ever is False:
+            return DOES_NOT_APPLY, None, 'Never smoked.', ()
+        quit = smoking.quit_year if smoking.status != 'current' else None
+        if rule.quit_within_years and quit and today.year - quit > rule.quit_within_years:
+            return DOES_NOT_APPLY, None, 'Quit more than %d years ago (%d).' % (rule.quit_within_years, quit), ()
+        if rule.min_pack_years and smoking.pack_years is not None and smoking.pack_years < rule.min_pack_years:
+            return DOES_NOT_APPLY, None, 'Fewer than %d pack-years (%g).' % (
+                rule.min_pack_years, smoking.pack_years), ()
+    if missing:
+        return NEEDS_INFO, None, 'Needs the %s.' % ' and '.join(missing), tuple(missing)
+    start = add_years(birth_date, rule.min_age)
+    if age >= rule.min_age and smokes:
+        if ever is None:
+            missing.append('smoking history')
+        elif rule.min_pack_years:
+            if smoking.pack_years is None:
+                missing.append('pack-years')
+            if smoking.status != 'current' and not smoking.quit_year:
+                missing.append('year quit' if smoking.status == 'former' else 'whether they still smoke')
+        if missing:
+            return NEEDS_INFO, start, 'Needs the %s.' % ' and '.join(missing), tuple(missing)
+    return None, start, '', ()
+
+
+def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=None, events=()):
+    """Where one screening stands for one patient today. See the module
+    docstring for the statuses and rules."""
+    rule = RULES[screening]
+    smoking = smoking or Smoking()
+    tests = _tests(screening, events, today)
+    last = tests[-1] if tests else None
+
+    if plan is not None and plan.not_appropriate_at:
+        why = getattr(plan, 'not_appropriate_reason', '') or ''
+        return Status(screening, NOT_APPROPRIATE, False, last=last,
+                      reason='Not appropriate%s.' % (': %s' % why.rstrip('.') if why else ''))
+
+    physician_due = _physician_due(plan, tests)
+    high_risk = plan is not None and getattr(plan, 'risk', 'normal') == 'high'
+    age = age_on(birth_date, today)
+    start = None
+    if physician_due is None and not high_risk:
+        verdict, start, why, missing = _population(rule, age, sex, smoking, birth_date, today)
+        if verdict is not None:
+            return Status(screening, verdict, False if verdict == DOES_NOT_APPLY else None,
+                          reason=why, missing=missing, last=last, start=start)
+
+    # The latest day any normal or not-stated test covers.
+    covering, covered, years, forever = None, None, None, False
+    for test in tests:
+        if test.result == ABNORMAL:
+            continue
+        until, test_years = _covered_until(rule, test, birth_date)
+        if until is None:
+            covering, covered, years, forever = test, None, test_years, True
+        elif not forever and (covered is None or until >= covered):
+            covering, covered, years = test, until, test_years
+    abnormal = last is not None and last.result == ABNORMAL and physician_due is None
+
+    if physician_due is not None:
+        due, basis = physician_due, 'physician'
+    elif abnormal:
+        due, basis = None, ''
+    elif forever:
+        due, basis = None, 'once'
+    elif covered is not None:
+        due, basis = covered, 'routine'
+    elif high_risk:
+        due, basis = _local_date(getattr(plan, 'risk_set_at', None)) or today, 'high_risk'
+    else:
+        due, basis = start, 'start'
+
+    def after_last(day):
+        return day is not None and (last is None or day >= last.performed_on)
+
+    order_open = plan is not None and after_last(plan.ordered_on) and \
+        today < plan.ordered_on + datetime.timedelta(days=ORDERED_DAYS)
+    decline_open = plan is not None and after_last(plan.declined_on) and basis != 'once'
+    if order_open and decline_open:
+        if plan.declined_on > plan.ordered_on:
+            order_open = False
+        else:
+            decline_open = False
+
+    result = Status(screening, '', True, due_on=due, basis=basis, last=last, covering=covering,
+                    interval=years, start=start)
+    if order_open:
+        lapse = plan.ordered_on + datetime.timedelta(days=ORDERED_DAYS)
+        result.status = ORDERED
+        result.reason = 'Ordered %s: no new reminder until a result arrives or %s.' % (
+            fmt(plan.ordered_on), fmt(lapse))
+        return result
+    if decline_open:
+        again = add_years(plan.declined_on, DECLINED_YEARS)
+        if abnormal:
+            if today < again:
+                result.status, result.due_on, result.basis = DECLINED, again, 'declined'
+                result.reason = 'Declined %s: due again %s.' % (fmt(plan.declined_on), fmt(again))
+                return result
+        elif due is None or again > due:
+            due = result.due_on = again
+            basis = result.basis = 'declined'
+            if today < again - datetime.timedelta(days=COMING_DUE_DAYS):
+                result.status = DECLINED
+                result.reason = 'Declined %s: due again %s.' % (fmt(plan.declined_on), fmt(again))
+                return result
+    if abnormal:
+        result.status, result.due_on, result.basis = ABNORMAL_RESULT, None, ''
+        detail = getattr(last, 'result_detail', '') or ''
+        result.reason = 'Abnormal %s%s: a physician or mid-level sets the next due date.' % (
+            _test_words(last), ' (%s)' % detail if detail else '')
+        return result
+    soon = today + datetime.timedelta(days=COMING_DUE_DAYS)
+    # Turning 45 is "coming due" in the 30 days before, like any due date.
+    if start is not None and start > soon and basis in ('start', 'routine', 'declined'):
+        result.status = NOT_YET_DUE
+        result.due_on = max(start, due) if due else start
+        result.reason = 'Starts at %d (%s).' % (rule.min_age, fmt(start))
+        return result
+
+    if due is None:
+        # Only a one-time test (or one only a physician repeats) leaves no date.
+        result.status = UP_TO_DATE
+        result.reason = 'Done: %s. %s' % (
+            _test_words(covering),
+            'A physician sets any repeat.' if rule.key == BONE_DENSITY else 'A one-time test.')
+        return result
+    result.status = DUE if due <= today else COMING_DUE if due <= soon else (
+        UP_TO_DATE if tests else NOT_YET_DUE)
+    result.reason = _due_reason(result, rule, plan, due, basis, covering, years, today)
+    return result
+
+
+def _due_reason(result, rule, plan, due, basis, covering, years, today):
+    when = {DUE: 'Due since %s' % fmt(due) if due < today else 'Due today',
+            COMING_DUE: 'Due %s' % fmt(due),
+            UP_TO_DATE: 'Next due %s' % fmt(due),
+            NOT_YET_DUE: 'Next due %s' % fmt(due)}[result.status]
+    if basis == 'routine':
+        why = 'last %s, %s' % (_test_words(covering), _every(years))
+    elif basis == 'physician':
+        why = 'the date a physician set'
+    elif basis == 'declined':
+        why = 'declined %s, due again 12 months later' % fmt(plan.declined_on)
+    elif basis == 'high_risk':
+        why = 'high risk, no test on record'
+    else:
+        why = 'no test on record from age %d' % rule.min_age
+    return '%s: %s.' % (when, why)

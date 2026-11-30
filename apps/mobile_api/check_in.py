@@ -64,6 +64,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
 from emr import check_in_forms as forms
+from emr import screening_check_in
 from emr import simple_pdf
 from emr.models import CheckInDevice, CheckInResult, CheckInSession, Document, PortraitHistory, UserProfile
 from emr.mutation_stamp import touch_patient_stamp
@@ -686,6 +687,7 @@ def kiosk_submit(request, session_id):
             session.document = _file_form(session, definition, answers, now)
         session.save(update_fields=['answers', 'status', 'submitted_at', 'submit_client_uuid', 'document'])
         _write_results(session, definition, answers, context, now)
+        _record_screening_history(session, answers, now)
         opened = _open_next(session, now)
         touch_patient_stamp(session.patient_id)
     _log('checkin_submitted', session_id=session.id, form=session.form_key, next_session=opened,
@@ -811,6 +813,20 @@ def _write_results(session, definition, answers, context, now):
             for r in forms.results(definition, answers, context)]
     CheckInResult.objects.bulk_create(rows)
     return len(rows)
+
+
+def _record_screening_history(session, answers, now):
+    """Past screening tests the patient reported on a Yearly physical or
+    Medicare wellness form become patient-reported screening events
+    (emr.screening_check_in; nothing while SCREENING_ENABLED is off).
+    Best-effort, in its own savepoint: a failure here never costs the
+    patient the form they just submitted. The answers stay on the session,
+    and `screening_from_check_ins` can record them later."""
+    try:
+        with transaction.atomic():
+            screening_check_in.record(session, answers, now)
+    except Exception:
+        LOGGER.exception('screening history from check-in session %s failed (non-fatal)', session.id)
 
 
 def _open_next(session, now):

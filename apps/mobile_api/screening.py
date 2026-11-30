@@ -1,0 +1,613 @@
+"""The screening module's routes (2026-11-30; SBR1
+PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B).
+
+    GET    patient/<pid>/screenings                        the six screenings, with status
+    POST   patient/<pid>/screening/<s>/event               record a result, or "done elsewhere"
+    POST   patient/<pid>/screening/<s>/declined            {declined: true|false, declined_on?}
+    POST   patient/<pid>/screening/<s>/not-appropriate     {not_appropriate: true|false, reason?}   *
+    POST   patient/<pid>/screening/<s>/plan                {next_due?, risk?, risk_factors?}         *
+    POST   patient/<pid>/screening/<s>/note                {text, client_uuid?}
+    POST   patient/<pid>/screening-event/<id>/document     {document_id, performed_on?, result?, result_detail?}
+    DELETE patient/<pid>/screening-event/<id>/document     unlinks the report
+
+    * physicians and mid-levels only (owner decisions 8, 9 and 17).
+
+Rules, each load-bearing:
+
+  * **Staff only**, on a chart the caller may open (`requires_patient_access`,
+    which refuses before anything else). Every refusal is JSON, and never
+    403: the app reads 403 as signed out. A patient on their own chart gets
+    JSON 404, as for any route that is staff's.
+  * **Nothing about a screening is stored in the app**: the Mac reads this
+    list, like Office and fax review. Every write answers with the
+    screening's new state, and moves the chart's stamp so an open chart on
+    another Mac reads it again.
+  * **The status is worked out on every read** (`emr.screening.status`),
+    never stored: it changes with the calendar.
+  * **A report must be this chart's own document**, and a document that has
+    since left the chart is no longer shown (`document_id` null,
+    `document_moved` true), so an answer never names another chart's file.
+  * A retried write with the same `client_uuid` returns the first row; a
+    key another chart holds is refused (409 `client_uuid_reused`).
+  * `SCREENING_ENABLED` is off unless set: the list answers
+    `enabled: false` and every write 503 `screening_disabled`.
+"""
+import datetime
+import json
+import logging
+import uuid
+
+from django.contrib.auth.decorators import login_required
+from django.db import IntegrityError, transaction
+from django.http import JsonResponse
+from django.utils import timezone
+from django.views.decorators.csrf import csrf_exempt
+
+from emr import screening as rules
+from emr import screening_check_in
+from emr.models import Document, ScreeningEvent, ScreeningNote, ScreeningPlan, UserProfile
+
+from . import views as api
+from .views import requires_patient_access, touches_patient_stamp
+
+LOGGER = logging.getLogger('smallbrain.screening')
+
+DECIDERS = ('physician', 'mid-level')
+MAX_NOTE = 10000
+MAX_RISK_FACTORS = 2000
+EARLIEST = datetime.date(1900, 1, 1)
+
+
+class _Refusal(Exception):
+    def __init__(self, error, status=400, **extra):
+        super().__init__(error)
+        self.response = JsonResponse(dict({'error': error}, **extra), status=status)
+
+
+def _refuse(error, status, **extra):
+    return JsonResponse(dict({'error': error}, **extra), status=status)
+
+
+def _log(event, request, **fields):
+    LOGGER.info(json.dumps(dict(event=event, user_id=request.user.id,
+                                serviceContext={'service': 'smallbrain-api'}, **fields)))
+
+
+def _gate(request, methods, deciders=False):
+    if request.method not in methods:
+        return _refuse('%s required' % ' or '.join(methods), 405)
+    role = api._role_of(request.user)
+    if role not in api._SEARCH_STAFF_ROLES:
+        return _refuse('not_found', 404)
+    if not rules.enabled():
+        return _refuse('screening_disabled', 503)
+    if deciders and role not in DECIDERS:
+        return _refuse('physicians_and_mid_levels_only', 404)
+    return None
+
+
+def _body(request):
+    try:
+        body = json.loads(request.body or b'{}')
+    except (ValueError, TypeError):
+        raise _Refusal('invalid_json')
+    if not isinstance(body, dict):
+        raise _Refusal('invalid_json')
+    return body
+
+
+def _screening(key):
+    if key not in rules.RULES:
+        raise _Refusal('unknown_screening', 404)
+    return key
+
+
+def _today():
+    return timezone.localdate()
+
+
+def _date(value, field, latest=None):
+    if not isinstance(value, str):
+        raise _Refusal('bad_date', field=field)
+    try:
+        day = datetime.date.fromisoformat(value.strip())
+    except ValueError:
+        raise _Refusal('bad_date', field=field)
+    if day < EARLIEST:
+        raise _Refusal('bad_date', field=field)
+    if latest is not None and day > latest:
+        raise _Refusal('date_in_future', field=field)
+    return day
+
+
+def _civil_dob(profile):
+    """The chart's date of birth as the app reads it (see check_in._civil_dob)."""
+    if profile is None or profile.date_of_birth is None:
+        return None
+    return profile.date_of_birth.astimezone(datetime.timezone.utc).date()
+
+
+def _patient_facts(patient_id):
+    profile = UserProfile.objects.filter(user_id=patient_id).first()
+    return _civil_dob(profile), (profile.sex if profile else '') or ''
+
+
+def _client_uuid(body, model, patient_id):
+    """-> (key or None, the row this chart already holds under it or None)."""
+    raw = body.get('client_uuid')
+    if raw in (None, ''):
+        return None, None
+    try:
+        key = uuid.UUID(str(raw))
+    except ValueError:
+        raise _Refusal('bad_client_uuid')
+    if api._key_held_by_another_chart(model, key, patient_id, 'patient_id'):
+        raise _Refusal('client_uuid_reused', 409)
+    return key, model.objects.filter(client_uuid=key).first()
+
+
+def _chart_document(patient_id, document_id):
+    if isinstance(document_id, bool):
+        raise _Refusal('document_not_on_chart', 404)
+    try:
+        document_id = int(document_id)
+    except (TypeError, ValueError):
+        raise _Refusal('document_not_on_chart', 404)
+    document = Document.objects.filter(id=document_id, patient_id=patient_id).first()
+    if document is None:
+        raise _Refusal('document_not_on_chart', 404)
+    return document
+
+
+def _plan_for_update(patient_id, key):
+    """The plan row, locked; made the first time anything is decided."""
+    try:
+        with transaction.atomic():
+            ScreeningPlan.objects.get_or_create(patient_id=patient_id, screening=key)
+    except IntegrityError:
+        pass  # made by a concurrent request: lock it below
+    return ScreeningPlan.objects.select_for_update().get(patient_id=patient_id, screening=key)
+
+
+# ---------------------------------------------------------------------------
+# Answers
+# ---------------------------------------------------------------------------
+
+def _name(user):
+    if user is None:
+        return ''
+    return user.get_full_name() or user.username
+
+
+def _iso(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        return api._iso_z(value.astimezone(datetime.timezone.utc))
+    return value.isoformat()
+
+
+def event_json(event, patient_id):
+    document = event.document if event.document_id else None
+    on_chart = document is not None and document.patient_id == int(patient_id)
+    return {
+        'id': event.id,
+        'screening': event.screening,
+        'test_type': event.test_type,
+        'test_name': rules.TEST_NAMES.get(event.test_type, 'test (type not stated)'),
+        'performed_on': _iso(event.performed_on),
+        'reported_range': event.reported_range,
+        'result': event.result,
+        'result_detail': event.result_detail,
+        'note': event.note,
+        'source': event.source,
+        'patient_reported': event.source == 'patient' and not on_chart,
+        'document_id': document.id if on_chart else None,
+        'document_name': (document.document_name or '') if on_chart else '',
+        'document_moved': document is not None and not on_chart,
+        'check_in_session_id': event.check_in_session_id,
+        'entered_by_name': _name(event.entered_by),
+        'entered_at': _iso(event.entered_at),
+        'client_uuid': str(event.client_uuid) if event.client_uuid else None,
+    }
+
+
+def note_json(note):
+    return {
+        'id': note.id,
+        'screening': note.screening,
+        'text': note.text,
+        'source': note.source,
+        'author_name': _name(note.author),
+        'created_at': _iso(note.created_at),
+        'client_uuid': str(note.client_uuid) if note.client_uuid else None,
+    }
+
+
+def plan_json(plan):
+    if plan is None:
+        return None
+    return {
+        'risk': plan.risk,
+        'risk_set_by_name': _name(plan.risk_set_by),
+        'risk_set_at': _iso(plan.risk_set_at),
+        'risk_factors': plan.risk_factors,
+        'next_due': _iso(plan.next_due),
+        'next_due_set_by_name': _name(plan.next_due_set_by),
+        'next_due_set_at': _iso(plan.next_due_set_at),
+        'declined_on': _iso(plan.declined_on),
+        'declined_by_name': _name(plan.declined_by),
+        'not_appropriate': plan.not_appropriate_at is not None,
+        'not_appropriate_at': _iso(plan.not_appropriate_at),
+        'not_appropriate_by_name': _name(plan.not_appropriate_by),
+        'not_appropriate_reason': plan.not_appropriate_reason,
+        'ordered_on': _iso(plan.ordered_on),
+        'ordered_by_name': _name(plan.ordered_by),
+        'rule_version': plan.rule_version,
+        'updated_at': _iso(plan.updated_at),
+    }
+
+
+def rule_json(rule):
+    return {
+        'population': rule.population(),
+        'intervals': [{'test_type': test, 'test_name': rules.TEST_NAMES[test],
+                       'years': None if years == rules.ONCE else years, 'once': years == rules.ONCE}
+                      for test, years in rule.intervals.items()],
+        'code': rule.code,
+        'source': rule.source,
+        'url': rule.url,
+        'aafp': rule.aafp,
+        'note': rule.note,
+    }
+
+
+def _screening_json(key, verdict, plan, events, notes, patient_id, today):
+    rule = rules.RULES[key]
+    due = verdict.due_on
+    return {
+        'screening': key,
+        'title': rule.title,
+        'status': verdict.status,
+        'applies': verdict.applies,
+        'due_on': _iso(due),
+        'due_basis': verdict.basis,
+        'days_overdue': (today - due).days if due is not None and due < today else 0,
+        'reason': verdict.reason,
+        'missing': list(verdict.missing),
+        'last_event_id': verdict.last.id if verdict.last is not None else None,
+        'covering_event_id': verdict.covering.id if verdict.covering is not None else None,
+        'plan': plan_json(plan),
+        'events': [event_json(e, patient_id) for e in events],
+        'notes': [note_json(n) for n in notes],
+        'rule': rule_json(rule),
+    }
+
+
+def patient_screenings(patient_id, only=None, today=None):
+    """-> (the screenings' JSON in rule order, the facts they were worked out
+    from). `only` limits it to one screening."""
+    today = today or _today()
+    birth_date, sex = _patient_facts(patient_id)
+    smoking = screening_check_in.smoking_history(patient_id)
+    keys = [only] if only else list(rules.SCREENINGS)
+    plans = {p.screening: p for p in ScreeningPlan.objects.filter(patient_id=patient_id, screening__in=keys)
+             .select_related('risk_set_by', 'next_due_set_by', 'declined_by', 'not_appropriate_by', 'ordered_by')}
+    events, notes = {k: [] for k in keys}, {k: [] for k in keys}
+    for event in (ScreeningEvent.objects.filter(patient_id=patient_id, screening__in=keys)
+                  .select_related('document', 'entered_by').order_by('-performed_on', '-id')):
+        events[event.screening].append(event)
+    for note in (ScreeningNote.objects.filter(patient_id=patient_id, screening__in=keys)
+                 .select_related('author').order_by('-created_at', '-id')):
+        notes[note.screening].append(note)
+    rows = []
+    for key in keys:
+        verdict = rules.status(key, today, birth_date=birth_date, sex=sex, smoking=smoking,
+                               plan=plans.get(key), events=events[key])
+        rows.append(_screening_json(key, verdict, plans.get(key), events[key], notes[key], patient_id, today))
+    facts = {
+        'age': rules.age_on(birth_date, today),
+        'sex': sex,
+        'smoking': {'status': smoking.status, 'pack_years': smoking.pack_years,
+                    'quit_year': smoking.quit_year, 'from': smoking.source},
+    }
+    return rows, facts
+
+
+def _one(patient_id, key, **extra):
+    rows, _ = patient_screenings(patient_id, only=key)
+    return JsonResponse(dict({'success': True, 'screening': rows[0]}, **extra))
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+def mobile_patient_screenings(request, patient_id):
+    """GET -> every screening for the chart, each with its status, plan,
+    tests and notes. Read-only."""
+    if request.method != 'GET':
+        return _refuse('GET required', 405)
+    if api._role_of(request.user) not in api._SEARCH_STAFF_ROLES:
+        return _refuse('not_found', 404)
+    if not rules.enabled():
+        return JsonResponse({'success': True, 'enabled': False, 'screenings': []})
+    today = _today()
+    rows, facts = patient_screenings(patient_id, today=today)
+    return JsonResponse({'success': True, 'enabled': True, 'rule_version': rules.RULE_VERSION,
+                         'today': today.isoformat(), 'patient': facts, 'screenings': rows})
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_screening_record(request, patient_id, screening):
+    """POST {test_type, performed_on, result?, result_detail?, note?,
+    document_id?, client_uuid?} -> a test done: a result, a report, or "done
+    elsewhere" with its date. With a chart document it is a report; without,
+    staff's entry."""
+    refusal = _gate(request, ('POST',))
+    if refusal:
+        return refusal
+    try:
+        key = _screening(screening)
+        body = _body(request)
+        client_uuid, existing = _client_uuid(body, ScreeningEvent, patient_id)
+        if existing is not None:
+            if existing.screening != key:
+                raise _Refusal('client_uuid_reused', 409)
+            return _one(patient_id, key, already=True, event=event_json(existing, patient_id))
+        test_type = body.get('test_type') or ''
+        if not isinstance(test_type, str) or (test_type and rules.TEST_SCREENING.get(test_type) != key):
+            raise _Refusal('bad_test_type')
+        performed_on = _date(body.get('performed_on'), 'performed_on', latest=_today())
+        birth_date, _ = _patient_facts(patient_id)
+        if birth_date is not None and performed_on < birth_date:
+            raise _Refusal('before_birth', field='performed_on')
+        result = body.get('result') or rules.NOT_STATED
+        if result not in rules.RESULTS:
+            raise _Refusal('bad_result')
+        detail = body.get('result_detail') or ''
+        note = body.get('note') or ''
+        if not isinstance(detail, str) or not isinstance(note, str) or len(note) > MAX_NOTE:
+            raise _Refusal('bad_text')
+        document = None
+        if body.get('document_id') not in (None, ''):
+            document = _chart_document(patient_id, body.get('document_id'))
+    except _Refusal as refused:
+        return refused.response
+
+    try:
+        with transaction.atomic():
+            event = ScreeningEvent.objects.create(
+                patient_id=patient_id, screening=key, test_type=test_type, performed_on=performed_on,
+                result=result, result_detail=detail.strip()[:255], note=note.strip(),
+                source='report' if document else 'staff', document=document,
+                entered_by=request.user, client_uuid=client_uuid)
+    except IntegrityError:
+        existing = ScreeningEvent.objects.filter(client_uuid=client_uuid).first() if client_uuid else None
+        if existing is None or existing.patient_id != int(patient_id):
+            return _refuse('client_uuid_reused', 409)
+        return _one(patient_id, key, already=True, event=event_json(existing, patient_id))
+    _log('screening_event_recorded', request, patient_id=int(patient_id), screening=key,
+         event_id=event.id, test_type=test_type, result=result, document_id=event.document_id)
+    return _one(patient_id, key, already=False, event=event_json(event, patient_id))
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_screening_declined(request, patient_id, screening):
+    """POST {declined: true, declined_on?} -> the patient declined (due again
+    12 months later); {declined: false} takes it back."""
+    refusal = _gate(request, ('POST',))
+    if refusal:
+        return refusal
+    try:
+        key = _screening(screening)
+        body = _body(request)
+        declined = body.get('declined', True)
+        if not isinstance(declined, bool):
+            raise _Refusal('bad_value', field='declined')
+        day = None
+        if declined:
+            raw = body.get('declined_on')
+            day = _date(raw, 'declined_on', latest=_today()) if raw not in (None, '') else _today()
+    except _Refusal as refused:
+        return refused.response
+
+    with transaction.atomic():
+        if not declined and not ScreeningPlan.objects.filter(patient_id=patient_id, screening=key).exists():
+            return _one(patient_id, key, changed=False)
+        plan = _plan_for_update(patient_id, key)
+        plan.declined_on = day
+        plan.declined_by = request.user if declined else None
+        plan.rule_version = rules.RULE_VERSION
+        plan.save()
+    _log('screening_declined' if declined else 'screening_decline_undone', request,
+         patient_id=int(patient_id), screening=key)
+    return _one(patient_id, key, changed=True)
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_screening_not_appropriate(request, patient_id, screening):
+    """POST {not_appropriate: true, reason?} -> stops the screening until
+    undone ({not_appropriate: false}). Physicians and mid-levels only."""
+    refusal = _gate(request, ('POST',), deciders=True)
+    if refusal:
+        return refusal
+    try:
+        key = _screening(screening)
+        body = _body(request)
+        stop = body.get('not_appropriate', True)
+        if not isinstance(stop, bool):
+            raise _Refusal('bad_value', field='not_appropriate')
+        reason = body.get('reason') or ''
+        if not isinstance(reason, str) or len(reason) > 255:
+            raise _Refusal('bad_text', field='reason')
+    except _Refusal as refused:
+        return refused.response
+
+    with transaction.atomic():
+        if not stop and not ScreeningPlan.objects.filter(patient_id=patient_id, screening=key).exists():
+            return _one(patient_id, key, changed=False)
+        plan = _plan_for_update(patient_id, key)
+        plan.not_appropriate_at = timezone.now() if stop else None
+        plan.not_appropriate_by = request.user if stop else None
+        plan.not_appropriate_reason = reason.strip() if stop else ''
+        plan.rule_version = rules.RULE_VERSION
+        plan.save()
+    _log('screening_not_appropriate' if stop else 'screening_not_appropriate_undone', request,
+         patient_id=int(patient_id), screening=key)
+    return _one(patient_id, key, changed=True)
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_screening_plan(request, patient_id, screening):
+    """POST any of {next_due: date or null, risk: 'normal'|'high',
+    risk_factors: text} -> the physician's decisions. A next due date holds
+    until a test performed after today; null takes it back.
+    Physicians and mid-levels only."""
+    refusal = _gate(request, ('POST',), deciders=True)
+    if refusal:
+        return refusal
+    try:
+        key = _screening(screening)
+        body = _body(request)
+        if not any(k in body for k in ('next_due', 'risk', 'risk_factors')):
+            raise _Refusal('nothing_to_change')
+        changes = {}
+        if 'next_due' in body:
+            raw = body['next_due']
+            changes['next_due'] = None if raw in (None, '') else _date(
+                raw, 'next_due', latest=rules.add_years(_today(), 50))
+        if 'risk' in body:
+            if body['risk'] not in ('normal', 'high'):
+                raise _Refusal('bad_value', field='risk')
+            changes['risk'] = body['risk']
+        if 'risk_factors' in body:
+            text = body['risk_factors'] or ''
+            if not isinstance(text, str) or len(text) > MAX_RISK_FACTORS:
+                raise _Refusal('bad_text', field='risk_factors')
+            changes['risk_factors'] = text.strip()
+    except _Refusal as refused:
+        return refused.response
+
+    now = timezone.now()
+    with transaction.atomic():
+        plan = _plan_for_update(patient_id, key)
+        if 'next_due' in changes:
+            plan.next_due = changes['next_due']
+            plan.next_due_set_by = request.user if changes['next_due'] else None
+            plan.next_due_set_at = now if changes['next_due'] else None
+        if 'risk' in changes:
+            plan.risk = changes['risk']
+            plan.risk_set_by = request.user
+            plan.risk_set_at = now
+        if 'risk_factors' in changes:
+            plan.risk_factors = changes['risk_factors']
+        plan.rule_version = rules.RULE_VERSION
+        plan.save()
+    _log('screening_plan_changed', request, patient_id=int(patient_id), screening=key, fields=sorted(changes))
+    return _one(patient_id, key, changed=True)
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_screening_note(request, patient_id, screening):
+    """POST {text, client_uuid?} -> a note on the screening."""
+    refusal = _gate(request, ('POST',))
+    if refusal:
+        return refusal
+    try:
+        key = _screening(screening)
+        body = _body(request)
+        client_uuid, existing = _client_uuid(body, ScreeningNote, patient_id)
+        if existing is not None:
+            return _one(patient_id, key, already=True, note=note_json(existing))
+        text = body.get('text')
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_NOTE:
+            raise _Refusal('text_required')
+    except _Refusal as refused:
+        return refused.response
+
+    try:
+        with transaction.atomic():
+            note = ScreeningNote.objects.create(patient_id=patient_id, screening=key, text=text.strip(),
+                                                source='staff', author=request.user, client_uuid=client_uuid)
+    except IntegrityError:
+        existing = ScreeningNote.objects.filter(client_uuid=client_uuid).first() if client_uuid else None
+        if existing is None or existing.patient_id != int(patient_id):
+            return _refuse('client_uuid_reused', 409)
+        return _one(patient_id, key, already=True, note=note_json(existing))
+    _log('screening_note_added', request, patient_id=int(patient_id), screening=key, note_id=note.id)
+    return _one(patient_id, key, already=False, note=note_json(note))
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_screening_event_document(request, patient_id, event_id):
+    """POST {document_id, performed_on?, result?, result_detail?} -> the
+    report for a test, with the date it gives (the document's date is the
+    app's suggestion; the patient's range is replaced). DELETE unlinks it."""
+    refusal = _gate(request, ('POST', 'DELETE'))
+    if refusal:
+        return refusal
+    try:
+        event = ScreeningEvent.objects.filter(id=event_id, patient_id=patient_id).first()
+        if event is None:
+            raise _Refusal('not_found', 404)
+        changes = {}
+        if request.method == 'POST':
+            body = _body(request)
+            changes['document'] = _chart_document(patient_id, body.get('document_id'))
+            if body.get('performed_on') not in (None, ''):
+                day = _date(body['performed_on'], 'performed_on', latest=_today())
+                birth_date, _ = _patient_facts(patient_id)
+                if birth_date is not None and day < birth_date:
+                    raise _Refusal('before_birth', field='performed_on')
+                changes['performed_on'] = day
+            if body.get('result') not in (None, ''):
+                if body['result'] not in rules.RESULTS:
+                    raise _Refusal('bad_result')
+                changes['result'] = body['result']
+            if 'result_detail' in body:
+                detail = body['result_detail'] or ''
+                if not isinstance(detail, str):
+                    raise _Refusal('bad_text', field='result_detail')
+                changes['result_detail'] = detail.strip()[:255]
+    except _Refusal as refused:
+        return refused.response
+
+    with transaction.atomic():
+        event = ScreeningEvent.objects.select_for_update().get(id=event.id)
+        if request.method == 'DELETE':
+            event.document = None
+        else:
+            event.document = changes['document']
+            if 'performed_on' in changes:
+                event.performed_on = changes['performed_on']
+                event.reported_range = ''
+            for field in ('result', 'result_detail'):
+                if field in changes:
+                    setattr(event, field, changes[field])
+        event.save()
+    _log('screening_report_linked' if request.method == 'POST' else 'screening_report_unlinked', request,
+         patient_id=int(patient_id), screening=event.screening, event_id=event.id,
+         document_id=event.document_id)
+    return _one(patient_id, event.screening, event=event_json(event, patient_id))
