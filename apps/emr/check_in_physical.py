@@ -27,6 +27,8 @@ Medicare. Owner decisions, 2026-11-29, each load-bearing:
     into patient-reported screening events. The hysterectomy question comes
     before the Pap question, so a woman whose cervix was removed isn't asked
     about Pap tests.
+  * **A face photo midway**, after "Your medicines", as on the wellness form
+    (decisions 15 and 23; iPad build 93), optional.
   * Past and family history only on a first Yearly physical
     (`ctx.first_physical`: no earlier submitted or reviewed one on record).
   * No vaccine questions (the Michigan registry is the source when it comes),
@@ -44,7 +46,7 @@ GAD-7 on the Mac (`includes`).
 import copy
 
 from emr import check_in_forms as base
-from emr.check_in_awv import AWV, ages, _annual, _lead, _MOOD_STEM
+from emr.check_in_awv import AWV, PHOTO_MIDWAY, ages, _annual, _lead, _MOOD_STEM
 from emr.check_in_forms import DEPRESSION_SCREEN, FORMS, _GAD7_ITEMS, _item
 
 _GAD_STEM = 'Over the last 2 weeks, how often have you been bothered by the following problems?'
@@ -76,12 +78,15 @@ PHYSICAL = {
     'layout': 'one_per_screen',
     'non_medicare_only': True,
     'min_age': 18,
-    'min_app_build': 92,
+    # 93: the iPad build that can put the photo midway (2026-11-30).
+    'min_app_build': 93,
     # Answering these too would repeat questions this form asks.
     'includes': ['annual', 'phq9', 'gad7'],
     'intro': 'These questions help us plan your yearly physical. It takes about 10 minutes. '
              'Most questions can be skipped if you would rather not answer, and you can go back at any time.',
-    'photo': None,
+    # The face photo, midway after the medicines like the wellness form's
+    # (decision 15); it reaches the chart only when staff tick it on review.
+    'photo': copy.deepcopy(PHOTO_MIDWAY),
     'pages': [
         {
             'title': 'Your language',

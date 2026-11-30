@@ -34,6 +34,10 @@ load-bearing:
     member applies them** (`apply`). A wrong patient's face must never
     become a chart photo by itself. Applying writes the profile and moves
     the chart's stamp; nothing is applied twice.
+  * **So do the patient's values** (2026-11-30, the Yearly physical and the
+    Medicare wellness form): what matters most to them goes into a shared
+    My Story section "Values" and one dated line of "Who I am", which a
+    newer form replaces rather than adds to.
   * **A retried submit files nothing twice** (`submit_client_uuid`), and a
     retried send creates nothing twice (`client_uuid`).
   * **Staff only, on charts they can open.** Patients and strangers get a
@@ -59,13 +63,15 @@ from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.http import FileResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
 from emr import check_in_forms as forms
 from emr import simple_pdf
-from emr.models import CheckInDevice, CheckInResult, CheckInSession, Document, PortraitHistory, UserProfile
+from emr.models import (CheckInDevice, CheckInResult, CheckInSession, Document, MyStoryTab, MyStoryTextComponent,
+                        MyStoryTextComponentEntry, PatientController, PortraitHistory, UserProfile)
 from emr.mutation_stamp import touch_patient_stamp
 from emr.portrait_history import set_new_portrait
 from problems_app.operations import add_problem_activity
@@ -325,7 +331,139 @@ def session_json(session, include_answers=False):
         minicog = _minicog_review(definition, answers, kiosk) if definition else None
         if minicog:
             data['minicog'] = minicog
+        values = _values(definition, answers) if definition else None
+        if values:
+            # What "Add values to My Story and Who I am" would write.
+            data['values'] = {'what_matters': values[0], 'matters_most': values[1],
+                              'line': _values_line(values[0], values[1], _answered_on(session))}
     return data
+
+
+# ---------------------------------------------------------------------------
+# The patient's values (2026-11-30, SBR1 PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md
+# decision 22): on review, what matters most to the patient can go into My
+# Story ("Values") and "Who I am" (the profile summary on the Overview).
+# ---------------------------------------------------------------------------
+
+VALUES_TAB = 'Values'
+VALUES_TEXT = 'What matters most to me'
+VALUES_PICKS = 'Most important to me'
+_VALUES_LINE = re.compile(r'^What matters to me \((\d{1,2})/(\d{1,2})/(\d{4})\):')
+
+
+def _values(definition, answers):
+    """What the patient said matters to them, from a form that asks it (the
+    Yearly physical, the Medicare wellness form): (their own words, the up
+    to three picks), or None when the form doesn't ask or neither was
+    answered."""
+    if not {f['key'] for f in forms.fields(definition)} & {'what_matters', 'matters_most'}:
+        return None
+    text = str(answers.get('what_matters') or '').strip()
+    picks = [p for p in answers.get('matters_most') or [] if isinstance(p, str) and p]
+    if not text and not picks:
+        return None
+    return text, picks
+
+
+def _answered_on(session):
+    """The clinic's day the patient answered (submitted) the form."""
+    return timezone.localtime(session.submitted_at).date() if session.submitted_at else timezone.localdate()
+
+
+def _values_line(text, picks, day):
+    """The "Who I am" line: "What matters to me (11/30/2026): …", on one
+    line. Picks are joined with semicolons: one of them has a comma."""
+    body = ' '.join(text.split())
+    if picks:
+        listed = 'Most important to me: ' + '; '.join(picks)
+        body = '%s%s %s' % (body, '' if body[-1] in '.!?' else '.', listed) if body else listed
+    return 'What matters to me (%s): %s' % (day.strftime('%-m/%-d/%Y'), body)
+
+
+def _summary_with(summary, line, day):
+    """`summary` with the values line in it: an earlier values line replaced
+    where it was (any more of them dropped), else `line` added on a line of
+    its own at the end. Every other line stays exactly as written. None when
+    the summary already has a line from a later form than `day` (it isn't
+    replaced by an older one)."""
+    summary = summary or ''
+    lines = summary.split('\n')
+    found = []
+    for index, text in enumerate(lines):
+        match = _VALUES_LINE.match(text.strip())
+        if not match:
+            continue
+        month, day_of_month, year = (int(part) for part in match.groups())
+        try:
+            written = datetime.date(year, month, day_of_month)
+        except ValueError:
+            written = None
+        if written is not None and written > day:
+            return None
+        found.append(index)
+    if found:
+        lines[found[0]] = line
+        for index in reversed(found[1:]):
+            del lines[index]
+        return '\n'.join(lines)
+    if not summary.strip():
+        return line
+    return summary + ('' if summary.endswith('\n') else '\n') + line
+
+
+def _values_section(patient, reviewer):
+    """The chart's "Values" My Story section: {component name: component}.
+
+    A shared section, as Social History is. `get_my_story` shows a shared
+    (`is_all`) section on every chart whose physician (PatientController)
+    wrote it, so the section is made once per physician, in the chart
+    physician's name, and found again on their other charts: no migration,
+    and the app's ordinary My Story pull brings it (it lists sections by id,
+    so it sorts last). A chart with no physician gets a section of its own.
+    Entries are always the chart's own."""
+    physicians = list(PatientController.objects.filter(patient=patient).order_by('id')
+                      .values_list('physician_id', flat=True))
+
+    def visible(rows):
+        return rows.filter(private=False).filter(Q(patient=patient) | Q(is_all=True, author_id__in=physicians))
+
+    tab = visible(MyStoryTab.objects.filter(name=VALUES_TAB)).order_by('id').first()
+    if tab is None:
+        author_id = reviewer.id if reviewer.id in physicians else (physicians[0] if physicians else None)
+        if author_id is not None:
+            # Two of one physician's charts reviewed at once still make one.
+            UserProfile.objects.select_for_update().filter(user_id=author_id).first()
+            tab = visible(MyStoryTab.objects.filter(name=VALUES_TAB)).order_by('id').first()
+        if tab is None:
+            tab = MyStoryTab.objects.create(name=VALUES_TAB, patient=patient, author_id=author_id or reviewer.id,
+                                            is_all=author_id is not None, private=False)
+    components = {}
+    for name in (VALUES_TEXT, VALUES_PICKS):
+        component = visible(MyStoryTextComponent.objects.filter(tab=tab, name=name)).order_by('id').first()
+        if component is None:
+            component = MyStoryTextComponent.objects.create(
+                name=name, tab=tab, patient=patient, author_id=tab.author_id, is_all=tab.is_all, private=False)
+        components[name] = component
+    return components
+
+
+def _add_values(patient, profile, reviewer, values, day):
+    """Writes the values to My Story (authored by the reviewer, dated now)
+    and puts the line in `profile.summary` (the caller saves the profile).
+    Returns whether the summary changed."""
+    text, picks = values
+    components = _values_section(patient, reviewer)
+    if text:
+        MyStoryTextComponentEntry.objects.create(component=components[VALUES_TEXT], text=text, patient=patient,
+                                                 author=reviewer)
+    if picks:
+        MyStoryTextComponentEntry.objects.create(component=components[VALUES_PICKS], text='; '.join(picks),
+                                                 patient=patient, author=reviewer)
+    summary = _summary_with(profile.summary, _values_line(text, picks, day), day)
+    if summary is None or summary == profile.summary:
+        return False
+    profile.summary = summary
+    return True
 
 
 def _respondent(definition, answers):
@@ -1346,10 +1484,12 @@ def mobile_check_in_photo(request, session_id):
 @csrf_exempt
 @login_required
 def mobile_check_in_apply(request, session_id):
-    """POST {photo: bool, phone: bool, email: bool} -> applies what the
-    staff member ticked to the chart and marks the check-in reviewed.
-    All false = reviewed, nothing applied. A reviewed check-in answers
-    409 `already_reviewed` and applies nothing."""
+    """POST {photo: bool, phone: bool, email: bool, values?: bool} -> applies
+    what the staff member ticked to the chart and marks the check-in
+    reviewed. All false = reviewed, nothing applied. A reviewed check-in
+    answers 409 `already_reviewed` and applies nothing. `values` (2026-11-30)
+    adds what matters most to the patient to My Story and "Who I am"; a form
+    that doesn't ask it, or where it went unanswered, applies nothing for it."""
     if request.method != 'POST':
         return _refuse('method_not_allowed', 405)
     if not enabled():
@@ -1364,7 +1504,8 @@ def mobile_check_in_apply(request, session_id):
         if session.status != 'submitted':
             return _refuse('not_submitted', 409, status=session.status)
         patient = session.patient
-        profile, _ = UserProfile.objects.get_or_create(user=patient)
+        # Locked: the values line is a read-modify-write of the summary.
+        profile, _ = UserProfile.objects.select_for_update().get_or_create(user=patient)
         answers = _json_dict(session.answers)
         # Results first: a bad entry refuses the whole review before anything
         # reaches the chart.
@@ -1391,6 +1532,12 @@ def mobile_check_in_apply(request, session_id):
             patient.email = answers['email']
             patient.save(update_fields=['email'])
             applied.append('email')
+        if body.get('values') is True:
+            definition = forms.form(session.form_key)
+            values = _values(definition, answers) if definition else None
+            if values:
+                _add_values(patient, profile, request.user, values, _answered_on(session))
+                applied.append('values')
         if applied:
             profile.save()
         session.status = 'reviewed'
@@ -1402,11 +1549,12 @@ def mobile_check_in_apply(request, session_id):
             touch_patient_stamp(patient.id)
         if applied:
             add_problem_activity(None, request.user, 'Updated from check-in: %s' % ', '.join(
-                {'photo': 'chart photo', 'phone': 'phone number', 'email': 'email address'}[a] for a in applied))
+                {'photo': 'chart photo', 'phone': 'phone number', 'email': 'email address',
+                 'values': 'values (My Story, Who I am)'}[a] for a in applied))
     if applied:
         logging.getLogger('smallbrain.profile_edits').info(json.dumps({
             'event': 'profile_edited', 'source': 'check_in', 'session_id': session.id,
-            'fields': ['portrait_image' if a == 'photo' else a for a in applied],
+            'fields': [{'photo': 'portrait_image', 'values': 'summary'}.get(a, a) for a in applied],
             'editor_id': request.user.id, 'target_user_id': patient.id,
             'old_phone_set': bool(old['phone']), 'old_email_set': bool(old['email']),
         }))

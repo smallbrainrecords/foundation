@@ -11177,7 +11177,8 @@ class _HandOffBase(_CheckInBase):
 
     def setUp(self):
         super().setUp()
-        CheckInDevice.objects.filter(pk=self.device_id).update(app_build=92)
+        # 93: the wellness forms put the photo midway (2026-11-30).
+        CheckInDevice.objects.filter(pk=self.device_id).update(app_build=93)
 
     def _send_many(self, keys, client_uuid='hand-off-1', **extra):
         self._login(extra.pop('sender', self.team_nurse))
@@ -11697,8 +11698,9 @@ class CheckInPhysicalFormTests(TestCase):
         forms = self._forms()
         listed = {s['key']: s for s in forms.summaries()}
         self.assertEqual((listed['physical']['non_medicare_only'], listed['physical']['min_age'],
-                          listed['physical']['medicare_only'], listed['physical']['min_app_build']),
-                         (True, 18, False, 92))
+                          listed['physical']['medicare_only'], listed['physical']['min_app_build'],
+                          listed['physical']['photo']),
+                         (True, 18, False, 93, True))
         self.assertEqual((listed['awv']['medicare_only'], listed['awv']['non_medicare_only'],
                           listed['awv']['min_age']), (True, False, None))
         self.assertEqual(list(listed), ['checkin', 'annual', 'awv', 'physical', 'phq9', 'gad7', 'photo'])
@@ -11819,6 +11821,223 @@ class CheckInPhysicalTests(_HandOffBase):
         review = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]
         self.assertIn('GAD-2 positive 3 (positive)', review['flags'])
         self.assertEqual(review['form_key'], 'physical')
+
+
+
+class CheckInPhotoMidwayTests(_HandOffBase):
+    """The face photo midway through both wellness forms (2026-11-30,
+    decisions 15 and 23): after "Your medicines", on iPad build 93."""
+
+    def _forms(self):
+        from emr import check_in_forms
+        return check_in_forms
+
+    def test_both_wellness_forms_ask_for_the_photo_after_the_medicines(self):
+        forms = self._forms()
+        for key in ('awv', 'physical'):
+            definition = forms.form(key)
+            self.assertEqual(definition['photo'], {
+                'required': False, 'prompt': 'We keep a photo in your chart so everyone here knows you.',
+                'after_topic': 'Your medicines'}, key)
+            self.assertEqual(definition['min_app_build'], 93, key)
+        listed = {s['key']: s for s in forms.summaries()}
+        self.assertTrue(listed['awv']['photo'])
+        # The check-in form keeps its photo first.
+        self.assertNotIn('after_topic', forms.form('checkin')['photo'])
+
+    def test_a_photo_after_a_topic_the_form_lacks_is_refused(self):
+        forms = self._forms()
+        page = {'title': 'A', 'fields': [{'key': 'a', 'type': 'yesno', 'label': 'A'}]}
+        good = {'layout': 'one_per_screen', 'photo': {'required': False, 'prompt': 'p', 'after_topic': 'A'},
+                'pages': [page]}
+        self.assertEqual(forms.validate_form(good), [])
+        self.assertTrue(forms.validate_form(dict(good, photo={'required': False, 'prompt': 'p',
+                                                              'after_topic': 'B'})))
+        self.assertTrue(forms.validate_form(dict(good, pages=[page, dict(page, fields=[])])))  # two "A"s
+        self.assertTrue(forms.validate_form(dict(good, layout=None)))
+        self.assertTrue(forms.validate_form(dict(good, photo={'required': False, 'after_topic': 'A'})))
+
+    def test_an_ipad_on_build_92_is_refused_them_but_takes_several_plain_forms(self):
+        CheckInDevice.objects.filter(pk=self.device_id).update(app_build=92)
+        self.assertEqual(self._send_many(['checkin', 'gad7']).status_code, 200)
+        for n, key in enumerate(('awv', 'physical')):
+            response = self._send_many([key], client_uuid='old-%d' % n, medicare=key == 'awv')
+            self.assertEqual((response.status_code, response.json()['error'], response.json()['min_app_build']),
+                             (409, 'update_ipad', 93), key)
+
+    def test_the_photo_taken_midway_is_filed_and_reaches_the_chart_when_ticked(self):
+        sid = self._sent_ids(['awv'], client_uuid='awv-photo', medicare=True)[0]
+        opened = self._verify(sid).json()['session']
+        self.assertEqual(opened['form']['photo']['after_topic'], 'Your medicines')
+        self.assertEqual(self._photo(sid).status_code, 200)
+        answers = {'respondent': 'Me, the patient', 'partnership': True,
+                   'phq9_1': 'Not at all', 'phq9_2': 'Not at all'}
+        self.assertEqual(self._submit(sid, answers=answers).status_code, 200)
+        self.assertIn('A photo was taken', CheckInSession.objects.get(pk=sid).document.extracted_text)
+        self._login(self.team_nurse)
+        review = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]
+        self.assertTrue(review['has_photo'])
+        response = self._post('/api/checkin/session/%d/apply' % sid, {'photo': True})
+        self.assertEqual(response.json()['session']['applied'], ['photo'])
+        self.assertIsNotNone(api_views.portrait_version(UserProfile.objects.get(user=self.patient)))
+
+    def test_skipping_the_photo_files_the_form(self):
+        sid = self._sent_ids(['physical'], client_uuid='p-photo')[0]
+        self._verify(sid)
+        answers = {'partnership': True, 'phq9_1': 'Not at all', 'phq9_2': 'Not at all',
+                   'gad7_1': 'Not at all', 'gad7_2': 'Not at all'}
+        self.assertEqual(self._submit(sid, answers=answers).status_code, 200)
+        self.assertFalse(CheckInSession.objects.get(pk=sid).photo)
+
+
+class CheckInValuesTests(_HandOffBase):
+    """What matters most to the patient, added on review to My Story
+    ("Values") and "Who I am" (2026-11-30, decision 22)."""
+
+    PHYSICAL = {'partnership': True, 'phq9_1': 'Not at all', 'phq9_2': 'Not at all',
+                'gad7_1': 'Not at all', 'gad7_2': 'Not at all',
+                'what_matters': 'Walking my dog\nevery morning',
+                'matters_most': ['Being with family and friends', 'Being comfortable, without pain']}
+
+    def _submitted(self, answers=None, form_key='physical', patient=None, client_uuid='v-1'):
+        if patient is not None:
+            self.patient = patient
+        sid = self._sent_ids([form_key], client_uuid=client_uuid, medicare=form_key == 'awv')[0]
+        self._verify(sid)
+        response = self._submit(sid, answers=self.PHYSICAL if answers is None else answers,
+                                client_uuid='sub-' + client_uuid)
+        self.assertEqual(response.status_code, 200, response.content)
+        return sid
+
+    def _apply(self, sid, values=True, user=None):
+        self._login(user or self.team_nurse)
+        return self._post('/api/checkin/session/%d/apply' % sid, {'photo': False, 'phone': False,
+                                                                  'email': False, 'values': values})
+
+    def _day(self):
+        today = timezone.localdate()
+        return '%d/%d/%d' % (today.month, today.day, today.year)
+
+    def _summary(self, patient=None):
+        return UserProfile.objects.get(user=patient or self.patient).summary
+
+    def _set_summary(self, text, patient=None):
+        UserProfile.objects.filter(user=patient or self.patient).update(summary=text)
+
+    def test_the_review_shows_what_would_be_added(self):
+        self._submitted()
+        self._login(self.team_nurse)
+        review = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]
+        self.assertEqual(review['values'], {
+            'what_matters': 'Walking my dog\nevery morning',
+            'matters_most': ['Being with family and friends', 'Being comfortable, without pain'],
+            'line': 'What matters to me (%s): Walking my dog every morning. Most important to me: '
+                    'Being with family and friends; Being comfortable, without pain' % self._day()})
+
+    def test_applying_adds_a_shared_values_section_and_a_who_i_am_line(self):
+        self._set_summary('Retired teacher.\nLoves fishing.')
+        sid = self._submitted()
+        before = self._stamp()
+        response = self._apply(sid)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['session']['applied'], ['values'])
+        self.assertNotEqual(self._stamp(), before)
+        self.assertEqual(self._summary(), 'Retired teacher.\nLoves fishing.\nWhat matters to me (%s): Walking my '
+                                          'dog every morning. Most important to me: Being with family and friends; '
+                                          'Being comfortable, without pain' % self._day())
+        tab = MyStoryTab.objects.get(name='Values')
+        # Shared like Social History, in the chart physician's name, so every
+        # chart of theirs shows it; the reviewer authors the entries.
+        self.assertEqual((tab.is_all, tab.private, tab.author_id), (True, False, self.attending.id))
+        components = {c.name: c for c in tab.my_story_tab_components.all()}
+        self.assertEqual(sorted(components), ['Most important to me', 'What matters most to me'])
+        self.assertTrue(all(c.is_all and not c.private for c in components.values()))
+        entries = {e.component.name: e for e in MyStoryTextComponentEntry.objects.filter(patient=self.patient)}
+        self.assertEqual(entries['What matters most to me'].text, 'Walking my dog\nevery morning')
+        self.assertEqual(entries['Most important to me'].text,
+                         'Being with family and friends; Being comfortable, without pain')
+        self.assertTrue(all(e.author_id == self.team_nurse.id for e in entries.values()))
+        # The app's ordinary My Story pull brings it, last.
+        self._login(self.attending)
+        story = self.client.get('/my_story/%d/get_my_story' % self.patient.id).json()['info']
+        self.assertEqual(story[-1]['name'], 'Values')
+        texts = [e['text'] for c in story[-1]['my_story_tab_components'] for e in c['text_component_entries']]
+        self.assertIn('Walking my dog\nevery morning', texts)
+
+    def test_a_newer_form_replaces_the_line_where_it_was(self):
+        self._set_summary('Line one\nWhat matters to me (1/2/2025): Sailing\nLine three\n')
+        self._apply(self._submitted(answers=dict(self.PHYSICAL, matters_most=[])))
+        self.assertEqual(self._summary(), 'Line one\nWhat matters to me (%s): Walking my dog every morning\n'
+                                          'Line three\n' % self._day())
+
+    def test_an_older_form_leaves_a_newer_line(self):
+        later = timezone.localdate() + datetime.timedelta(days=30)
+        text = 'What matters to me (%d/%d/%d): Grandchildren' % (later.month, later.day, later.year)
+        self._set_summary(text)
+        response = self._apply(self._submitted())
+        self.assertEqual(response.json()['session']['applied'], ['values'])
+        self.assertEqual(self._summary(), text)
+        self.assertTrue(MyStoryTextComponentEntry.objects.filter(patient=self.patient).exists())
+
+    def test_another_chart_of_the_same_physician_uses_the_same_section(self):
+        self._apply(self._submitted())
+        second = User.objects.create_user(username='pt_c', password='x', first_name='Ada', last_name='Moss')
+        UserProfile.objects.create(user=second, role='patient', date_of_birth=timezone.make_aware(
+            datetime.datetime(1970, 5, 6), timezone.get_default_timezone()))
+        PatientController.objects.create(patient=second, physician=self.attending)
+        self.patient = second
+        sid = self._sent_ids(['physical'], client_uuid='v-2')[0]
+        self._verify(sid, dob='1970-05-06')
+        self._submit(sid, answers=dict(self.PHYSICAL, what_matters='Quilting'), client_uuid='sub-v-2')
+        self._apply(sid)
+        self.assertEqual(MyStoryTab.objects.filter(name='Values').count(), 1)
+        self.assertEqual(MyStoryTextComponent.objects.filter(tab__name='Values').count(), 2)
+        self._login(self.attending)
+        story = self.client.get('/my_story/%d/get_my_story' % second.id).json()['info']
+        texts = [e['text'] for c in story[-1]['my_story_tab_components'] for e in c['text_component_entries']]
+        self.assertIn('Quilting', texts)
+        self.assertNotIn('Walking my dog\nevery morning', texts)  # entries are each chart's own
+
+    def test_a_chart_with_no_physician_gets_a_section_of_its_own(self):
+        sid = self._submitted()
+        PatientController.objects.filter(patient=self.patient).delete()
+        # The team nurse can't open the chart now; an admin can.
+        response = self._apply(sid, user=self.admin_user)
+        self.assertEqual(response.status_code, 200, response.content)
+        tab = MyStoryTab.objects.get(name='Values')
+        self.assertEqual((tab.is_all, tab.patient_id, tab.author_id), (False, self.patient.id, self.admin_user.id))
+
+    def test_unticked_or_unanswered_adds_nothing(self):
+        self._set_summary('Kept as is')
+        response = self._apply(self._submitted(), values=False)
+        self.assertEqual(response.json()['session']['applied'], [])
+        blank = dict(self.PHYSICAL)
+        del blank['what_matters'], blank['matters_most']
+        response = self._apply(self._submitted(answers=blank, client_uuid='v-3'))
+        self.assertEqual(response.json()['session']['applied'], [])
+        self.assertEqual(self._summary(), 'Kept as is')
+        self.assertFalse(MyStoryTab.objects.filter(name='Values').exists())
+        self._login(self.team_nurse)
+        review = self.client.get('/api/checkin/sessions').json()
+        self.assertEqual(review['to_review'], [])
+
+    def test_the_medicare_wellness_form_adds_its_values_too(self):
+        answers = {'respondent': 'Me, the patient', 'partnership': True, 'phq9_1': 'Not at all',
+                   'phq9_2': 'Not at all', 'matters_most': ['Staying in my own home']}
+        response = self._apply(self._submitted(answers=answers, form_key='awv', client_uuid='v-awv'))
+        self.assertEqual(response.json()['session']['applied'], ['values'])
+        self.assertEqual(self._summary(), 'What matters to me (%s): Most important to me: Staying in my own home'
+                         % self._day())
+        self.assertEqual(MyStoryTextComponentEntry.objects.get(patient=self.patient).text, 'Staying in my own home')
+
+    def test_a_form_without_values_questions_ignores_the_tick(self):
+        sid = self._sent_ids(['checkin'], client_uuid='v-checkin')[0]
+        self._verify(sid)
+        self._submit(sid, client_uuid='sub-v-checkin')
+        response = self._apply(sid)
+        self.assertEqual(response.json()['session']['applied'], [])
+        self._login(self.team_nurse)
+        self.assertFalse(MyStoryTab.objects.exists())
 
 
 class UserPortraitUploadTests(_RBACTestBase):

@@ -9,7 +9,10 @@ Shape (also what the iPad receives):
 
     key, version, title
     intro            text on the first screen after the date-of-birth check
-    photo            None, or {"required": bool, "prompt": str}
+    photo            None, or {"required": bool, "prompt": str} — the iPad's
+                     hands-free photo step, first; with "after_topic": <a
+                     page title> it comes after that topic instead
+                     (2026-11-30, one_per_screen forms only; iPad build 93)
     pages            [{"title": str, "fields": [field, ...]}]
     done             text on the last screen
 
@@ -620,6 +623,15 @@ def validate_form(definition):
                 problems.append('screen %s: unknown score %s' % (screen['key'], block_key))
     if definition.get('respondent_key') and definition['respondent_key'] not in by_key:
         problems.append('respondent_key names no question')
+    photo = definition.get('photo') or {}
+    if photo and not photo.get('prompt'):
+        problems.append('photo has no prompt (the iPad needs one)')
+    if photo.get('after_topic') is not None:
+        titles = [page.get('title') for page in definition['pages']]
+        if titles.count(photo['after_topic']) != 1:
+            problems.append('photo.after_topic names %r, which is not exactly one topic' % photo['after_topic'])
+        if definition.get('layout') != 'one_per_screen':
+            problems.append('photo.after_topic needs the one_per_screen layout')
     return problems
 
 

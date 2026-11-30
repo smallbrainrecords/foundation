@@ -23,6 +23,9 @@ Questionnaire" and the instruments named in the plan. Owner rulings,
   * **Smoking history** (pack-years, the year they quit) for current and
     former smokers aged 50-80, for lung screening (owner, 2026-11-29; the
     Yearly physical asks the same two questions, `SMOKING_HISTORY`).
+  * **A face photo midway**, after "Your medicines" (owner decision 23,
+    2026-11-29; `PHOTO_MIDWAY`, iPad build 93): optional, and it reaches the
+    chart only when staff tick it on review.
 
 Scored instruments keep their published wording: PHQ-2/PHQ-9, CDC STEADI
 "Stay Independent", AUDIT-C, the three-item loneliness scale, the Hunger
@@ -125,6 +128,13 @@ def ages(low, high):
     return {'all': [{'key': 'ctx.age', 'at_least': low}, {'not': {'key': 'ctx.age', 'at_least': high + 1}}]}
 
 
+PHOTO_MIDWAY = {
+    'required': False,
+    'prompt': 'We keep a photo in your chart so everyone here knows you.',
+    # About halfway, once the patient is used to the iPad (decision 23).
+    'after_topic': 'Your medicines',
+}
+
 SMOKING_HISTORY = [
     {'key': 'pack_years', 'type': 'number', 'required': False, 'min': 0, 'max': 200,
      'unit': 'pack-years', 'code': LOINC('8664-5'),
@@ -146,7 +156,8 @@ AWV = {
     'minutes': 15,
     'layout': 'one_per_screen',
     'medicare_only': True,
-    'min_app_build': 92,
+    # 93: the iPad build that can put the photo midway (2026-11-30).
+    'min_app_build': 93,
     # Answering these too would repeat questions this form asks.
     'includes': ['annual', 'phq9'],
     # BCBSM PCMH 9.10 asks for a yearly screen that includes anxiety.
@@ -155,7 +166,9 @@ AWV = {
     'respondent_patient': PATIENT,
     'intro': 'These questions help us plan your yearly wellness visit. It takes about 15 minutes. '
              'Most questions can be skipped if you would rather not answer, and you can go back at any time.',
-    'photo': None,
+    # A face photo for the chart, midway (owner decision 23, 2026-11-29). It
+    # reaches the chart only when staff tick it on review.
+    'photo': copy.deepcopy(PHOTO_MIDWAY),
     'pages': [
         {
             'title': 'Who is answering',
