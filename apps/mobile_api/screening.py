@@ -10,7 +10,8 @@ PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B).
     POST   patient/<pid>/screening-event/<id>/document     {document_id, performed_on?, result?, result_detail?}
     DELETE patient/<pid>/screening-event/<id>/document     unlinks the report
 
-    * physicians and mid-levels only (owner decisions 8, 9 and 17).
+    * physicians and mid-levels only (owner decisions 8, 9 and 17; risk and its
+      factors confirmed 2026-11-30).
 
 Rules, each load-bearing:
 

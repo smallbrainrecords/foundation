@@ -2487,6 +2487,8 @@ class ScreeningPlan(models.Model):
         arrives or 90 days pass. Nothing writes it yet: the screening todo's
         check-off will (SBR1 plan, "Todos").
       * `risk_factors`: text, one factor a line (the old module's factors).
+        Physicians and mid-levels change it, with the risk (owner,
+        2026-11-30).
       * `rule_version`: the rules in force when the row was last written.
     """
     patient = models.ForeignKey(User, related_name='screening_plans', on_delete=models.CASCADE)

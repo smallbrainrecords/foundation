@@ -1,8 +1,8 @@
-"""The old colon module's import and the closing of its todos (2026-11-30).
+"""The old colon module's import, `import_colon_screening` (2026-11-30).
 
-`import_colon_screening` and `close_legacy_colon_todos`. TransactionTestCase,
-not TestCase: both create their undo table with DDL, which commits implicitly
-on MySQL.
+TransactionTestCase, not TestCase: the command creates its undo table with
+DDL, which commits implicitly on MySQL. (The old module's open todos stay
+open: owner decision 2026-11-30, so no command closes them.)
 """
 import datetime
 from io import StringIO
@@ -11,25 +11,19 @@ from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
-from django.test import SimpleTestCase, TransactionTestCase, override_settings
+from django.test import SimpleTestCase, TransactionTestCase
 from django.utils import timezone
 
-from emr.management.commands import close_legacy_colon_todos as closer
 from emr.management.commands import import_colon_screening as importer
 from emr.models import (
     ColonCancerScreening, ColonCancerStudy, ColonCancerTextNote, Document, PatientMutationStamp, Problem,
-    RiskFactor, ScreeningEvent, ScreeningNote, ScreeningPlan, TodoActivity, ToDo, UserProfile,
+    RiskFactor, ScreeningEvent, ScreeningNote, ScreeningPlan, UserProfile,
 )
 
 
 def imported(label, value):
     """A line of the import's report."""
     return f'{label:<44}: {value}'
-
-
-def closing(label, value):
-    """A line of the todo-closing report."""
-    return f'{label:<36}: {value}'
 
 
 def utc(y, m, d, hour=0):
@@ -79,7 +73,6 @@ class ColonFixtures(TransactionTestCase):
     def _drop_undo():
         with connection.cursor() as cursor:
             cursor.execute(f'DROP TABLE IF EXISTS {importer.UNDO_TABLE}')
-            cursor.execute(f'DROP TABLE IF EXISTS {closer.UNDO_TABLE}')
 
     def person(self, username, role='patient', age=None, sex=''):
         user = User.objects.create_user(username=username)
@@ -106,9 +99,9 @@ class ColonFixtures(TransactionTestCase):
         call_command('import_colon_screening', *args, '--pause', '0', stdout=out)
         return out.getvalue()
 
-    def undo_rows(self, table=importer.UNDO_TABLE):
+    def undo_rows(self):
         with connection.cursor() as cursor:
-            cursor.execute(f'SELECT * FROM {table}')
+            cursor.execute(f'SELECT * FROM {importer.UNDO_TABLE}')
             return cursor.fetchall()
 
 
@@ -232,71 +225,3 @@ class ImportColonScreeningTests(ColonFixtures):
     def test_rollback_without_an_import_says_so(self):
         with self.assertRaises(CommandError):
             call_command('import_colon_screening', '--rollback', stdout=StringIO())
-
-
-class CloseLegacyColonTodosTests(ColonFixtures):
-
-    def setUp(self):
-        super().setUp()
-        self.patient = self.person('todo_pt', age=60)
-        self.old = self.old_row(self.patient)
-        self.open = ToDo.objects.create(todo='colonoscopy', patient=self.patient, colon_cancer=self.old,
-                                        problem=self.old.problem, due_date=timezone.now() + datetime.timedelta(days=90))
-        self.nightly = ToDo.objects.create(todo='patient needs a plan for colorectal cancer screening',
-                                           patient=self.patient, colon_cancer=self.old, problem=self.old.problem)
-        self.done = ToDo.objects.create(todo='iFOB', patient=self.patient, colon_cancer=self.old,
-                                        accomplished=True)
-        self.unrelated = ToDo.objects.create(todo='colonoscopy', patient=self.patient, problem=self.old.problem)
-
-    def run_close(self, *args):
-        out = StringIO()
-        call_command('close_legacy_colon_todos', *args, '--pause', '0', stdout=out)
-        return out.getvalue()
-
-    def test_the_dry_run_lists_them_and_writes_nothing(self):
-        out = self.run_close()
-        self.assertIn(closing('open todos linked to the old module', 2), out)
-        self.assertIn(closing('with a due date still ahead', 1), out)
-        self.assertIn('      1  colonoscopy', out)
-        self.assertFalse(ToDo.objects.get(pk=self.open.pk).accomplished)
-        self.assertFalse(TodoActivity.objects.exists())
-
-    def test_apply_waits_for_the_module_to_be_on(self):
-        with self.assertRaises(CommandError):
-            self.run_close('--apply')
-        self.assertFalse(ToDo.objects.get(pk=self.open.pk).accomplished)
-
-    @override_settings(SCREENING_ENABLED=True)
-    def test_apply_closes_only_the_open_old_todos_with_an_activity_row(self):
-        out = self.run_close('--apply', '--author', 'colon_doc')
-        self.assertIn(closing('todos closed', 2), out)
-        for todo in (self.open, self.nightly):
-            todo.refresh_from_db()
-            self.assertTrue(todo.accomplished)
-            self.assertIsNotNone(todo.accomplished_at)
-            row = TodoActivity.objects.get(todo=todo)
-            self.assertEqual((row.activity, row.author_id), (closer.CLOSED_TEXT, self.doctor.id))
-        self.assertFalse(ToDo.objects.get(pk=self.unrelated.pk).accomplished)
-        self.assertFalse(TodoActivity.objects.filter(todo__in=[self.done, self.unrelated]).exists())
-        self.assertTrue(PatientMutationStamp.objects.filter(patient=self.patient).exists())
-        self.assertEqual(len(self.undo_rows(closer.UNDO_TABLE)), 2)
-        self.assertIn(closing('todos closed', 0), self.run_close('--apply'))
-
-    @override_settings(SCREENING_ENABLED=True)
-    def test_rollback_reopens_what_nobody_changed(self):
-        self.run_close('--apply')
-        reopened_by_hand = ToDo.objects.get(pk=self.nightly.pk)
-        reopened_by_hand.accomplished = False
-        reopened_by_hand.save()
-        out = StringIO()
-        call_command('close_legacy_colon_todos', '--rollback', stdout=out)
-        self.assertIn(closing('todos reopened', 1), out.getvalue())
-        self.assertIn(closing('changed since, left alone', 1), out.getvalue())
-        self.open.refresh_from_db()
-        self.assertEqual((self.open.accomplished, self.open.accomplished_at), (False, None))
-        self.assertEqual(sorted(TodoActivity.objects.filter(todo=self.open).values_list('activity', flat=True)),
-                         sorted([closer.CLOSED_TEXT, closer.REOPENED_TEXT]))
-
-    def test_an_unknown_author_is_refused(self):
-        with self.assertRaises(CommandError):
-            self.run_close('--author', 'nobody_here')

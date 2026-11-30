@@ -13202,7 +13202,7 @@ class CommandStampSweepTests(TestCase):
 
     STAMPS = {
         'apply_icd_decisions', 'backfill_icd10', 'backfill_todo_accomplished_at',
-        'close_legacy_colon_todos', 'consolidate_labels', 'heal_freetext_problems', 'map_top_500',
+        'consolidate_labels', 'heal_freetext_problems', 'map_top_500',
         'remap_retired_concepts', 'repair_icd10_codes',
     }
 

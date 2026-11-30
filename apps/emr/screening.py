@@ -15,7 +15,9 @@ how the tests and the import's dry run call it.
 association, the AAFP (decision 18), which adopts the USPSTF's
 recommendations; each rule names its source and says where the AAFP differs.
 A new version is a reviewed code change: move `RULE_VERSION` and say what
-changed. The plan asks for the owner's read of every rule before launch.
+changed. Owner decisions 2026-11-30: colon starts at 45 (the USPSTF's age,
+where the AAFP differs), and old colonoscopies with small hyperplastic polyps
+read as normal.
 
 Statuses (the first seven are the plan's; the last three exist so the
 function never has to guess):
@@ -153,8 +155,8 @@ RULES = {
                'every 1 to 3 years, CT colonography or flexible sigmoidoscopy every 5 years.',
         url='https://www.uspreventiveservicestaskforce.org/uspstf/recommendation/colorectal-cancer-screening',
         aafp='DIFFERS at 45 to 49: the AAFP (2021) recommends screening at 50 to 75 and finds the '
-             'evidence insufficient at 45 to 49 (an "I" statement, not a recommendation against). This '
-             'table starts at 45, as the plan says, until the owner decides.',
+             'evidence insufficient at 45 to 49 (an "I" statement, not a recommendation against). The '
+             'owner chose to start at 45 (2026-11-30).',
         note='Stool DNA uses 3 years (the labelled interval). A stool test whose type was not stated '
              'counts as a FIT (1 year). High risk is set by a physician.',
     ),

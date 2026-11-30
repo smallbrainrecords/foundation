@@ -28,7 +28,7 @@ A patient with two old rows (four in the July copy) is merged: declined and
 not appropriate if either row says so (the later date), high risk if either
 is, every study, factor and note.
 
-How a study is read (`read_study`; the owner's read is wanted):
+How a study is read (`read_study`; the owner confirmed it 2026-11-30):
 
     colonoscopy, no polyps                      -> colonoscopy, normal
     colonoscopy, hyperplastic polyps < 10 mm    -> colonoscopy, normal: the US Multi-Society
@@ -478,7 +478,7 @@ class Command(BaseCommand):
         self.line('colon status after the import (today)',
                   ', '.join(f'{k} {n}' for k, n in counts.most_common()))
         self.line('abnormal last study with an open old todo dated ahead', abnormal_with_dated_todo)
-        self.line('open old colon todos (closed at launch)', open_todos.count())
+        self.line('open old colon todos (they stay open)', open_todos.count())
 
         if not apply:
             self.stdout.write('Dry run - nothing written. Use --apply (optionally --limit N first).')
