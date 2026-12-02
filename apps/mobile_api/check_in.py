@@ -90,6 +90,15 @@ PHOTO_MAX_SIDE = 1200
 RECENT_HOURS = 12          # closed sessions still listed, so the Mac can say what happened
 _CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'  # no 0/O, 1/I/L
 OPEN = ('waiting', 'verified')
+# Closed without being filed: the patient walked away (the iPad's idle
+# timer), staff took it back or a newer form replaced it, or its time ran
+# out. Answers saved on such a form are offered to the next one of the same
+# kind sent the same day (`_stopped_answers`).
+STOPPED = ('abandoned', 'cancelled', 'expired')
+# Never carried into another form: a memory test is taken in one sitting,
+# with a word list chosen for that send, and a drawing belongs to the form
+# that stored it.
+_NOT_RESUMED = ('word_registration', 'word_recall', 'drawing')
 MAX_FORMS_PER_SEND = 5
 # The first Small Brain Check-In build with the between-forms screen and the
 # AWV's answer types. Both clinic iPads must run it before either is used.
@@ -248,6 +257,58 @@ def _close_rest(session, status, now):
     return rest
 
 
+def _stopped_answers(patient, definition, kiosk, now):
+    """(form, answers) to carry into a new form of `definition` for
+    `patient`, or (None, {}).
+
+    Send Again picks up where the patient stopped (owner 2026-12-02): a
+    patient started the Yearly physical in the waiting room, was roomed, and
+    the iPad gave up; sending it again started her at question 1. The
+    answers come from the newest form of the same kind that closed without
+    being filed (`STOPPED`):
+      * the same form at the same version (a new version means a changed
+        meaning);
+      * sent today, the clinic's day;
+      * newer than any form of that kind already filed, so a form finished
+        after a break is never handed its old answers again.
+    The iPad sends saved answers only after the date of birth matches
+    (`_kiosk_open_form`'s `draft`), and opens at the first question not yet
+    answered. Answers that no longer fit (another medicine list, a question
+    now hidden) are left out one by one rather than losing all of them."""
+    start = timezone.localtime(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    same_kind = CheckInSession.objects.filter(patient=patient, form_key=definition['key'])
+    filed = (same_kind.filter(status__in=('submitted', 'reviewed')).order_by('-id')
+             .values_list('id', flat=True).first())
+    candidates = (same_kind.filter(form_version=definition['version'], status__in=STOPPED,
+                                   created_at__gte=start)
+                  .exclude(answers__in=('', '{}')))
+    if filed is not None:
+        candidates = candidates.filter(id__gt=filed)
+    for source in candidates.order_by('-id')[:5]:
+        answers = _resumable(definition, _json_dict(source.answers), kiosk)
+        if answers:
+            return source, answers
+    return None, {}
+
+
+def _resumable(definition, raw, kiosk):
+    """The answers of a stopped form that still fit `definition` as it is
+    being sent now: cleaned as a draft is, with any answer that fails taken
+    out on its own."""
+    by_key = {f['key']: f for f in forms.fields(definition)}
+    raw = {key: value for key, value in raw.items()
+           if key in by_key and by_key[key]['type'] not in _NOT_RESUMED}
+    context = kiosk.get('context') or {}
+    while raw:
+        try:
+            return forms.clean_answers(definition, raw, context, kiosk, partial=True)
+        except forms.AnswerError as error:
+            if error.field not in raw:
+                return {}
+            raw.pop(error.field)
+    return {}
+
+
 def _expire_if_due(session, now=None):
     deadline = _deadline(session)
     if deadline is not None and (now or timezone.now()) >= deadline:
@@ -309,6 +370,9 @@ def session_json(session, include_answers=False):
         'has_photo': bool(session.photo and session.photo.name),
         'document_id': session.document_id,
         'applied': _json_list(session.applied),
+        # How many answers this form took over from one the patient stopped
+        # (`_stopped_answers`); 0 when it started empty.
+        'resumed_answers': (_kiosk_data(session).get('resumed') or {}).get('answers', 0),
     }
     if include_answers:
         answers = _json_dict(session.answers)
@@ -1422,6 +1486,7 @@ def mobile_check_in_send(request, patient_id):
             replaced = list(CheckInSession.objects.filter(device=device, status__in=OPEN).values_list('id', flat=True))
             CheckInSession.objects.filter(id__in=replaced).update(status='cancelled', closed_at=now)
             sessions = []
+            resumed = []
             for definition in definitions:
                 kinds = {f['type'] for f in forms.fields(definition)}
                 kiosk = {'context': context}
@@ -1429,12 +1494,19 @@ def mobile_check_in_send(request, patient_id):
                     kiosk['meds'] = meds
                 if 'word_recall' in kinds:
                     kiosk['minicog_list'] = _next_word_list(patient)
+                # After `replaced` is closed, so a form still open on this
+                # iPad for the same patient is picked up too.
+                source, answers = _stopped_answers(patient, definition, kiosk, now)
+                if source is not None:
+                    kiosk['resumed'] = {'from': source.id, 'answers': len(answers)}
                 sessions.append(CheckInSession.objects.create(
                     device=device, patient=patient, sent_by=request.user,
                     form_key=definition['key'], form_version=definition['version'],
                     client_uuid=client_uuid if len(keys) == 1 else str(
                         uuid.uuid5(uuid.NAMESPACE_URL, 'smallbrain-checkin/%s/%s' % (client_uuid, definition['key']))),
-                    batch=client_uuid, kiosk_data=json.dumps(kiosk)))
+                    batch=client_uuid, kiosk_data=json.dumps(kiosk), answers=json.dumps(answers)))
+                if source is not None:
+                    resumed.append((sessions[-1].id, source.id, len(answers)))
     except IntegrityError:
         existing = list(CheckInSession.objects.filter(batch=client_uuid).order_by('id'))
         if not existing:
@@ -1442,6 +1514,9 @@ def mobile_check_in_send(request, patient_id):
         return _sessions_reply(existing, True)
     _log('checkin_sent', session_ids=[x.id for x in sessions], device_id=device.id, forms=keys,
          actor_id=request.user.id, replaced=replaced, meds=len(meds))
+    for session_id, source_id, count in resumed:
+        # Counts only: the answers themselves never reach the log.
+        _log('checkin_resumed', session_id=session_id, from_session=source_id, answers=count)
     return _sessions_reply(sessions, False)
 
 

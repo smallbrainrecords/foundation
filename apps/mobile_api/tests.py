@@ -11330,6 +11330,120 @@ class CheckInHandOffTests(_HandOffBase):
         self.assertEqual(listed['multi_form_min_app_build'], 92)
 
 
+class CheckInResumeTests(_HandOffBase):
+    """Send Again picks up where the patient stopped (owner 2026-12-02: a
+    patient started the Yearly physical in the waiting room, was roomed, the
+    iPad gave up, and sending it again started her at question 1)."""
+
+    SAVED = {'reason': 'Cough for a week', 'meds_changed': True, 'meds_changes': 'Stopped lisinopril'}
+    MEDS = [{'id': 'oe-1', 'name': 'Atorvastatin', 'dose': '20 mg', 'directions': 'nightly'}]
+
+    def _draft(self, sid, answers):
+        response = self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid, {'answers': answers})
+        self.assertEqual(response.status_code, 200, response.content)
+
+    def _stopped(self, how, keys=('checkin',), answers=None, client_uuid='first', **extra):
+        sid = self._sent_ids(list(keys), client_uuid=client_uuid, **extra)[0]
+        self.assertEqual(self._verify(sid).status_code, 200)
+        self._draft(sid, self.SAVED if answers is None else answers)
+        if how == 'abandon':
+            self._kiosk_post('/api/checkin/kiosk/session/%d/abandon' % sid)
+        elif how == 'cancel':
+            self._login(self.team_nurse)
+            self._post('/api/checkin/session/%d/cancel' % sid)
+        return sid
+
+    def _opened(self, sid):
+        self.assertEqual(self._verify(sid).status_code, 200)
+        return self._kiosk_get('/api/checkin/kiosk/current').json()['session']
+
+    def test_send_again_after_walking_away_picks_up_the_answers(self):
+        first = self._stopped('abandon')
+        response = self._send_many(['checkin'], client_uuid='again')
+        self.assertEqual(response.status_code, 200, response.content)
+        again = response.json()['session']
+        self.assertEqual(again['resumed_answers'], 3)
+        # Nothing about the patient before the date of birth matches.
+        waiting = self._kiosk_get('/api/checkin/kiosk/current').json()['session']
+        self.assertNotIn('draft', waiting)
+        self.assertEqual(self._opened(again['id'])['draft'], self.SAVED)
+        self.assertEqual(CheckInSession.objects.get(pk=first).status, 'abandoned')
+        self.assertEqual(self._submit(again['id']).status_code, 200)
+
+    def test_a_form_taken_back_or_still_open_is_picked_up_too(self):
+        self._stopped('cancel')
+        again = self._sent_ids(['checkin'], client_uuid='again-1')[0]
+        self.assertEqual(self._opened(again)['draft'], self.SAVED)
+        # Still open on this iPad when it is sent again: the newer answers.
+        self._draft(again, dict(self.SAVED, other='Knee pain too'))
+        third = self._sent_ids(['checkin'], client_uuid='again-2')[0]
+        self.assertEqual(CheckInSession.objects.get(pk=again).status, 'cancelled')
+        self.assertEqual(self._opened(third)['draft'], dict(self.SAVED, other='Knee pain too'))
+
+    def test_a_form_that_ran_out_of_time_is_picked_up(self):
+        sid = self._stopped('keep open')
+        CheckInSession.objects.filter(pk=sid).update(status='expired', closed_at=timezone.now())
+        again = self._sent_ids(['checkin'], client_uuid='again')[0]
+        self.assertEqual(self._opened(again)['draft'], self.SAVED)
+
+    def test_only_the_same_form_sent_today_at_the_same_version(self):
+        first = self._stopped('abandon')
+        other = self._sent_ids(['gad7'], client_uuid='other-form')[0]
+        self.assertEqual(self._opened(other)['draft'], {})
+        CheckInSession.objects.filter(pk=first).update(created_at=timezone.now() - datetime.timedelta(days=1))
+        yesterday = self._sent_ids(['checkin'], client_uuid='yesterday')[0]
+        self.assertEqual(self._opened(yesterday)['draft'], {})
+        CheckInSession.objects.filter(pk=yesterday).update(status='cancelled', answers='{}')
+        CheckInSession.objects.filter(pk=first).update(created_at=timezone.now(), form_version=0)
+        old_version = self._sent_ids(['checkin'], client_uuid='old-version')[0]
+        self.assertEqual(self._opened(old_version)['draft'], {})
+
+    def test_a_form_filed_after_the_break_ends_it(self):
+        self._stopped('abandon')
+        again = self._sent_ids(['checkin'], client_uuid='again')[0]
+        self._verify(again)
+        self.assertEqual(self._submit(again).status_code, 200)
+        third = self._send_many(['checkin'], client_uuid='third').json()['session']
+        self.assertEqual(third['resumed_answers'], 0)
+        self.assertEqual(self._opened(third['id'])['draft'], {})
+
+    def test_another_patients_answers_are_never_used(self):
+        from emr import check_in_forms
+        other = User.objects.create_user(username='resume-other', password='x')
+        CheckInSession.objects.create(
+            patient=other, device_id=self.device_id, form_key='checkin',
+            form_version=check_in_forms.form('checkin')['version'], status='abandoned',
+            answers=json.dumps(self.SAVED), client_uuid='other-patient', batch='other-patient')
+        again = self._sent_ids(['checkin'], client_uuid='mine')[0]
+        self.assertEqual(self._opened(again)['draft'], {})
+
+    def test_answers_that_no_longer_fit_are_left_out_one_by_one(self):
+        saved = {'respondent': 'Me, the patient', 'general_health': 'Fair',
+                 'med_review': {'items': [{'id': 'oe-1', 'status': 'taking', 'note': ''}], 'added': []}}
+        self._stopped('abandon', keys=('awv',), answers=saved, meds=self.MEDS, medicare=True)
+        other_list = [{'id': 'oe-7', 'name': 'Metformin', 'dose': '500 mg', 'directions': 'twice daily'}]
+        again = self._sent_ids(['awv'], client_uuid='again', meds=other_list, medicare=True)[0]
+        self.assertEqual(self._opened(again)['draft'], {'respondent': 'Me, the patient', 'general_health': 'Fair'})
+
+    def test_the_memory_test_is_never_carried_over(self):
+        from apps.mobile_api import check_in
+        from emr import check_in_forms
+        kept = check_in._resumable(check_in_forms.form('awv'), {
+            'respondent': 'Me, the patient', 'memory_change': True, 'minicog_register': 'banana sunrise chair',
+            'minicog_recall': 'banana', 'minicog_clock': 'drawing-ref'}, {'context': {'minicog': True}})
+        self.assertEqual(kept, {'respondent': 'Me, the patient', 'memory_change': True})
+
+    def test_the_log_counts_answers_and_never_quotes_them(self):
+        first = self._stopped('abandon')
+        with self.assertLogs('smallbrain.checkin', level='INFO') as logs:
+            again = self._sent_ids(['checkin'], client_uuid='again')[0]
+        resumed = [json.loads(line.split(':', 2)[2]) for line in logs.output if 'checkin_resumed' in line]
+        self.assertEqual(resumed, [{'severity': 'INFO', 'message': 'checkin_resumed', 'event': 'checkin_resumed',
+                                    'serviceContext': {'service': 'smallbrain-api'}, 'session_id': again,
+                                    'from_session': first, 'answers': 3}])
+        self.assertNotIn('Cough', '\n'.join(logs.output))
+
+
 class CheckInAwvTests(_HandOffBase):
     """The Medicare wellness questionnaire end to end."""
 
