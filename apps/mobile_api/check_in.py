@@ -649,8 +649,24 @@ def _batch_json(session):
             'next_minutes': nxt.get('minutes') if nxt else None}
 
 
+def _photo_taken_earlier(session, definition):
+    """An optional photo is asked once per hand-off (owner 2026-12-01):
+    with Check-in and the Medicare form together, patients were asked at
+    the start and again midway. A photo already taken for an earlier form
+    of the hand-off leaves this form's photo step out. A skipped one
+    doesn't: the patient is asked again. A required photo (the Photo form)
+    is always asked."""
+    photo = definition.get('photo')
+    if not photo or photo.get('required') or not session.batch:
+        return False
+    return (CheckInSession.objects.filter(batch=session.batch, device_id=session.device_id, id__lt=session.id)
+            .exclude(photo='').exclude(photo__isnull=True).exists())
+
+
 def _kiosk_open_form(session, profile):
     definition = forms.form(session.form_key)
+    if _photo_taken_earlier(session, definition):
+        definition = dict(definition, photo=None)
     prefill = {}
     for field in forms.fields(definition):
         source = field.get('prefill')
@@ -675,6 +691,20 @@ def _kiosk_open_form(session, profile):
     }
 
 
+def _verify_miss(given, dob):
+    """Which part of a wrong date of birth missed, for the log, never the
+    dates themselves (2026-12-01: to see what trips patients up).
+    `one_day_off` also turns up charts whose date of birth the retired web
+    form saved a day early."""
+    if dob is None:
+        return {'wrong': ['last_name']}
+    if given is None:
+        return {'wrong': ['unreadable']}
+    wrong = [part for part, a, b in (('month', given.month, dob.month), ('day', given.day, dob.day),
+                                     ('year', given.year, dob.year)) if a != b]
+    return {'wrong': wrong, 'one_day_off': abs((given - dob).days) == 1}
+
+
 @csrf_exempt
 def kiosk_verify(request, session_id):
     """POST {date_of_birth: "YYYY-MM-DD"} (or {last_name} when the chart has
@@ -697,6 +727,7 @@ def kiosk_verify(request, session_id):
             return _refuse('not_open', 409, status=session.status)
         profile = _profile(session.patient)
         dob = _civil_dob(profile)
+        given = None
         if dob is not None:
             try:
                 given = datetime.date.fromisoformat(str(body.get('date_of_birth', '')))
@@ -706,6 +737,15 @@ def kiosk_verify(request, session_id):
         else:
             typed = ' '.join(str(body.get('last_name', '')).split()).lower()
             matched = bool(typed) and typed == ' '.join((session.patient.last_name or '').split()).lower()
+        if not matched and given is not None and given == timezone.localdate():
+            # Today's date (owner 2026-12-01: patients took the screen to be
+            # asking for today's date). Never a date of birth here, so it
+            # costs no try. Answered as an ordinary miss, which every iPad
+            # build shows as "doesn't match"; build 94 catches it before
+            # sending.
+            _log('checkin_verify_failed', session_id=session.id, attempts=session.verify_attempts,
+                 today=True, counted=False)
+            return _refuse('no_match', 400, attempts_left=VERIFY_ATTEMPTS - session.verify_attempts)
         if not matched:
             session.verify_attempts += 1
             fields = ['verify_attempts']
@@ -716,7 +756,8 @@ def kiosk_verify(request, session_id):
             session.save(update_fields=fields)
             if session.status == 'locked':
                 _close_rest(session, 'locked', session.closed_at)
-            _log('checkin_verify_failed', session_id=session.id, attempts=session.verify_attempts)
+            _log('checkin_verify_failed', session_id=session.id, attempts=session.verify_attempts,
+                 **_verify_miss(given, dob))
             if session.status == 'locked':
                 return _refuse('locked', 409, status='locked')
             return _refuse('no_match', 400, attempts_left=VERIFY_ATTEMPTS - session.verify_attempts)

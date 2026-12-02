@@ -17,7 +17,9 @@ Questionnaire" and the instruments named in the plan. Owner rulings,
     gives permission for giving it this way (owner, 2026-11-26). Shown while
     `CHECK_IN_MINICOG_ENABLED` is on, the default (context `minicog`).
   * **"What matters most"**: open question first, then up to three choices
-    (Patient Priorities Care values, IHI Age-Friendly "What Matters").
+    (Patient Priorities Care values, IHI Age-Friendly "What Matters"). A
+    topic of its own right after "How we work together" (owner 2026-12-01:
+    at the end, the first patients left it blank).
   * Code status is not asked; the stretching question sits with the falls
     screen; the core-muscle question is dropped; prayer or meditation stays.
   * **Smoking history** (pack-years, the year they quit) for current and
@@ -190,6 +192,19 @@ AWV = {
             'title': 'How we work together',
             'intro': base._PARTNERSHIP,
             'fields': [_annual('partnership')],
+        },
+        {
+            # Early, before patients tire (owner 2026-12-01): at the end, after
+            # 15-20 minutes, the first patients left them blank. Same place
+            # as on the Yearly physical.
+            'title': 'What matters to you',
+            'fields': [
+                {'key': 'what_matters', 'type': 'multiline', 'required': False, 'code': LOINC('81363-4'),
+                 'label': 'What matters most to you in your life right now?',
+                 'help': 'You can type or tap the microphone and speak.'},
+                {'key': 'matters_most', 'type': 'multichoice', 'required': False, 'max_choices': 3,
+                 'label': 'Which of these matter most to you? Pick up to three.', 'options': list(_MATTERS)},
+            ],
         },
         {
             'title': 'Your health',
@@ -442,11 +457,6 @@ AWV = {
                  'label': 'Do you have a MI-POST form (a medical order about life-sustaining treatment)?',
                  'options': ['Yes', 'No', 'Not sure']},
                 _annual('advance_directive_talk'),
-                {'key': 'what_matters', 'type': 'multiline', 'required': False, 'code': LOINC('81363-4'),
-                 'label': 'What matters most to you in your life right now?',
-                 'help': 'You can type or tap the microphone and speak.'},
-                {'key': 'matters_most', 'type': 'multichoice', 'required': False, 'max_choices': 3,
-                 'label': 'Which of these matter most to you? Pick up to three.', 'options': list(_MATTERS)},
                 _annual('health_goal', code=LOINC('87528-6')),
                 {'key': 'health_worry', 'type': 'multiline', 'required': False,
                  'label': 'What worries you most about your health?'},

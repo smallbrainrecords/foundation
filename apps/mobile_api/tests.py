@@ -10691,6 +10691,33 @@ class CheckInVerifyTests(_CheckInBase):
         self.assertEqual(self._verify(sid).status_code, 409)
         self.assertIsNone(self._kiosk_get('/api/checkin/kiosk/current').json()['session'])
 
+    def test_todays_date_costs_no_try(self):
+        """Owner 2026-12-01: patients took the screen to be asking for
+        today's date. It is answered as a miss but never locks the form."""
+        sid = self._sent_session_id()
+        today = timezone.localdate().isoformat()
+        for _ in range(4):
+            self.assertEqual(self._verify(sid, today).json(),
+                             {'success': False, 'error': 'no_match', 'attempts_left': 3})
+        self.assertEqual(CheckInSession.objects.get(pk=sid).verify_attempts, 0)
+        self.assertEqual(self._verify(sid, '1961-04-10').json()['attempts_left'], 2)
+        self.assertEqual(self._verify(sid).status_code, 200)
+
+    def test_a_miss_logs_which_part_missed_but_never_the_dates(self):
+        sid = self._sent_session_id()
+        with self.assertLogs('smallbrain.checkin', level='INFO') as logged:
+            self._verify(sid, '1961-04-10')
+            self._verify(sid, '1962-04-09')
+        rows = [json.loads(line.split(':', 2)[2]) for line in logged.output]
+        self.assertEqual([(r['wrong'], r['one_day_off']) for r in rows], [(['day'], True), (['year'], False)])
+        for line in logged.output:
+            for text in ('1961', '1962', '04-09', '04-10'):
+                self.assertNotIn(text, line)
+        with self.assertLogs('smallbrain.checkin', level='INFO') as logged:
+            self._verify(sid, timezone.localdate().isoformat())
+        row = json.loads(logged.output[0].split(':', 2)[2])
+        self.assertEqual((row['today'], row['counted'], row['attempts']), (True, False, 2))
+
     def test_a_chart_with_no_date_of_birth_asks_for_the_last_name(self):
         profile = self.patient.profile
         profile.date_of_birth = None
@@ -11057,6 +11084,24 @@ class CheckInFormEngineTests(TestCase):
         awv = [f['key'] for f in forms.fields(forms.form('awv'))]
         self.assertEqual(awv[:5], ['respondent', 'respondent_name', 'language', 'language_other', 'interpreter'])
         self.assertTrue(forms.form('awv')['pages'][2]['intro'].startswith(forms._PARTNERSHIP[:40]))
+
+    def test_what_matters_comes_early_in_both_wellness_forms(self):
+        """Owner 2026-12-01: on the Medicare form the values questions sat
+        at the end, and the first patients left them blank. They now come
+        right after how we work together, as on the Yearly physical."""
+        forms = self._forms()
+        for key in ('awv', 'physical'):
+            pages = forms.form(key)['pages']
+            titles = [p['title'] for p in pages]
+            at = titles.index('What matters to you')
+            self.assertEqual(titles[at - 1], 'How we work together', key)
+            self.assertEqual([f['key'] for f in pages[at]['fields']], ['what_matters', 'matters_most'], key)
+            planning = [f['key'] for f in pages[titles.index('Planning ahead')]['fields']]
+            self.assertNotIn('what_matters', planning, key)
+            self.assertIn('health_goal', planning, key)
+        self.assertEqual([p['title'] for p in forms.form('awv')['pages']][:5],
+                         ['Who is answering', 'Your language', 'How we work together', 'What matters to you',
+                          'Your health'])
 
     def test_a_rule_naming_a_later_question_is_refused(self):
         forms = self._forms()
@@ -11890,6 +11935,38 @@ class CheckInPhotoMidwayTests(_HandOffBase):
                    'gad7_1': 'Not at all', 'gad7_2': 'Not at all'}
         self.assertEqual(self._submit(sid, answers=answers).status_code, 200)
         self.assertFalse(CheckInSession.objects.get(pk=sid).photo)
+
+    def test_a_photo_taken_at_check_in_is_not_asked_for_again_midway(self):
+        """Owner 2026-12-01: with Check-in and the Medicare form together,
+        patients were asked for a photo at the start and again midway."""
+        ids = self._sent_ids(['checkin', 'awv'], client_uuid='once', medicare=True)
+        self._verify(ids[0])
+        self.assertEqual(self._photo(ids[0]).status_code, 200)
+        self.assertEqual(self._submit(ids[0]).status_code, 200)
+        awv = self._kiosk_get('/api/checkin/kiosk/current').json()['session']
+        self.assertEqual((awv['id'], awv['form']['key']), (ids[1], 'awv'))
+        self.assertIsNone(awv['form']['photo'])
+        # The form itself still asks, in a hand-off with no photo yet.
+        self.assertEqual(self._forms().form('awv')['photo']['after_topic'], 'Your medicines')
+
+    def test_a_skipped_check_in_photo_is_asked_for_again_midway(self):
+        ids = self._sent_ids(['checkin', 'awv'], client_uuid='skipped', medicare=True)
+        self._verify(ids[0])
+        self.assertEqual(self._submit(ids[0]).status_code, 200)
+        awv = self._kiosk_get('/api/checkin/kiosk/current').json()['session']
+        self.assertEqual(awv['form']['photo']['after_topic'], 'Your medicines')
+
+    def test_a_required_photo_is_always_asked(self):
+        from apps.mobile_api import check_in
+        ids = self._sent_ids(['checkin', 'awv'], client_uuid='required', medicare=True)
+        self._verify(ids[0])
+        self._photo(ids[0])
+        self._submit(ids[0])
+        later = CheckInSession.objects.get(pk=ids[1])
+        self.assertTrue(check_in._photo_taken_earlier(later, {'photo': {'required': False}}))
+        self.assertFalse(check_in._photo_taken_earlier(later, {'photo': {'required': True}}))
+        self.assertFalse(check_in._photo_taken_earlier(CheckInSession.objects.get(pk=ids[0]),
+                                                       {'photo': {'required': False}}))
 
 
 class CheckInValuesTests(_HandOffBase):
