@@ -106,6 +106,14 @@ OFFLINE_COPY_ENABLED = env.bool('OFFLINE_COPY_ENABLED', default=True)
 # Mac with no app update.
 SCREENING_ENABLED = env.bool('SCREENING_ENABLED', default=False)
 
+# The day the screening module went live (ISO date, '' = not launched). The
+# nightly job (`make_screening_todos`) makes a todo only for a screening whose
+# 30-day window opens on or after this day, so switching the module on never
+# sends a crowd of todos for screenings already overdue (SBR1 plan, "Going
+# live without a backfill"). Set it with SCREENING_ENABLED, on the service and
+# on the job alike.
+SCREENING_LAUNCHED_ON = env.str('SCREENING_LAUNCHED_ON', default='')
+
 # Per-patient access check on the mobile chart endpoint (mobile_patient_full).
 # ON since 2026-11-22, after a month report-only with nobody it would have
 # refused. PATIENT_FULL_ACCESS_ENFORCED=false on the service is the emergency

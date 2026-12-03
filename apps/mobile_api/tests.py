@@ -13940,6 +13940,7 @@ class CommandStampSweepTests(TestCase):
 
     STAMPS_THROUGH = {
         'apply_usual_vital_pins': 'apply_usual_vitals writes an activity row, which stamps',
+        'make_screening_todos': 'each todo it makes gets an activity row (add_todo_activity), which stamps',
     }
 
     NO_CHART_WRITES = {
@@ -14387,6 +14388,58 @@ class MobileScreeningRouteTests(TestCase):
         self.assertEqual((rows['lung']['status'], rows['aaa']['status']), ('due', 'due'))
         self.assertEqual(response['patient']['smoking']['status'], 'former')
         self.assertIn('Medicare wellness form', response['patient']['smoking']['from'])
+
+    # --- the check-off's "ordered", and the open orders (2026-12-02) ---
+
+    def test_any_staff_role_records_an_order_and_the_screening_shows_ordered(self):
+        response = self.send(self.secretary, 'POST', self.url('screening/colon/ordered'), {})
+        self.assertEqual(response.status_code, 200, response.content)
+        row = response.json()['screening']
+        self.assertEqual(row['status'], 'ordered')
+        self.assertEqual(row['plan']['ordered_on'], timezone.localdate().isoformat())
+        self.assertEqual(row['plan']['ordered_by_name'], self.secretary.username)
+        undone = self.send(self.nurse, 'POST', self.url('screening/colon/ordered'), {'ordered': False}).json()
+        self.assertEqual((undone['changed'], undone['screening']['status']), (True, 'due'))
+        self.assertIsNone(ScreeningPlan.objects.get(patient=self.patient, screening='colon').ordered_on)
+
+    def test_an_order_date_cannot_be_in_the_future_and_undoing_nothing_changes_nothing(self):
+        later = (timezone.localdate() + datetime.timedelta(days=1)).isoformat()
+        refused = self.send(self.nurse, 'POST', self.url('screening/colon/ordered'), {'ordered_on': later})
+        self.assertEqual((refused.status_code, refused.json()['error']), (400, 'date_in_future'))
+        nothing = self.send(self.nurse, 'POST', self.url('screening/breast/ordered'), {'ordered': False}).json()
+        self.assertEqual(nothing['changed'], False)
+        self.assertFalse(ScreeningPlan.objects.exists())
+
+    def test_ordered_is_refused_when_switched_off_and_for_a_patient(self):
+        with override_settings(SCREENING_ENABLED=False):
+            off = self.send(self.nurse, 'POST', self.url('screening/colon/ordered'), {})
+            self.assertEqual(off.status_code, 503)
+        own = self.send(self.patient, 'POST', self.url('screening/colon/ordered'), {})
+        self.assertEqual(own.status_code, 404)
+
+    def test_each_screening_lists_its_open_orders(self):
+        from emr.models import ScreeningTodo
+        fit = Problem.objects.create(patient=self.patient, problem_name='Fit and well', concept_id='102499006')
+        fresh = ToDo.objects.create(patient=self.patient, problem=fit, todo='Screening mammogram')
+        stale = ToDo.objects.create(patient=self.patient, problem=fit, todo='Mammogram')
+        ToDo.objects.filter(id=stale.id).update(created_on=timezone.now() - datetime.timedelta(days=500))
+        made = ToDo.objects.create(patient=self.patient, problem=fit, todo='Renamed by someone')
+        ScreeningTodo.objects.create(patient=self.patient, screening='colon', cycle='x', due_on=timezone.localdate(),
+                                     todo=made)
+        ToDo.objects.create(patient=self.patient, problem=fit, todo='Colonoscopy', accomplished=True)
+        ToDo.objects.create(patient=self.second, problem=fit, todo='Colonoscopy')
+        rows = self.screenings()
+        self.assertEqual([(o['id'], o['kind'], o['blocks']) for o in rows['breast']['open_todos']],
+                         [(fresh.id, 'matched', True), (stale.id, 'matched', False)])
+        self.assertEqual([(o['id'], o['kind'], o['title']) for o in rows['colon']['open_todos']],
+                         [(made.id, 'automatic', 'Renamed by someone')])
+        self.assertEqual(rows['cervix']['open_todos'], [])
+
+    def test_the_list_says_when_the_module_was_launched(self):
+        with override_settings(SCREENING_LAUNCHED_ON='2027-01-05'):
+            self.assertEqual(self.send(self.nurse, 'GET', self.url('screenings')).json()['launched_on'], '2027-01-05')
+        with override_settings(SCREENING_LAUNCHED_ON=''):
+            self.assertIsNone(self.send(self.nurse, 'GET', self.url('screenings')).json()['launched_on'])
 
 
 class CheckInScreeningHistoryTests(_HandOffBase):

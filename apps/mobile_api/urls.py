@@ -140,6 +140,7 @@ urlpatterns = [
         screening.mobile_screening_not_appropriate),
     url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/plan$', screening.mobile_screening_plan),
     url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/note$', screening.mobile_screening_note),
+    url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/ordered$', screening.mobile_screening_ordered),
     url(r'^patient/(?P<patient_id>\d+)/screening-event/(?P<event_id>\d+)/document$',
         screening.mobile_screening_event_document),
     # Label catalog

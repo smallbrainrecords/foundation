@@ -2484,8 +2484,9 @@ class ScreeningPlan(models.Model):
         (a hysterectomy, limited life expectancy). Physicians and mid-levels
         only; `not_appropriate_reason` says why.
       * `ordered_on`: an order is out; no new reminder until a result
-        arrives or 90 days pass. Nothing writes it yet: the screening todo's
-        check-off will (SBR1 plan, "Todos").
+        arrives or 90 days pass. Written by the `ordered` route, which the
+        app calls when a screening todo is checked off as "ordered" (SBR1
+        plan, "Todos", 2026-12-02).
       * `risk_factors`: text, one factor a line (the old module's factors).
         Physicians and mid-levels change it, with the risk (owner,
         2026-11-30).
@@ -2575,3 +2576,33 @@ class ScreeningNote(models.Model):
 
     class Meta:
         indexes = [models.Index(fields=['patient', 'screening', 'created_at'], name='emr_screennote_pat')]
+
+
+class ScreeningTodo(models.Model):
+    """A screening todo the nightly job made (2026-12-02; SBR1
+    PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B, "Todos").
+
+    One row per screening per due cycle, made in the same transaction as the
+    todo, so the job never makes a second todo for one cycle, whatever
+    becomes of the first: checked off on an older app that doesn't ask what
+    happened, deleted, renamed, moved. The unique constraint holds that even
+    for two runs at once.
+
+    `cycle` is the due date the todo was made for and the order date in force
+    then ('2027-03-01|' or '2027-03-01|2026-11-30'): an order that lapses
+    after 90 days with no result is a new cycle on the same due date (the
+    plan: "no new todo is made until a result arrives or 90 days pass").
+    `todo` empties if the todo is deleted; the row stays, so the cycle is
+    still marked as done.
+    """
+    patient = models.ForeignKey(User, related_name='screening_todos', on_delete=models.CASCADE)
+    screening = models.CharField(max_length=20)
+    cycle = models.CharField(max_length=32)
+    due_on = models.DateField()
+    todo = models.OneToOneField(ToDo, null=True, blank=True, related_name='screening_todo',
+                                on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['patient', 'screening', 'cycle'],
+                                               name='emr_screeningtodo_one')]

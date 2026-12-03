@@ -252,12 +252,36 @@ def smoking_history(patient_id, limit=10):
     from the newest form that answered it."""
     from emr.models import CheckInSession
 
-    status = pack_years = quit_year = None
-    source = ''
     rows = (CheckInSession.objects
             .filter(patient_id=patient_id, form_key__in=FORMS, status__in=('submitted', 'reviewed'),
                     submitted_at__isnull=False)
             .order_by('-submitted_at').values_list('answers', 'submitted_at', 'form_key')[:limit])
+    return _smoking_from_rows(rows)
+
+
+def smoking_histories(patient_ids, limit=10):
+    """-> {patient_id: rules.Smoking} for many patients in one query (the
+    nightly screening job), each read exactly as `smoking_history` reads one.
+    A patient with no form gets no key."""
+    from emr.models import CheckInSession
+
+    by_patient = {}
+    rows = (CheckInSession.objects
+            .filter(patient_id__in=list(patient_ids), form_key__in=FORMS,
+                    status__in=('submitted', 'reviewed'), submitted_at__isnull=False)
+            .order_by('patient_id', '-submitted_at')
+            .values_list('patient_id', 'answers', 'submitted_at', 'form_key'))
+    for patient_id, text, submitted_at, form_key in rows:
+        kept = by_patient.setdefault(patient_id, [])
+        if len(kept) < limit:
+            kept.append((text, submitted_at, form_key))
+    return {patient_id: _smoking_from_rows(kept) for patient_id, kept in by_patient.items()}
+
+
+def _smoking_from_rows(rows):
+    """The newest rows first: each part from the newest form that answered it."""
+    status = pack_years = quit_year = None
+    source = ''
     for text, submitted_at, form_key in rows:
         try:
             answers = json.loads(text or '{}')

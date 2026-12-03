@@ -7,6 +7,7 @@ PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B).
     POST   patient/<pid>/screening/<s>/not-appropriate     {not_appropriate: true|false, reason?}   *
     POST   patient/<pid>/screening/<s>/plan                {next_due?, risk?, risk_factors?}         *
     POST   patient/<pid>/screening/<s>/note                {text, client_uuid?}
+    POST   patient/<pid>/screening/<s>/ordered             {ordered: true|false, ordered_on?}
     POST   patient/<pid>/screening-event/<id>/document     {document_id, performed_on?, result?, result_detail?}
     DELETE patient/<pid>/screening-event/<id>/document     unlinks the report
 
@@ -32,6 +33,12 @@ Rules, each load-bearing:
     key another chart holds is refused (409 `client_uuid_reused`).
   * `SCREENING_ENABLED` is off unless set: the list answers
     `enabled: false` and every write 503 `screening_disabled`.
+  * Each screening lists its **open orders** (`open_todos`, from
+    `emr.screening_todos.open_orders`): the chart's open todos that stand for
+    it (the nightly job's own, one whose words name it, or the old colon
+    module's), each saying whether it `blocks` a new reminder. The app reads
+    them for the ghost rows and for asking what happened when a screening
+    todo is checked off (2026-12-02).
 """
 import datetime
 import json
@@ -45,7 +52,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
 from emr import screening as rules
-from emr import screening_check_in
+from emr import screening_check_in, screening_todos
 from emr.models import Document, ScreeningEvent, ScreeningNote, ScreeningPlan, UserProfile
 
 from . import views as api
@@ -263,7 +270,7 @@ def rule_json(rule):
     }
 
 
-def _screening_json(key, verdict, plan, events, notes, patient_id, today):
+def _screening_json(key, verdict, plan, events, notes, patient_id, today, orders=()):
     rule = rules.RULES[key]
     due = verdict.due_on
     return {
@@ -281,6 +288,7 @@ def _screening_json(key, verdict, plan, events, notes, patient_id, today):
         'plan': plan_json(plan),
         'events': [event_json(e, patient_id) for e in events],
         'notes': [note_json(n) for n in notes],
+        'open_todos': [order.as_json() for order in orders],
         'rule': rule_json(rule),
     }
 
@@ -301,11 +309,13 @@ def patient_screenings(patient_id, only=None, today=None):
     for note in (ScreeningNote.objects.filter(patient_id=patient_id, screening__in=keys)
                  .select_related('author').order_by('-created_at', '-id')):
         notes[note.screening].append(note)
+    orders = screening_todos.open_orders([patient_id], today).get(int(patient_id), {})
     rows = []
     for key in keys:
         verdict = rules.status(key, today, birth_date=birth_date, sex=sex, smoking=smoking,
                                plan=plans.get(key), events=events[key])
-        rows.append(_screening_json(key, verdict, plans.get(key), events[key], notes[key], patient_id, today))
+        rows.append(_screening_json(key, verdict, plans.get(key), events[key], notes[key], patient_id, today,
+                                    orders=orders.get(key, ())))
     facts = {
         'age': rules.age_on(birth_date, today),
         'sex': sex,
@@ -338,8 +348,10 @@ def mobile_patient_screenings(request, patient_id):
         return JsonResponse({'success': True, 'enabled': False, 'screenings': []})
     today = _today()
     rows, facts = patient_screenings(patient_id, today=today)
+    launched = screening_todos.launched_on()
     return JsonResponse({'success': True, 'enabled': True, 'rule_version': rules.RULE_VERSION,
-                         'today': today.isoformat(), 'patient': facts, 'screenings': rows})
+                         'today': today.isoformat(), 'launched_on': launched.isoformat() if launched else None,
+                         'patient': facts, 'screenings': rows})
 
 
 @csrf_exempt
@@ -556,6 +568,45 @@ def mobile_screening_note(request, patient_id, screening):
         return _one(patient_id, key, already=True, note=note_json(existing))
     _log('screening_note_added', request, patient_id=int(patient_id), screening=key, note_id=note.id)
     return _one(patient_id, key, already=False, note=note_json(note))
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_screening_ordered(request, patient_id, screening):
+    """POST {ordered: true, ordered_on?} -> an order is out: the screening
+    shows "ordered", and no new reminder comes until a result arrives or 90
+    days pass; {ordered: false} takes it back. Any staff role: the person who
+    checks off a screening todo with "ordered" is often not the one who
+    signed the order (SBR1 plan, "Todos")."""
+    refusal = _gate(request, ('POST',))
+    if refusal:
+        return refusal
+    try:
+        key = _screening(screening)
+        body = _body(request)
+        ordered = body.get('ordered', True)
+        if not isinstance(ordered, bool):
+            raise _Refusal('bad_value', field='ordered')
+        day = None
+        if ordered:
+            raw = body.get('ordered_on')
+            day = _date(raw, 'ordered_on', latest=_today()) if raw not in (None, '') else _today()
+    except _Refusal as refused:
+        return refused.response
+
+    with transaction.atomic():
+        if not ordered and not ScreeningPlan.objects.filter(patient_id=patient_id, screening=key).exists():
+            return _one(patient_id, key, changed=False)
+        plan = _plan_for_update(patient_id, key)
+        plan.ordered_on = day
+        plan.ordered_by = request.user if ordered else None
+        plan.rule_version = rules.RULE_VERSION
+        plan.save()
+    _log('screening_ordered' if ordered else 'screening_order_undone', request,
+         patient_id=int(patient_id), screening=key)
+    return _one(patient_id, key, changed=True)
 
 
 @csrf_exempt
