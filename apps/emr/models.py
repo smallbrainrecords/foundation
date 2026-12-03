@@ -2285,6 +2285,12 @@ class CheckInSession(models.Model):
     # (2026-11-26): {"context": {...}, "meds": [...], "minicog_list": n,
     # "drawings": {field: {...}}, "draft_at": iso}. JSON.
     kiosk_data = models.TextField(default='{}')
+    # Where the patient is in the form (2026-12-03): what the iPad last said
+    # on its poll, so the Mac can show "Question 23 of 60 · Your medicines"
+    # and that nobody has touched the iPad for two minutes. JSON, or ''
+    # before the iPad has said. Never an answer. Its own column so the poll
+    # writes it with a plain UPDATE and can't overwrite a draft being saved.
+    place = models.TextField(default='', blank=True)
 
     class Meta:
         indexes = [models.Index(fields=['patient', 'created_at'], name='emr_checkin_patient_at')]

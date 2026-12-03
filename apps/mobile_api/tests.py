@@ -11444,6 +11444,129 @@ class CheckInResumeTests(_HandOffBase):
         self.assertNotIn('Cough', '\n'.join(logs.output))
 
 
+class CheckInPlaceTests(_HandOffBase):
+    """Where the patient is in the form (owner 2026-12-03, "build 1 by
+    question"): the iPad adds its place to the poll it already makes, and the
+    Mac shows "Question 23 of 60 · Your medicines" and that nobody has
+    touched the iPad for two minutes."""
+
+    ALLOWED = {'screen', 'at', 'idle', 'n', 'of', 'topic', 'asking', 'closes_in'}
+
+    def _poll(self, sid, token=None, **place):
+        params = dict({'session': sid}, **place)
+        query = '&'.join('%s=%s' % (k, v) for k, v in params.items())
+        response = self._kiosk_get('/api/checkin/kiosk/current?' + query, token=token)
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()
+
+    def _stored(self, sid):
+        return json.loads(CheckInSession.objects.get(pk=sid).place or '{}')
+
+    def _listed(self):
+        self._login(self.team_nurse)
+        return self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()
+
+    def _opened(self):
+        sid = self._sent_ids(['checkin'])[0]
+        self.assertEqual(self._verify(sid).status_code, 200)
+        return sid
+
+    def test_the_poll_keeps_where_the_patient_is_and_the_mac_sees_it(self):
+        from emr import check_in_forms
+        sid = self._opened()
+        page = check_in_forms.FORMS['checkin']['pages'][1]
+        answer = self._poll(sid, screen='page', key=page['fields'][0]['key'], n=2, of=4, idle=12)
+        # The poll answers exactly as before.
+        self.assertEqual(answer['session']['id'], sid)
+        place = self._listed()['open'][0]['place']
+        title = page.get('title')
+        expected = {'screen': 'page', 'heard_ago': 0, 'idle_for': 12, 'n': 2, 'of': 4}
+        if title:
+            expected['topic'] = title
+        self.assertEqual(place, expected)
+
+    def test_a_question_names_its_topic_from_the_form(self):
+        from emr import check_in_forms
+        from apps.mobile_api import check_in
+        page = check_in_forms.FORMS['physical']['pages'][2]
+        now = timezone.now()
+        place = check_in.clean_place('physical', {'screen': 'question', 'key': page['fields'][0]['key'],
+                                                  'n': '23', 'of': '60', 'idle': '4'}, now)
+        self.assertEqual(place, {'screen': 'question', 'at': now.isoformat(), 'idle': 4, 'n': 23, 'of': 60,
+                                 'topic': page['title']})
+        # A key the form doesn't have names no topic.
+        self.assertNotIn('topic', check_in.clean_place('physical', {'screen': 'question', 'key': 'nope'}, now))
+
+    def test_times_are_seconds_ago_on_the_servers_clock(self):
+        from apps.mobile_api import check_in
+        sid = self._opened()
+        self._poll(sid, screen='question', n=5, of=40, idle=170, asking=0)
+        self._poll(sid, screen='question', n=5, of=40, idle=185, asking=1, closes_in=25)
+        session = CheckInSession.objects.get(pk=sid)
+        later = timezone.now() + datetime.timedelta(seconds=10)
+        place = check_in.place_json(session, later)
+        self.assertEqual((place['heard_ago'], place['idle_for'], place['asking'], place['closes_in']),
+                         (10, 195, True, 15))
+        much_later = later + datetime.timedelta(minutes=5)
+        self.assertEqual(check_in.place_json(session, much_later)['closes_in'], 0)
+
+    def test_what_doesnt_parse_is_ignored_and_the_poll_still_answers(self):
+        sid = self._opened()
+        self._poll(sid, screen='question', n=2, of=4)
+        self._poll(sid, screen='typing', n=3, of=4)
+        self.assertEqual(self._stored(sid)['n'], 2)
+        self._poll(sid, screen='page', n=9, of=4, idle=-3, closes_in=20)
+        stored = self._stored(sid)
+        self.assertEqual(stored['screen'], 'page')
+        for key in ('n', 'of', 'idle', 'asking', 'closes_in'):
+            self.assertNotIn(key, stored)
+        # No query string at all (an older iPad): the answer is the same.
+        plain = self._kiosk_get('/api/checkin/kiosk/current').json()
+        self.assertEqual(plain['session']['id'], sid)
+        self.assertEqual(self._poll('not-a-number', screen='page')['session']['id'], sid)
+
+    def test_an_answer_never_travels_in_the_place(self):
+        sid = self._opened()
+        self._poll(sid, screen='page', n=1, of=4, reason='Cough%20for%20a%20week', phone='2315550199')
+        self.assertTrue(set(self._stored(sid)) <= self.ALLOWED)
+        self.assertNotIn('Cough', CheckInSession.objects.get(pk=sid).place)
+
+    def test_only_the_form_this_ipad_has_open(self):
+        sid = self._opened()
+        _, other_token = self._pair('Back hall iPad')
+        self._poll(sid, token=other_token, screen='page', n=1, of=4)
+        self.assertEqual(self._stored(sid), {})
+        self.assertEqual(self._submit(sid).status_code, 200)
+        self._poll(sid, screen='page', n=4, of=4)
+        self.assertEqual(self._stored(sid), {})
+
+    def test_the_place_goes_away_when_the_form_closes(self):
+        sid = self._opened()
+        self._poll(sid, screen='review', idle=3)
+        self.assertEqual(self._listed()['open'][0]['place']['screen'], 'review')
+        self.assertEqual(self._submit(sid).status_code, 200)
+        listed = self._listed()
+        self.assertEqual(listed['open'], [])
+        self.assertNotIn('place', listed['to_review'][0])
+
+    def test_the_poll_never_touches_the_draft_or_the_time_limit(self):
+        sid = self._opened()
+        saved = {'reason': 'Cough for a week'}
+        self.assertEqual(self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid,
+                                          {'answers': saved}).status_code, 200)
+        before = CheckInSession.objects.get(pk=sid)
+        self._poll(sid, screen='page', n=2, of=4, idle=1)
+        after = CheckInSession.objects.get(pk=sid)
+        self.assertEqual(json.loads(after.answers), saved)
+        self.assertEqual(after.kiosk_data, before.kiosk_data)
+
+    def test_waiting_for_the_date_of_birth_is_a_place_too(self):
+        sid = self._sent_ids(['checkin'])[0]
+        self._poll(sid, screen='verify', idle=20)
+        place = self._listed()['open'][0]['place']
+        self.assertEqual((place['screen'], place['idle_for']), ('verify', 20))
+
+
 class CheckInAwvTests(_HandOffBase):
     """The Medicare wellness questionnaire end to end."""
 

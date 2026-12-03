@@ -374,6 +374,9 @@ def session_json(session, include_answers=False):
         # (`_stopped_answers`); 0 when it started empty.
         'resumed_answers': (_kiosk_data(session).get('resumed') or {}).get('answers', 0),
     }
+    place = place_json(session)
+    if place is not None:
+        data['place'] = place
     if include_answers:
         answers = _json_dict(session.answers)
         kiosk = _kiosk_data(session)
@@ -595,6 +598,113 @@ def _proposed_changes(patient, profile, answers):
 # The device's own routes (token auth, no session)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Where the patient is in the form (2026-12-03). The iPad adds its place to
+# the poll it already makes every 10 seconds while a form is open
+# (`kiosk_current`'s query string): the screen, the question's key, "n of m",
+# seconds since the screen was last touched, and whether it is asking "Are
+# you still there?". The Mac shows it in the chart header. Rules:
+#   * never an answer: a screen name, a key the form defines, numbers;
+#   * a place that doesn't parse is ignored and the poll answers as before,
+#     so an older iPad (no query string) and a newer one work alike;
+#   * only the form this iPad has open, and only while it is open;
+#   * times go to the Mac as seconds ago on the server's clock, so the Mac's
+#     clock doesn't matter.
+# ---------------------------------------------------------------------------
+
+PLACE_SCREENS = ('verify', 'intro', 'photo', 'page', 'question', 'review')
+PLACE_MAX_IDLE = 24 * 3600
+PLACE_MAX_CLOSES_IN = 600
+
+
+def _int_param(params, name, low, high):
+    try:
+        value = int(params.get(name, ''))
+    except (TypeError, ValueError):
+        return None
+    return value if low <= value <= high else None
+
+
+def _place_topic(form_key, screen, key):
+    """The topic (the form's own page title) of the question on screen, or of
+    a page's first question: by key, so it is right however many pages the
+    iPad was sent."""
+    definition = forms.FORMS.get(form_key)
+    if not definition or screen not in ('question', 'page') or not key:
+        return None
+    for page in definition['pages']:
+        if any(field['key'] == key for field in page['fields']):
+            return page.get('title') or None
+    return None
+
+
+def clean_place(form_key, params, now):
+    """The place the iPad reported, as stored, or None when it said nothing
+    usable."""
+    screen = params.get('screen')
+    if screen not in PLACE_SCREENS:
+        return None
+    place = {'screen': screen, 'at': now.isoformat()}
+    idle = _int_param(params, 'idle', 0, PLACE_MAX_IDLE)
+    if idle is not None:
+        place['idle'] = idle
+    number = _int_param(params, 'n', 1, 999)
+    count = _int_param(params, 'of', 1, 999)
+    if number is not None and count is not None and number <= count:
+        place['n'], place['of'] = number, count
+    topic = _place_topic(form_key, screen, params.get('key'))
+    if topic:
+        place['topic'] = topic
+    if params.get('asking') == '1':
+        place['asking'] = True
+        closes_in = _int_param(params, 'closes_in', 0, PLACE_MAX_CLOSES_IN)
+        if closes_in is not None:
+            place['closes_in'] = closes_in
+    return place
+
+
+def _note_place(device, params, now):
+    """Keeps the place the iPad sent with its poll on the form it has open.
+    A plain UPDATE of one column: it never overwrites a draft being saved."""
+    try:
+        session_id = int(params.get('session', ''))
+    except (TypeError, ValueError):
+        return
+    form_key = (CheckInSession.objects.filter(pk=session_id, device=device, status__in=OPEN)
+                .values_list('form_key', flat=True).first())
+    if form_key is None:
+        return
+    place = clean_place(form_key, params, now)
+    if place is not None:
+        CheckInSession.objects.filter(pk=session_id, device=device, status__in=OPEN).update(
+            place=json.dumps(place))
+
+
+def place_json(session, now=None):
+    """What the Mac shows while the form is out, or None (closed, or the
+    iPad hasn't said). `heard_ago`: seconds since the iPad last said;
+    `idle_for`: seconds since the screen was last touched; `closes_in`:
+    seconds before the iPad gives up, while it is asking."""
+    if session.status not in OPEN:
+        return None
+    place = _json_dict(session.place)
+    at = _parse_iso(place.get('at'))
+    if place.get('screen') not in PLACE_SCREENS or at is None:
+        return None
+    since = max(0, int(((now or timezone.now()) - at).total_seconds()))
+    out = {'screen': place['screen'], 'heard_ago': since}
+    if isinstance(place.get('idle'), int):
+        out['idle_for'] = place['idle'] + since
+    for key in ('n', 'of', 'topic'):
+        if place.get(key):
+            out[key] = place[key]
+    if place.get('asking'):
+        out['asking'] = True
+        if isinstance(place.get('closes_in'), int):
+            out['closes_in'] = max(0, place['closes_in'] - since)
+    return out
+
+
 def _device_for(request):
     header = request.META.get('HTTP_AUTHORIZATION', '')
     if not header.startswith('Bearer '):
@@ -661,15 +771,18 @@ def kiosk_pair(request):
 
 @csrf_exempt
 def kiosk_current(request):
-    """GET -> what this iPad should show: `session` is null, or the form
-    waiting for it. Before the patient proves who they are, the session
-    carries no name, no form and no prefill."""
+    """GET [?session=&screen=&key=&n=&of=&idle=&asking=&closes_in=] -> what
+    this iPad should show: `session` is null, or the form waiting for it.
+    Before the patient proves who they are, the session carries no name, no
+    form and no prefill. The query string is where the patient is in the
+    form they have open (`_note_place`); without it the answer is the same."""
     device = _device_for(request)
     if device is None:
         return _unpaired()
     if not enabled():
         return _disabled()
     now = timezone.now()
+    _note_place(device, request.GET, now)
     session = (CheckInSession.objects.filter(device=device, status__in=OPEN)
                .select_related('patient').order_by('-created_at', '-id').first())
     if session is not None and session.batch:
