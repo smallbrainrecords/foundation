@@ -62,6 +62,7 @@ urlpatterns = [
     url(r'^patient/(?P<patient_id>\d+)/registration/openemr$', registration.mobile_registration_openemr),
     url(r'^patient/(?P<patient_id>\d+)/registration/conflict/(?P<item_id>\d+)$',
         registration.mobile_registration_conflict),
+    url(r'^patient/(?P<patient_id>\d+)/registration/edit$', registration.mobile_registration_edit),
     url(r'^registration/changes$', registration.mobile_registration_changes),
     url(r'^registration/blank$', registration.mobile_registration_blank),
     # User profile self-update (mirrors macOS AuthService.updateUserProfile)

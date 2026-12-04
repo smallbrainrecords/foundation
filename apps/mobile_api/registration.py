@@ -6,6 +6,7 @@ PLAN_REGISTRATION_FORMS_2026-12.md). The rules are in emr.registration.
     POST patient/<pid>/registration/paper              {kind, document_id, signer_name, signer_relationship?}
     POST patient/<pid>/registration/openemr            {address?, coverages?}  OpenEMR's values, read on the Mac
     POST patient/<pid>/registration/conflict/<id>      {keep: 'small_brain'|'openemr'}
+    POST patient/<pid>/registration/edit               an address or insurance staff entered
     GET  registration/changes?since=YYYY-MM-DD         confirmed or changed addresses and insurance
     GET  registration/blank?form=<key>                 a blank form to print (the paper fallback)
 
@@ -173,6 +174,31 @@ def mobile_registration_conflict(request, patient_id, item_id):
     if item is None:
         return _refuse('not_found', 404)
     return JsonResponse(dict({'success': True}, **rules.status(patient)))
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_registration_edit(request, patient_id):
+    """POST {type: 'address', kind: home|home2|mailing, line1, line2, city,
+    state, zip, remove?} or {type: 'coverage', rank: primary|secondary|third,
+    plan, payer?, member_id, group_number?, subscriber_name?,
+    subscriber_relationship?, subscriber_dob?, is_medicare?, active?} ->
+    the new status and which fields changed. Any staff role (owner,
+    2026-12-03: staff take changes by phone). Refusals name the field."""
+    refusal = _gate(request, ('POST',))
+    if refusal:
+        return refusal
+    body = _body(request)
+    if body is None:
+        return _refuse('invalid_json', 400)
+    patient = _patient(patient_id)
+    try:
+        changed = rules.staff_edit(patient, body, request.user)
+    except rules.EditRefused as error:
+        return _refuse(error.code, 400, field=error.field)
+    return JsonResponse(dict({'success': True, 'changed': changed}, **rules.status(patient)))
 
 
 @csrf_exempt

@@ -376,6 +376,108 @@ class RegistrationStaffRouteTests(_RegistrationBase):
         self.assertTrue(pdf.content.startswith(b'%PDF'))
 
 
+class RegistrationStaffEditTests(_RegistrationBase):
+    """A new address or insurance taken over the phone, or a typing mistake
+    corrected against the card photo (owner, 2026-12-03)."""
+
+    HOME = {'type': 'address', 'kind': 'home', 'line1': ' 40  Elm St ', 'line2': '', 'city': 'Scottville',
+            'state': 'mi', 'zip': '494541234'}
+    PLAN = {'type': 'coverage', 'rank': 'primary', 'plan': 'Priority Health', 'member_id': 'PH 999',
+            'group_number': 'G2'}
+
+    def _edit(self, body):
+        return self._post('/api/patient/%d/registration/edit' % self.patient.id, body)
+
+    def test_an_address_staff_enter_is_tidied_confirmed_and_listed(self):
+        before = self._stamp()
+        self._login(self.team_nurse)
+        response = self._edit(self.HOME)
+        self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()
+        self.assertEqual(set(body['changed']), {'line1', 'city', 'state', 'zip_code'})
+        self.assertEqual((body['addresses'][0]['line1'], body['addresses'][0]['zip'], body['addresses'][0]['state']),
+                         ('40 Elm St', '49454-1234', 'MI'))
+        row = PatientAddress.objects.get(patient=self.patient, kind='home')
+        self.assertEqual((row.source, row.updated_by), ('staff', self.team_nurse))
+        self.assertIsNotNone(row.confirmed_at)
+        self.assertNotEqual(self._stamp(), before)
+        rows = self.client.get('/api/registration/changes').json()['changes']
+        self.assertEqual([(r['type'], r['source']) for r in rows], [('address', 'staff')])
+        # The same values again change nothing, but count as confirmed now.
+        self.assertEqual(self._edit(self.HOME).json()['changed'], [])
+
+    def test_bad_values_are_refused_naming_the_field(self):
+        self._login(self.team_nurse)
+        for change, field, error in ((dict(state='XX'), 'state', 'bad_value'), (dict(zip='4943'), 'zip', 'bad_value'),
+                                     (dict(line1=''), 'line1', 'required'), (dict(kind='work'), 'kind', 'bad_value'),
+                                     (dict(remove=True), 'remove', 'bad_value')):
+            response = self._edit(dict(self.HOME, **change))
+            self.assertEqual(response.status_code, 400, change)
+            self.assertEqual(response.json(), {'error': error, 'field': field})
+        self.assertFalse(PatientAddress.objects.filter(patient=self.patient).exists())
+
+    def test_a_second_or_mailing_address_can_be_removed(self):
+        self._login(self.team_nurse)
+        self.assertEqual(self._edit({'type': 'address', 'kind': 'mailing', 'remove': True}).json()['changed'], [])
+        self.assertFalse(PatientAddress.objects.filter(patient=self.patient).exists())
+        self._edit(dict(self.HOME, kind='mailing', line1='PO Box 7'))
+        response = self._edit({'type': 'address', 'kind': 'mailing', 'remove': True})
+        self.assertEqual(response.json()['addresses'], [])
+        self.assertEqual(PatientAddress.objects.get(patient=self.patient, kind='mailing').line1, '')
+
+    def test_insurance_staff_enter_and_end(self):
+        PatientCoverage.objects.create(patient=self.patient, rank='primary', payer='Priority', plan='Priority Health',
+                                       member_id='PH123', source='openemr')
+        self._login(self.team_nurse)
+        response = self._edit(dict(self.PLAN, payer='Priority', subscriber_dob='1990-02-03'))
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(set(response.json()['changed']), {'member_id', 'group_number', 'subscriber_dob'})
+        row = PatientCoverage.objects.get(patient=self.patient, rank='primary')
+        self.assertEqual((row.member_id, row.source, row.subscriber_dob), ('PH 999', 'staff', datetime.date(1990, 2, 3)))
+        response = self._edit({'type': 'coverage', 'rank': 'primary', 'active': False})
+        self.assertEqual(response.json()['changed'], ['active'])
+        self.assertFalse(PatientCoverage.objects.get(patient=self.patient, rank='primary').active)
+        # Ending insurance that was never on file is refused.
+        response = self._edit({'type': 'coverage', 'rank': 'secondary', 'active': False})
+        self.assertEqual(response.json(), {'error': 'bad_value', 'field': 'active'})
+
+    def test_a_medicare_number_must_have_the_medicare_shape(self):
+        self._login(self.team_nurse)
+        bad = self._edit(dict(self.PLAN, plan='Medicare', member_id='123', is_medicare=True))
+        self.assertEqual(bad.json(), {'error': 'bad_value', 'field': 'member_id'})
+        good = self._edit(dict(self.PLAN, plan='Medicare', member_id='1eg4-te5-mk73', is_medicare=True))
+        self.assertEqual(good.status_code, 200, good.content)
+        self.assertEqual(PatientCoverage.objects.get(patient=self.patient).member_id, '1EG4TE5MK73')
+
+    def test_an_edit_is_queued_for_openemr_only_when_linked_and_never_logs_values(self):
+        self._login(self.team_nurse)
+        with override_settings(OPENEMR_SYNC_ENABLED=True):
+            self._edit(self.HOME)
+            self.assertFalse(OpenEMRSyncItem.objects.exists())
+            OpenEMRPatientLink.objects.create(patient=self.patient, openemr_patient_uuid='abc',
+                                              confirmed_at=timezone.now())
+            with self.assertLogs('smallbrain.registration', level='INFO') as logs:
+                self._edit(dict(self.HOME, line1='7 Pine St'))
+        item = OpenEMRSyncItem.objects.get()
+        self.assertEqual((item.kind, json.loads(item.fields)), ('address', ['line1']))
+        self.assertEqual(json.loads(item.payload)['kind'], 'home')
+        self.assertNotIn('Pine', '\n'.join(logs.output))
+
+    def test_another_chart_and_a_patient_login_are_refused(self):
+        self._login(self.attending)
+        self.assertEqual(self._post('/api/patient/%d/registration/edit' % self.stranger_doc.id,
+                                    self.HOME).status_code, 404)
+        self._login(self.patient, password='x')
+        self.assertEqual(self._edit(self.HOME).status_code, 404)
+        self.assertFalse(PatientAddress.objects.exists())
+
+    @override_settings(REGISTRATION_FORMS_ENABLED=False)
+    def test_switched_off_writes_nothing(self):
+        self._login(self.team_nurse)
+        self.assertEqual(self._edit(self.HOME).status_code, 503)
+        self.assertFalse(PatientAddress.objects.exists())
+
+
 class RegistrationOpenEMRTests(_RegistrationBase):
     """OpenEMR's value until the patient confirms one; the patient's value
     after that, unless OpenEMR changed since the last import; both changed:

@@ -34,6 +34,7 @@ import io
 import json
 import logging
 import os
+import re
 import uuid
 
 from django.conf import settings
@@ -277,7 +278,7 @@ def status(patient, now=None):
     if age is not None and 14 <= age <= 17:
         due.append({'form': 'teen_private', 'reason': 'Ages 14–17: a private page for the teen', 'tick': False})
 
-    addresses = list(PatientAddress.objects.filter(patient=patient).order_by('kind'))
+    addresses = list(PatientAddress.objects.filter(patient=patient).exclude(line1='').order_by('kind'))
     coverages = list(PatientCoverage.objects.filter(patient=patient).order_by('rank'))
     advocate = PatientAdvocate.objects.filter(patient=patient).first()
     contact = ContactPreference.objects.filter(patient=patient).first()
@@ -922,6 +923,109 @@ def revoke(patient, kind, row_id, user, note, now=None):
     return row
 
 
+# ---------------------------------------------------------------------------
+# Staff edits (2026-12-03): a new address or insurance told over the phone or
+# at the desk, or a typing mistake corrected against the card photo.
+# ---------------------------------------------------------------------------
+
+ADDRESS_KINDS = ('home', 'home2', 'mailing')
+COVERAGE_RANKS = ('primary', 'secondary', 'third')
+
+
+class EditRefused(ValueError):
+    def __init__(self, code, field=None):
+        super().__init__(code)
+        self.code = code
+        self.field = field
+
+
+def _text(body, name, limit, required=False):
+    value = ' '.join(str(body.get(name) or '').split())
+    if required and not value:
+        raise EditRefused('required', name)
+    if len(value) > limit:
+        raise EditRefused('too_long', name)
+    return value
+
+
+def staff_edit(patient, body, user, now=None):
+    """Write an address or an insurance a staff member entered: source
+    'staff', confirmed now, queued for OpenEMR like a patient's change.
+    Returns the names of the fields that changed (empty when nothing did).
+    Raises EditRefused naming the field."""
+    from emr import check_in_forms as forms
+    now = now or timezone.now()
+    if not isinstance(body, dict):
+        raise EditRefused('invalid_json')
+    kind = body.get('type')
+    if kind == 'address':
+        where = body.get('kind') or 'home'
+        if where not in ADDRESS_KINDS:
+            raise EditRefused('bad_value', 'kind')
+        row = PatientAddress.objects.filter(patient=patient, kind=where).first() or \
+            PatientAddress(patient=patient, kind=where)
+        if body.get('remove') is True:
+            if where == 'home':
+                raise EditRefused('bad_value', 'remove')
+            if row.pk is None or not row.line1:
+                return []                           # nothing on file to remove
+            values = {name: '' for name in ADDRESS_FIELDS}
+        else:
+            state = _text(body, 'state', 2, required=True).upper()
+            if state not in forms.US_STATES:
+                raise EditRefused('bad_value', 'state')
+            zip_code = forms.normalize_zip(body.get('zip'))
+            if zip_code is None:
+                raise EditRefused('bad_value', 'zip')
+            values = {'line1': _text(body, 'line1', 200, required=True), 'line2': _text(body, 'line2', 200),
+                      'city': _text(body, 'city', 100, required=True), 'state': state, 'zip_code': zip_code}
+        changed = _set(row, values)
+        row.source, row.confirmed_at, row.updated_at, row.updated_by = 'staff', now, now, user
+        row.save()
+        if changed:
+            enqueue(patient, 'address', _values(row, ADDRESS_FIELDS) | {'kind': where}, changed)
+    elif kind == 'coverage':
+        rank = body.get('rank') or 'primary'
+        if rank not in COVERAGE_RANKS:
+            raise EditRefused('bad_value', 'rank')
+        row = PatientCoverage.objects.filter(patient=patient, rank=rank).first() or \
+            PatientCoverage(patient=patient, rank=rank)
+        if body.get('active') is False:
+            if row.pk is None:
+                raise EditRefused('bad_value', 'active')
+            changed = ['active'] if row.active else []
+            row.active = False
+        else:
+            member = _text(body, 'member_id', 60, required=True)
+            if body.get('is_medicare') is True:
+                member = re.sub(r'[\s-]', '', member).upper()
+                if not forms.mbi_ok(member):
+                    raise EditRefused('bad_value', 'member_id')
+            plan = _text(body, 'plan', 200, required=True)
+            dob = None
+            if body.get('subscriber_dob'):
+                try:
+                    dob = datetime.date.fromisoformat(str(body['subscriber_dob']))
+                except ValueError:
+                    raise EditRefused('bad_value', 'subscriber_dob')
+            changed = _set(row, {'active': True, 'plan': plan, 'payer': _text(body, 'payer', 200) or plan,
+                                 'member_id': member, 'group_number': _text(body, 'group_number', 60),
+                                 'subscriber_name': _text(body, 'subscriber_name', 200),
+                                 'subscriber_relationship': _text(body, 'subscriber_relationship', 40)})
+            if row.subscriber_dob != dob:
+                row.subscriber_dob = dob
+                changed.append('subscriber_dob')
+        row.source, row.confirmed_at, row.updated_at, row.updated_by = 'staff', now, now, user
+        row.save()
+        if changed:
+            enqueue(patient, 'coverage', _values(row, COVERAGE_FIELDS) | {'rank': rank, 'active': row.active},
+                    changed)
+    else:
+        raise EditRefused('bad_value', 'type')
+    _log('registration_staff_edit', patient_id=patient.id, actor_id=user.id, type=kind, fields=changed)
+    return changed
+
+
 PAPER_KINDS = ('registration', 'sharing_people', 'records_release', 'minor_parents', 'minor_adults',
                'records_from_others')
 
@@ -1066,8 +1170,8 @@ def resolve_conflict(patient, item_id, keep, user, now=None):
         row.updated_at, row.updated_by = now, user
         row.save()
         if keep == 'small_brain':
-            enqueue(patient, item.kind, _values(row, names) | {k: payload[k] for k in ('rank', 'address_kind')
-                                                                if k in payload}, list(names))
+            where = {'rank': payload['rank']} if 'rank' in payload else {'kind': payload.get('address_kind', 'home')}
+            enqueue(patient, item.kind, _values(row, names) | where, list(names))
     item.status = 'sent' if keep == 'openemr' else 'refused'
     item.last_error = 'resolved: kept %s' % keep
     item.sent_at = now
