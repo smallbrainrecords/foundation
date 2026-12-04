@@ -14,6 +14,12 @@ are the ones that matter:
   DERM        no map row; the OLD table picked the billable L30.9
   RETIRED     no map row; its safe successor is COUGH
   UNKNOWN     no map row, no decision, no successor
+  LIVER       billable target R74.8; the map once offered E84.8 only
+              "IF ... DUE TO CYSTIC FIBROSIS"                       -> R74.8
+  BPH         billable target N40.0; N40.1 only "IF ... SYMPTOMS"   -> N40.0
+
+The conditional-only list also names SPRAIN's billable S93.401A, a concept
+with nothing assignable.
 """
 import json
 import os
@@ -33,11 +39,15 @@ FIT = '102499006'
 DERM = '182782007'
 RETIRED = '999000001'
 UNKNOWN = '999000002'
+LIVER = '707724006'
+BPH = '266569009'
 
 BILLABLE = [
-    'E78.00', 'F32.9', 'F32.A', 'I10', 'K21.9', 'L30.9', 'M54.50', 'R05.9',
-    'R07.9', 'S93.401A', 'Z00.00',
+    'E78.00', 'E84.8', 'F32.9', 'F32.A', 'I10', 'K21.9', 'L30.9', 'M54.50',
+    'N40.0', 'N40.1', 'R05.9', 'R07.9', 'R74.8', 'S93.401A', 'Z00.00',
 ]
+
+CONDITIONAL_ONLY = [(LIVER, 'E84.8'), (BPH, 'N40.1'), (SPRAIN, 'S93.401A')]
 
 MAP_ROWS = [
     # (concept, group, priority, code, advice)
@@ -47,6 +57,8 @@ MAP_ROWS = [
     (COUGH, 1, 1, 'R05.9', 'ALWAYS R05.9'),
     (DEPRESSION, 1, 1, 'F32.A', 'ALWAYS F32.A'),
     (SPRAIN, 1, 1, 'S93.409?', 'ALWAYS S93.409? | EPISODE OF CARE INFORMATION NEEDED'),
+    (LIVER, 1, 1, 'R74.8', 'ALWAYS R74.8'),
+    (BPH, 1, 1, 'N40.0', 'ALWAYS N40.0'),
 ]
 
 MAP_HEADER = 'snomed_concept_id\tmap_group\tmap_priority\ticd10_code\tmap_advice\n'
@@ -78,12 +90,15 @@ class IcdFixtureMixin:
             'cancelled': [],
         }))
         self.map_file = self._write('map.tsv', bundled_map_text())
+        self.conditional_file = self._write('conditional.tsv', '')
+        self.write_conditional(CONDITIONAL_ONLY)
 
         for name, path in (
             ('BILLABLE_FILE', self.billable_file),
             ('LEGACY_FILE', self.legacy_file),
             ('DECISIONS_FILE', self.decisions_file),
             ('MAP_FILE', self.map_file),
+            ('CONDITIONAL_FILE', self.conditional_file),
         ):
             patcher = mock.patch.object(icd_codes, name, path)
             patcher.start()
@@ -114,6 +129,12 @@ class IcdFixtureMixin:
     def write_decisions(self, decisions):
         with open(self.decisions_file, 'w', encoding='utf-8') as handle:
             json.dump({'decisions': [{'concept': c, 'icd': i} for c, i in decisions.items()]}, handle)
+        icd_codes.clear_caches()
+
+    def write_conditional(self, pairs):
+        with open(self.conditional_file, 'w', encoding='utf-8') as handle:
+            handle.write('# fixture\nsnomed_concept_id\ticd10_code\n')
+            handle.write(''.join(f'{concept}\t{code}\n' for concept, code in pairs))
         icd_codes.clear_caches()
 
     def load_map_rows(self, rows=MAP_ROWS):

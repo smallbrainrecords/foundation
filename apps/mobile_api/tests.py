@@ -6646,6 +6646,18 @@ class ProblemIcdGuardTests(IcdFixtureMixin, TestCase):
         self.update(problem, concept_id=icd.DEPRESSION, icd10_code='F32.9')
         self.assertEqual(problem.icd10_code, 'F32.A')
 
+    def test_a_stale_client_cannot_restore_a_conditional_pick(self):
+        # Repaired E84.8 (cystic fibrosis) -> R74.8; this Mac still holds
+        # E84.8 and sends it with an unrelated edit (2026-12-01).
+        problem = self.stored(icd.LIVER, 'R74.8')
+        self.update(problem, concept_id=icd.LIVER, icd10_code='E84.8', is_controlled=True)
+        self.assertEqual(problem.icd10_code, 'R74.8')
+        self.assertTrue(problem.is_controlled)
+
+    def test_a_conditional_code_is_kept_on_create(self):
+        # A Common Problem may stage one deliberately.
+        self.assertEqual(self.create(concept_id=icd.BPH, icd10_code='N40.1').icd10_code, 'N40.1')
+
     def test_an_empty_code_does_not_blank_the_stored_one(self):
         problem = self.stored(icd.CHOL, 'E78.00')
         self.update(problem, concept_id=icd.CHOL, icd10_code='')

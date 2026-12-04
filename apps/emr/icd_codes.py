@@ -10,11 +10,17 @@ Full history file with the WHO map alongside the US one — see
 `scripts/build_icd_data.py`. 7,830 of production's 24,272 coded problems (32%)
 carried a code no lab could bill, and nothing anywhere checked.
 
-Three bundled files back the rule, all built by `scripts/build_icd_data.py`:
+Four bundled files back the rule, all built by `scripts/build_icd_data.py`:
 
   icd10cm_billable_codes.txt   the reference: every billable ICD-10-CM code
   icd10_legacy_map_picks.tsv   what the contaminated table picked, where that
                                was billable but not what the clean map assigns
+  icd10cm_conditional_only_targets.tsv.gz
+                               codes the US map has only ever offered for a
+                               concept under a condition (E84.8, cystic
+                               fibrosis, for elevated liver enzymes) — what the
+                               pre-2026-07-23 pick stamped when it ignored the
+                               condition
   icd_concept_decisions.json   the owner's reviewed concept -> code decisions
 
 Like `emr.retired_concepts` these are cached file reads, not models: static,
@@ -25,6 +31,7 @@ billable list cannot be read, `is_billable` answers True for everything, so the
 endpoints behave exactly as they did before this module existed. The opposite
 default — "nothing is billable" — would blank every code a client sends.
 """
+import gzip
 import json
 import logging
 import os
@@ -37,11 +44,13 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
 BILLABLE_FILE = os.path.join(DATA_DIR, 'icd10cm_billable_codes.txt')
 LEGACY_FILE = os.path.join(DATA_DIR, 'icd10_legacy_map_picks.tsv')
 DECISIONS_FILE = os.path.join(DATA_DIR, 'icd_concept_decisions.json')
+CONDITIONAL_FILE = os.path.join(DATA_DIR, 'icd10cm_conditional_only_targets.tsv.gz')
 MAP_FILE = os.path.join(DATA_DIR, 'snomed_icd10cm_map.tsv.gz')
 
 
 def _data_lines(path):
-    with open(path, encoding='utf-8') as handle:
+    opener = gzip.open if path.endswith('.gz') else open
+    with opener(path, 'rt', encoding='utf-8') as handle:
         for line in handle:
             line = line.rstrip('\n')
             if line and not line.startswith('#'):
@@ -73,6 +82,25 @@ def _legacy_picks():
 
 
 @lru_cache(maxsize=1)
+def _conditional_only():
+    """(concept, code) pairs the map only ever offered under a condition.
+
+    A missing file is an empty set: nothing is then recognised as a stale
+    conditional pick, which is how everything behaved before the file existed.
+    """
+    try:
+        pairs = set()
+        for line in _data_lines(CONDITIONAL_FILE):
+            concept, _, code = line.partition('\t')
+            if concept and code and concept != 'snomed_concept_id':
+                pairs.add((concept, code))
+        return frozenset(pairs)
+    except OSError:
+        logger.warning('icd_codes: %s is missing; conditional picks are not recognised', CONDITIONAL_FILE)
+        return frozenset()
+
+
+@lru_cache(maxsize=1)
 def _decisions():
     try:
         with open(DECISIONS_FILE, encoding='utf-8') as handle:
@@ -90,6 +118,7 @@ def clear_caches():
     """For tests that point the module at fixture files."""
     billable_codes.cache_clear()
     _legacy_picks.cache_clear()
+    _conditional_only.cache_clear()
     _decisions.cache_clear()
 
 
@@ -131,6 +160,18 @@ def decision_for(concept_id):
 
 def legacy_pick_for(concept_id):
     return _legacy_picks().get((concept_id or '').strip())
+
+
+def is_conditional_only(concept_id, code):
+    """True when the map has only ever offered `code` for this concept under a
+    condition ("IF ... DUE TO CYSTIC FIBROSIS CHOOSE E84.8"), and the concept's
+    own code is something else.
+
+    Nobody should hold such a code without the condition. Until 2026-07-23 the
+    server's pick ignored conditions, so most problems that hold one got it
+    from that pick, not from a person; `repair_icd10_codes` R6 finds them.
+    """
+    return ((concept_id or '').strip(), normalize(code)) in _conditional_only()
 
 
 def explain_assignable(concept_id):
@@ -239,6 +280,15 @@ def resolve_incoming_icd(concept_id, incoming, current='', concept_changed=False
        clients send `icd10Code ?? ""` on every problem update, so empty means
        "I have nothing", not "delete yours".
 
+    Rule 1 has one exception, for a problem that already holds a code: a
+    code the map only ever offered under a condition, different from the one
+    stored, is an echo of what a Mac held before `repair_icd10_codes` R6
+    corrected it. The app has no way to pick an ICD code for an existing
+    problem (a concept change sends the bundled map's pick, which is never
+    one), so it cannot be a choice. On create, and on an uncoded problem, it
+    is still stored as sent: a staged Common Problem code may be one
+    deliberately.
+
     `context` (a dict) is merged into the `smallbrain.icd_guard` log row written
     whenever a non-empty incoming code is not stored — that row is how to see
     which Macs are still stamping codes from an old bundled map.
@@ -253,6 +303,8 @@ def resolve_incoming_icd(concept_id, incoming, current='', concept_changed=False
             reason = 'not_billable'
         elif is_legacy_pick(concept, incoming):
             reason = 'legacy_pick'
+        elif current and normalize(current) != incoming and is_conditional_only(concept, incoming):
+            reason = 'conditional_echo'
         else:
             return incoming
 

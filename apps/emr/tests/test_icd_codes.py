@@ -11,7 +11,9 @@ assertions here are owner decisions rather than obvious truths:
     than given a letter (the seventh character depends on the visit);
   * the owner's recorded decision beats the map, and reaches new problems;
   * a billable code that is not the old table's pick is never touched, even
-    when the map disagrees with it;
+    when the map disagrees with it — unless the map only ever offered it for
+    that concept under a condition (R6, 2026-12-01), and then only for the
+    concepts the owner lets the repair write;
   * with no reference list on disk every check is off, not on.
 """
 import json
@@ -26,15 +28,15 @@ from django.test import TestCase, TransactionTestCase
 
 from emr import icd_codes
 from emr.icd_codes import (
-    assignable_icd10_for, explain_assignable, is_billable, is_legacy_pick,
+    assignable_icd10_for, explain_assignable, is_billable, is_conditional_only, is_legacy_pick,
     placeholder_pick_for, resolve_incoming_icd,
 )
 from emr.icd_map import table_fingerprint
 from emr.management.commands.repair_icd10_codes import classify
 from emr.models import PatientMutationStamp, Problem, SnomedIcd10Map, UserProfile
 from emr.tests.icd_fixtures import (
-    CHOL, COUGH, DEPRESSION, DERM, FIT, HTN, MAP_HEADER, MAP_ROWS, RETIRED, SPRAIN,
-    UNKNOWN, IcdFixtureMixin, bundled_map_text,
+    BPH, CHOL, CONDITIONAL_ONLY, COUGH, DEPRESSION, DERM, FIT, HTN, LIVER, MAP_HEADER, MAP_ROWS,
+    RETIRED, SPRAIN, UNKNOWN, IcdFixtureMixin, bundled_map_text,
 )
 
 
@@ -433,3 +435,181 @@ class RepairIcd10CodesTests(IcdFixtureMixin, TestCase):
         self.assertIn(f'REVIEW|R4|{UNKNOWN}|M25.56||1', output)
         self.assertIn(f'REVIEW|R5U|{DEPRESSION}|F32.9|F32.A|1', output)
         self.assertNotIn(f'|{CHOL}|', output)
+
+
+class ConditionalPickTests(IcdFixtureMixin, TestCase):
+    """R6, and the update guard that keeps it fixed (2026-12-01).
+
+    Until 2026-07-23 the server took the first map row by (group, priority)
+    and ignored the row's condition. Between the 2018 and 2023 releases the
+    first row for "Elevated liver enzymes level" was "IF ... DUE TO CYSTIC
+    FIBROSIS CHOOSE E84.8", so all 145 such problems were coded as cystic
+    fibrosis. E84.8 is billable and was never the contaminated table's own
+    pick, so neither the billable check nor the legacy list saw it.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.load_map_rows()
+        self._n = 0
+        self.liver = self.problem(LIVER, 'E84.8')            # R6
+        self.bph = self.problem(BPH, 'N40.1')                # R6
+        self.sprain = self.problem(SPRAIN, 'S93.401A')       # R6R
+        self.header = self.problem(CHOL, 'E78.0')            # R1
+        self.right = self.problem(LIVER, 'R74.8')            # OK
+
+    def problem(self, concept, code, active=True):
+        self._n += 1
+        patient = User.objects.create_user(username=f'condpt{self._n}', is_active=active)
+        UserProfile.objects.create(user=patient, role='patient')
+        return Problem.objects.create(
+            patient=patient, problem_name=f'p{self._n}', concept_id=concept, icd10_code=code)
+
+    def repair(self, *rules, **kwargs):
+        out = StringIO()
+        call_command('repair_icd10_codes', apply=list(rules), stdout=out, **kwargs)
+        return out.getvalue()
+
+    def code(self, problem):
+        problem.refresh_from_db()
+        return problem.icd10_code
+
+    def stamped(self, problem):
+        return PatientMutationStamp.objects.filter(patient_id=problem.patient_id).exists()
+
+    # -- the list -----------------------------------------------------------
+
+    def test_a_code_is_conditional_only_for_its_own_concept(self):
+        self.assertTrue(is_conditional_only(LIVER, 'E84.8'))
+        self.assertTrue(is_conditional_only(f' {LIVER} ', 'e84.8'))
+        self.assertFalse(is_conditional_only(CHOL, 'E84.8'))
+        self.assertFalse(is_conditional_only(LIVER, 'R74.8'))
+        self.assertFalse(is_conditional_only('', 'E84.8'))
+
+    def test_a_missing_list_recognises_nothing(self):
+        with mock.patch.object(icd_codes, 'CONDITIONAL_FILE', '/nonexistent/conditional.tsv.gz'):
+            icd_codes.clear_caches()
+            self.assertFalse(is_conditional_only(LIVER, 'E84.8'))
+            self.assertEqual(classify(LIVER, 'E84.8'), ('OK', None, None))
+            self.assertEqual(resolve_incoming_icd(LIVER, 'E84.8', current='R74.8'), 'E84.8')
+        icd_codes.clear_caches()
+
+    def test_the_bundled_list_names_the_liver_enzymes_case(self):
+        # The real file, not the fixture: the case that found the class.
+        with mock.patch.object(icd_codes, 'CONDITIONAL_FILE', icd_codes.DATA_DIR + '/icd10cm_conditional_only_targets.tsv.gz'):
+            icd_codes.clear_caches()
+            self.assertTrue(is_conditional_only('707724006', 'E84.8'))   # elevated liver enzymes
+            self.assertTrue(is_conditional_only('235595009', 'P78.83'))  # GERD -> newborn reflux
+            self.assertFalse(is_conditional_only('707724006', 'R74.8'))
+            self.assertFalse(is_conditional_only('38341003', 'I10'))
+        icd_codes.clear_caches()
+
+    # -- classification -----------------------------------------------------
+
+    def test_a_conditional_only_code_takes_the_concepts_code(self):
+        self.assertEqual(classify(LIVER, 'E84.8'), ('R6', 'R74.8', None))
+        self.assertEqual(classify(BPH, 'N40.1'), ('R6', 'N40.0', None))
+        self.assertEqual(classify(LIVER, 'R74.8'), ('OK', None, None))
+        self.assertEqual(classify(CHOL, 'E84.8'), ('OK', None, None))
+
+    def test_with_nothing_assignable_it_is_listed_and_never_written(self):
+        self.assertEqual(classify(SPRAIN, 'S93.401A'), ('R6R', None, None))
+
+    def test_the_owners_decision_for_that_code_keeps_it(self):
+        self.write_decisions({LIVER: 'E84.8'})
+        self.assertEqual(classify(LIVER, 'E84.8'), ('OK', None, None))
+
+    def test_the_owners_decision_for_another_code_is_what_it_becomes(self):
+        self.write_decisions({LIVER: 'K21.9'})
+        self.assertEqual(classify(LIVER, 'E84.8'), ('R6', 'K21.9', None))
+
+    def test_it_wins_over_an_unreviewed_old_pick(self):
+        self.write_conditional(CONDITIONAL_ONLY + [(DEPRESSION, 'F32.9')])
+        self.assertEqual(classify(DEPRESSION, 'F32.9'), ('R6', 'F32.A', None))
+
+    def test_a_reviewed_old_pick_still_takes_the_decision(self):
+        self.write_conditional(CONDITIONAL_ONLY + [(DEPRESSION, 'F32.9')])
+        self.write_decisions({DEPRESSION: 'F32.A'})
+        self.assertEqual(classify(DEPRESSION, 'F32.9'), ('R5', 'F32.A', None))
+
+    # -- the command --------------------------------------------------------
+
+    def test_a_dry_run_lists_r6_and_writes_nothing(self):
+        output = self.repair(list_review=True)
+        self.assertIn('R6 ', output)
+        self.assertIn(f'REVIEW|R6|{LIVER}|E84.8|R74.8|1|1|', output)
+        self.assertIn(f'REVIEW|R6R|{SPRAIN}|S93.401A||1|1|', output)
+        self.assertEqual(self.code(self.liver), 'E84.8')
+        self.assertFalse(PatientMutationStamp.objects.exists())
+
+    def test_the_review_list_counts_problems_on_inactive_patients_apart(self):
+        self.problem(LIVER, 'E84.8', active=False)
+        output = self.repair(list_review=True)
+        self.assertIn(f'REVIEW|R6|{LIVER}|E84.8|R74.8|2|1|', output)
+
+    def test_r6_is_written_only_when_named(self):
+        self.repair('R1')
+        self.assertEqual(self.code(self.liver), 'E84.8')
+        self.repair('R6')
+        self.assertEqual(self.code(self.liver), 'R74.8')
+        self.assertEqual(self.code(self.bph), 'N40.0')
+        self.assertEqual(self.code(self.sprain), 'S93.401A')   # R6R is never written
+        self.assertEqual(self.code(self.right), 'R74.8')
+
+    def test_r6_stamps_and_logs_what_it_changed(self):
+        with self.assertLogs('smallbrain.icd_repair', level='INFO') as logs:
+            self.repair('R6')
+        rows = {r['problem_id']: r for r in (json.loads(line.split(':', 2)[2]) for line in logs.output)}
+        self.assertEqual(set(rows), {self.liver.id, self.bph.id})
+        self.assertEqual((rows[self.liver.id]['rule'], rows[self.liver.id]['old_code'],
+                          rows[self.liver.id]['new_code']), ('R6', 'E84.8', 'R74.8'))
+        self.assertTrue(self.stamped(self.liver))
+        self.assertFalse(self.stamped(self.sprain))
+        self.assertFalse(self.stamped(self.right))
+
+    def test_skipped_concepts_are_left_alone(self):
+        output = self.repair('R6', skip_concepts=[BPH])
+        self.assertEqual(self.code(self.liver), 'R74.8')
+        self.assertEqual(self.code(self.bph), 'N40.1')
+        self.assertFalse(self.stamped(self.bph))
+        self.assertIn('R6 left alone by concept choice: 1 problems', output)
+
+    def test_only_the_named_concepts_are_written(self):
+        self.repair('R1', 'R6', only_concepts=[LIVER])
+        self.assertEqual(self.code(self.liver), 'R74.8')
+        self.assertEqual(self.code(self.bph), 'N40.1')
+        self.assertEqual(self.code(self.header), 'E78.0')
+
+    def test_a_concept_cannot_be_both_skipped_and_the_only_one(self):
+        with self.assertRaisesMessage(CommandError, 'both skipped and the only one'):
+            self.repair('R6', skip_concepts=[LIVER], only_concepts=[LIVER])
+        self.assertEqual(self.code(self.liver), 'E84.8')
+
+    def test_a_second_run_finds_nothing_left(self):
+        self.repair('R6')
+        PatientMutationStamp.objects.all().delete()
+        output = self.repair('R6')
+        self.assertNotIn('written:', output)
+        self.assertFalse(PatientMutationStamp.objects.exists())
+
+    # -- the update guard ---------------------------------------------------
+
+    def test_a_stale_client_cannot_push_the_conditional_code_back(self):
+        with self.assertLogs('smallbrain.icd_guard', level='INFO') as logs:
+            self.assertEqual(resolve_incoming_icd(LIVER, 'E84.8', current='R74.8'), 'R74.8')
+        row = json.loads(logs.output[0].split(':', 2)[2])
+        self.assertEqual((row['reason'], row['incoming'], row['stored']), ('conditional_echo', 'E84.8', 'R74.8'))
+
+    def test_a_recode_that_sends_a_conditional_code_gets_the_new_concepts_code(self):
+        self.assertEqual(resolve_incoming_icd(LIVER, 'E84.8', current='I10', concept_changed=True), 'R74.8')
+
+    def test_before_the_repair_the_same_code_is_simply_kept(self):
+        with self.assertNoLogs('smallbrain.icd_guard', level='INFO'):
+            self.assertEqual(resolve_incoming_icd(LIVER, 'E84.8', current='E84.8'), 'E84.8')
+
+    def test_on_create_it_is_still_stored_as_sent(self):
+        # A staged Common Problem code may be one on purpose.
+        self.assertEqual(resolve_incoming_icd(BPH, 'N40.1', current='', concept_changed=True), 'N40.1')
+
+    def test_an_uncoded_problem_may_take_it(self):
+        self.assertEqual(resolve_incoming_icd(BPH, 'N40.1', current=''), 'N40.1')

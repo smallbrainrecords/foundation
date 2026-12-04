@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the bundled ICD-10 data files in apps/emr/data/ from the licensed releases.
 
-Three files, each with a `#` header naming its source:
+Four files, each with a `#` header naming its source:
 
   snomed_icd10cm_map.tsv.gz    the SNOMED CT -> ICD-10-CM map, loaded into
                                `SnomedIcd10Map` by `manage.py load_icd10_map`
@@ -9,6 +9,11 @@ Three files, each with a `#` header naming its source:
                                `emr.icd_codes` to refuse non-billable codes
   icd10_legacy_map_picks.tsv   what the contaminated pre-2026-10 table picked
                                (only with --legacy-table-export; see below)
+  icd10cm_conditional_only_targets.tsv.gz
+                               codes the US map has only ever offered for a
+                               concept under a condition ("IF ... CHOOSE"),
+                               read from the release's Full (history) file;
+                               see `read_conditional_only`
 
 Why this script exists — the 2026-10-06 incident. The map table had been loaded
 from the release's **Full** file with no refset filter. That put two things in
@@ -33,6 +38,9 @@ per ICD-10-CM code set (October):
 
     python3 scripts/build_icd_data.py ... --check     # report, write nothing
 
+The release folder must hold both Snapshot/ and Full/: the map comes from the
+Snapshot, the conditional-only list from the Full file's history.
+
 `--legacy-table-export` takes a TSV export of the old table (id, concept, code,
 group, priority, advice) and writes the legacy-picks file. That file can only
 ever be built from an export taken BEFORE the table was reloaded; the export
@@ -55,6 +63,7 @@ WHO_REFSET = "447562003"
 MAP_OUT = os.path.join(DATA_DIR, "snomed_icd10cm_map.tsv.gz")
 BILLABLE_OUT = os.path.join(DATA_DIR, "icd10cm_billable_codes.txt")
 LEGACY_OUT = os.path.join(DATA_DIR, "icd10_legacy_map_picks.tsv")
+CONDITIONAL_OUT = os.path.join(DATA_DIR, "icd10cm_conditional_only_targets.tsv.gz")
 
 
 def fail(message):
@@ -100,6 +109,71 @@ def find_snapshot_map(snomed_dir):
     if len(names) != 1:
         fail(f"expected one ExtendedMapSnapshot file in {folder}, found {names}")
     return os.path.join(folder, names[0])
+
+
+def find_full_map(snomed_dir):
+    folder = os.path.join(snomed_dir, "Full", "Refset", "Map")
+    if not os.path.isdir(folder):
+        fail(f"no Full/Refset/Map under {snomed_dir}; the conditional-only list needs the history file")
+    names = [n for n in os.listdir(folder) if "ExtendedMapFull" in n and n.endswith(".txt")]
+    if len(names) != 1:
+        fail(f"expected one ExtendedMapFull file in {folder}, found {names}")
+    return os.path.join(folder, names[0])
+
+
+def read_conditional_only(full_file, picks, billable):
+    """(concept, code) pairs the ICD-10-CM map has only ever offered under a condition.
+
+    Why (2026-12-01): until 2026-07-23 the server's auto-assign took the first
+    map row by (group, priority) and ignored the row's condition. From 2018 to
+    2023 "Elevated liver enzymes level" had, at priority 1, "IF ... DUE TO
+    CYSTIC FIBROSIS CHOOSE E84.8" and the unconditional R74.8 only at priority
+    2 — so every such problem was coded as cystic fibrosis. GERD got the
+    newborn P78.83, ischemic stroke the neonatal P91.829. Those codes are
+    billable, so the billable check cannot see them, and most were never the
+    contaminated table's own pick, so the legacy-picks list cannot either.
+    The release's history can: a code that appears for a concept only in
+    conditional rows, in every version ever published, is a code nobody
+    should hold without that condition.
+
+    A row is conditional when its mapRule starts "IFA" (its advice then starts
+    "IF "; the two agree on every row with a target in the 20260301 release).
+    Both active and inactive versions count, and a code that appears in even
+    one unconditional row ("TRUE", "OTHERWISE TRUE") is not listed.
+
+    Kept: billable codes, for concepts whose clean pick is billable and is a
+    different code. Anything else has nothing to be replaced with, or is
+    already handled as not billable.
+    """
+    kinds = defaultdict(lambda: defaultdict(set))
+    with open(full_file, encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
+        header = next(reader)
+        if header[:5] != ["id", "effectiveTime", "active", "moduleId", "refsetId"]:
+            fail(f"{full_file}: not an RF2 extended-map file (header {header[:5]})")
+        for row in reader:
+            if row[4] != ICD10CM_REFSET:
+                continue
+            target = row[10].strip()
+            if not target:
+                continue
+            rule = row[8]
+            if rule.startswith("IFA"):
+                kind = "if"
+            elif rule in ("TRUE", "OTHERWISE TRUE"):
+                kind = "always"
+            else:
+                fail(f"{full_file}: member {row[0]} has a map rule this script does not know: {rule[:40]!r}")
+            if (kind == "if") != row[9].startswith("IF "):
+                fail(f"{full_file}: member {row[0]} has a rule and advice that disagree")
+            kinds[row[5]][target].add(kind)
+    return sorted(
+        (concept, code)
+        for concept, codes in kinds.items()
+        for code, seen in codes.items()
+        if seen == {"if"} and code in billable
+        and picks.get(concept) in billable and picks[concept] != code
+    )
 
 
 def read_icd10cm_rows(map_file):
@@ -180,7 +254,7 @@ def read_legacy_export(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--snomed", required=True, help="SNOMED US Edition release folder (or the Snapshot map file)")
+    parser.add_argument("--snomed", required=True, help="SNOMED US Edition release folder (with Snapshot/ and Full/)")
     parser.add_argument("--icd", required=True, help="CMS icd10cm-order file")
     parser.add_argument("--legacy-table-export", help="TSV export of the pre-fix table; writes the legacy-picks file")
     parser.add_argument("--check", action="store_true", help="report only, write nothing")
@@ -237,6 +311,26 @@ def main():
         + "".join(code + "\n" for code in sorted(billable))
     )
 
+    if os.path.isfile(args.snomed):
+        fail("--snomed must be the release folder: the conditional-only list is read from its Full/ file")
+    full_file = find_full_map(args.snomed)
+    conditional = read_conditional_only(full_file, picks, billable)
+    print(f"SNOMED history file  : {os.path.basename(full_file)}")
+    print(
+        f"  conditional-only   : {len(conditional)} pairs, "
+        f"{len({c for c, _ in conditional})} concepts  (billable, only ever offered under a condition)"
+    )
+    conditional_text = (
+        "# (concept, code) pairs the SNOMED CT -> ICD-10-CM map has only ever offered under a\n"
+        "# condition (IF ... CHOOSE), in every version of the map. Read by emr.icd_codes to recognise\n"
+        "# a code stamped by the pre-2026-07-23 pick, which ignored the condition.\n"
+        f"# History: {os.path.basename(full_file)}; refset {ICD10CM_REFSET}; {len(conditional)} pairs.\n"
+        "# Only billable codes, for concepts whose clean pick is a different billable code.\n"
+        "# Built by scripts/build_icd_data.py — do not edit by hand.\n"
+        "snomed_concept_id\ticd10_code\n"
+        + "".join(f"{concept}\t{code}\n" for concept, code in conditional)
+    )
+
     legacy_text = None
     if args.legacy_table_export:
         old = read_legacy_export(args.legacy_table_export)
@@ -268,10 +362,12 @@ def main():
 
     os.makedirs(DATA_DIR, exist_ok=True)
     write_gz(MAP_OUT, map_text)
+    write_gz(CONDITIONAL_OUT, conditional_text)
     with open(BILLABLE_OUT, "w", encoding="utf-8") as handle:
         handle.write(billable_text)
     print(f"wrote {os.path.relpath(MAP_OUT, REPO)} ({os.path.getsize(MAP_OUT) / 1e6:.2f} MB)")
     print(f"wrote {os.path.relpath(BILLABLE_OUT, REPO)} ({os.path.getsize(BILLABLE_OUT) / 1e3:.0f} KB)")
+    print(f"wrote {os.path.relpath(CONDITIONAL_OUT, REPO)} ({os.path.getsize(CONDITIONAL_OUT) / 1e3:.0f} KB)")
     if legacy_text is not None:
         with open(LEGACY_OUT, "w", encoding="utf-8") as handle:
             handle.write(legacy_text)
