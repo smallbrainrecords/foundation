@@ -180,20 +180,24 @@ def _authorized(method, path, headers=None, body=None):
     return status, parsed
 
 
-def build_multipart(fields, pdf_bytes, filename):
+def build_multipart(fields, pdf_bytes, filename, extra=()):
     """multipart/form-data body: the flat fields, then the PDF as
-    `attachment`. Returns (content type, body bytes)."""
+    `attachment`, then any `extra` (bytes, filename) PDFs as further
+    `attachment` parts, which RingCentral sends in that order as one fax.
+    Returns (content type, body bytes)."""
     boundary = 'smallbrain-' + uuid.uuid4().hex
     parts = []
     for name, value in fields:
         parts.append((
             '--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
             % (boundary, name, value)).encode())
-    parts.append((
-        '--%s\r\nContent-Disposition: form-data; name="attachment"; filename="%s"\r\n'
-        'Content-Type: application/pdf\r\n\r\n' % (boundary, filename)).encode())
-    parts.append(pdf_bytes)
-    parts.append(('\r\n--%s--\r\n' % boundary).encode())
+    for data, name in [(pdf_bytes, filename)] + list(extra):
+        parts.append((
+            '--%s\r\nContent-Disposition: form-data; name="attachment"; filename="%s"\r\n'
+            'Content-Type: application/pdf\r\n\r\n' % (boundary, name)).encode())
+        parts.append(data)
+        parts.append(b'\r\n')
+    parts.append(('--%s--\r\n' % boundary).encode())
     return 'multipart/form-data; boundary=' + boundary, b''.join(parts)
 
 
@@ -226,13 +230,14 @@ def _reading(parsed):
     }
 
 
-def send_fax(pdf_bytes, to_number, filename='requisition.pdf'):
-    """Hand one PDF to RingCentral for `to_number` (digits with country
-    code), with no cover page. Returns {'message_id', 'state', 'rc_status',
-    'error', 'page_count'}. Raises FaxNotConfigured or FaxError."""
+def send_fax(pdf_bytes, to_number, filename='requisition.pdf', attachments=()):
+    """Hand a PDF to RingCentral for `to_number` (digits with country
+    code), with no cover page; `attachments` are further (bytes, filename)
+    PDFs sent after it in the same fax. Returns {'message_id', 'state',
+    'rc_status', 'error', 'page_count'}. Raises FaxNotConfigured or FaxError."""
     content_type, body = build_multipart(
         [('to', to_number), ('faxResolution', 'High'), ('coverIndex', '0')],
-        pdf_bytes, filename)
+        pdf_bytes, filename, extra=attachments)
     status, parsed = _authorized(
         'POST', '/restapi/v1.0/account/~/extension/~/fax',
         {'Content-Type': content_type}, body)

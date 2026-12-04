@@ -478,6 +478,23 @@ class RegistrationStaffEditTests(_RegistrationBase):
         self.assertFalse(PatientAddress.objects.exists())
 
 
+class RegistrationUnfinishedTests(_RegistrationBase):
+
+    def test_an_unfinished_registration_form_is_never_filed(self):
+        ids, _ = self._open(['registration'])
+        draft = self.kiosk.post('/api/checkin/kiosk/session/%d/draft' % ids[0],
+                                data=json.dumps({'answers': {'welcome_read': True, 'voicemail': 'Yes'}}),
+                                content_type='application/json', **self._auth())
+        self.assertEqual(draft.status_code, 200, draft.content)
+        self._login(self.team_nurse)
+        cancelled = self._post('/api/checkin/session/%d/cancel' % ids[0], {}).json()['session']
+        self.assertFalse(cancelled['unfinished_fileable'])
+        refused = self._post('/api/checkin/session/%d/file-unfinished' % ids[0], {})
+        self.assertEqual((refused.status_code, refused.json()['error']), (409, 'not_fileable'))
+        self.assertFalse(Document.objects.filter(patient=self.patient).exists())
+        self.assertFalse(ConsentRecord.objects.exists())
+
+
 class RegistrationOpenEMRTests(_RegistrationBase):
     """OpenEMR's value until the patient confirms one; the patient's value
     after that, unless OpenEMR changed since the last import; both changed:

@@ -51,6 +51,7 @@ urlpatterns = [
     url(r'^patient/(?P<patient_id>\d+)/checkin$', check_in.mobile_check_in_send),
     url(r'^checkin/sessions$', check_in.mobile_check_in_sessions),
     url(r'^checkin/session/(?P<session_id>\d+)/cancel$', check_in.mobile_check_in_cancel),
+    url(r'^checkin/session/(?P<session_id>\d+)/file-unfinished$', check_in.mobile_check_in_file_unfinished),
     url(r'^checkin/session/(?P<session_id>\d+)/photo$', check_in.mobile_check_in_photo),
     url(r'^checkin/session/(?P<session_id>\d+)/apply$', check_in.mobile_check_in_apply),
     url(r'^checkin/session/(?P<session_id>\d+)/results$', check_in.mobile_check_in_results),

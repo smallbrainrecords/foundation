@@ -404,6 +404,12 @@ def session_json(session, include_answers=False, viewer=None):
         # (`_stopped_answers`); 0 when it started empty.
         'resumed_answers': (_kiosk_data(session).get('resumed') or {}).get('answers', 0),
     }
+    if session.status in STOPPED:
+        # How much a stopped form holds, so the Mac can offer "File What's
+        # Answered" (2026-12-04); `unfinished_fileable` is false once filed.
+        answers = _json_dict(session.answers)
+        data['answered_count'] = len(answers)
+        data['unfinished_fileable'] = bool(answers) and fileable_unfinished(session, definition)
     place = place_json(session)
     if place is not None:
         data['place'] = place
@@ -1109,14 +1115,20 @@ def kiosk_submit(request, session_id):
     return JsonResponse({'success': True, 'already': False})
 
 
-def _file_form(session, definition, answers, now):
+def _file_form(session, definition, answers, now, unfinished=None):
     """The completed form as a PDF on the chart. Its text is stored as the
-    document's text, so chart search finds it without anyone reading it."""
+    document's text, so chart search finds it without anyone reading it.
+
+    `unfinished` ({answered, shown, why, filed_by}) files a stopped form's
+    answers so far (2026-12-04): its name and first lines say plainly that
+    it is unfinished, and only the answered questions are shown."""
     patient = session.patient
     profile = _profile(patient)
     local = timezone.localtime(now)
     title = '%s form' % definition['title']
     name = '%s %s' % (title, local.strftime('%-m/%-d/%Y'))
+    if unfinished:
+        name += ' (unfinished: %d of %d questions)' % (unfinished['answered'], unfinished['shown'])
 
     header = [
         'Patient: %s' % _display(patient),
@@ -1125,7 +1137,15 @@ def _file_form(session, definition, answers, now):
     if dob:
         header.append('Date of birth: %s' % dob.strftime('%-m/%-d/%Y'))
     header.append('Filled in by the patient on the check-in iPad "%s"' % (session.device.name if session.device_id else ''))
-    header.append('Submitted %s' % local.strftime('%-m/%-d/%Y %-I:%M %p'))
+    if unfinished:
+        stopped = timezone.localtime(session.closed_at or now)
+        header.append('NOT FINISHED: %s, %s. Only the %d answered questions of the %d shown are below.' % (
+            unfinished['why'], stopped.strftime('%-m/%-d/%Y %-I:%M %p'), unfinished['answered'],
+            unfinished['shown']))
+        header.append('Filed as unfinished by %s, %s' % (_display(unfinished['filed_by']),
+                                                          local.strftime('%-m/%-d/%Y %-I:%M %p')))
+    else:
+        header.append('Submitted %s' % local.strftime('%-m/%-d/%Y %-I:%M %p'))
     header.append('Sent by %s' % _display(session.sent_by))
     if session.photo and session.photo.name:
         header.append('A photo was taken (it reaches the chart only when staff apply it).')
@@ -1162,6 +1182,9 @@ def _file_form(session, definition, answers, now):
             doc.text('- %s: %d (%s)' % (score['name'], score['total'], score['band']), size=11,
                      gap_after=2, indent=12)
         doc.space(10)
+    if unfinished and definition.get('scoring') and len(scored) < len(definition['scoring']):
+        # `forms.scores` never totals a partly answered questionnaire.
+        doc.text('A questionnaire not answered in full has no score.', size=10, gap_after=8)
     if flagged:
         doc.text('For the care team to follow up', size=12, bold=True, gap_after=2)
         for item in flagged:
@@ -1203,7 +1226,8 @@ def _file_form(session, definition, answers, now):
         document_name=name,
         author=session.sent_by or patient,
         patient=patient,
-        client_uuid=uuid.uuid5(uuid.NAMESPACE_URL, 'smallbrain-check-in/%d' % session.id),
+        client_uuid=uuid.uuid5(uuid.NAMESPACE_URL, ('smallbrain-check-in-unfinished/%d' if unfinished
+                                                    else 'smallbrain-check-in/%d') % session.id),
         original_file_name='%s.pdf' % name.replace('/', '-'),
         extracted_text=text,
         extracted_text_at=now,
@@ -1212,8 +1236,13 @@ def _file_form(session, definition, answers, now):
     document.file_size = len(pdf)
     document.document.save('check-in.pdf', ContentFile(pdf), save=False)
     document.save()
-    add_problem_activity(None, session.sent_by or patient,
-                         'Added document: %s (filled in by the patient on the check-in iPad)' % name)
+    if unfinished:
+        add_problem_activity(None, unfinished['filed_by'],
+                             'Added document: %s (filled in by the patient on the check-in iPad, not finished)'
+                             % name)
+    else:
+        add_problem_activity(None, session.sent_by or patient,
+                             'Added document: %s (filled in by the patient on the check-in iPad)' % name)
     return document
 
 
@@ -1832,6 +1861,73 @@ def mobile_check_in_cancel(request, session_id):
             rest = _close_rest(session, 'cancelled', session.closed_at)
             _log('checkin_cancelled', session_id=session.id, actor_id=request.user.id, also=rest)
     return JsonResponse({'success': True, 'session': session_json(session)})
+
+
+UNFINISHED_WHY = {
+    'cancelled': 'taken back by staff',
+    'abandoned': 'the iPad was left untouched and closed the form',
+    'expired': 'the form ran out of time',
+}
+
+
+def unfinished_counts(definition, answers, context):
+    """(answered, shown): the questions answered and the questions the
+    patient's answers so far would show."""
+    shown, kept = forms.visible(definition, answers, context)
+    return len(kept), len(shown)
+
+
+def fileable_unfinished(session, definition):
+    """Whether a stopped form's answers may be filed as unfinished. Never a
+    registration form (an unfinished consent must never read as signed) or
+    a teen's private page."""
+    return (session.status in STOPPED and session.document_id is None and definition is not None
+            and not definition.get('registration') and not definition.get('private')
+            and bool(forms.fields(definition)))
+
+
+@csrf_exempt
+@login_required
+def mobile_check_in_file_unfinished(request, session_id):
+    """POST -> files what the patient answered on a form that stopped
+    (taken back, left untouched, or out of time) as an unfinished form on the
+    chart (2026-12-04). Staff choose it: a patient who will finish later is
+    sent the form again instead. Only a document is written: no scores of a
+    partly answered questionnaire, no results, no screening history, nothing
+    applied to the profile. A second press answers `already`."""
+    if request.method != 'POST':
+        return _refuse('method_not_allowed', 405)
+    if not enabled():
+        return _disabled()
+    with transaction.atomic():
+        session = _staff_session(request, session_id, lock=True)
+        if session is None:
+            return _not_found()
+        if session.status not in STOPPED:
+            return _refuse('not_stopped', 409, status=session.status)
+        if session.document_id is not None:
+            return JsonResponse({'success': True, 'already': True, 'session': session_json(session)})
+        kiosk = _kiosk_data(session)
+        definition = _definition(session, kiosk)
+        if not fileable_unfinished(session, definition):
+            return _refuse('not_fileable', 409)
+        context = kiosk.get('context') or {}
+        try:
+            answers = forms.clean_answers(definition, _json_dict(session.answers), context, kiosk, partial=True)
+        except forms.AnswerError:
+            answers = {}
+        answered, shown = unfinished_counts(definition, answers, context)
+        if not answered:
+            return _refuse('nothing_answered', 409)
+        now = timezone.now()
+        session.document = _file_form(session, definition, answers, now, unfinished={
+            'answered': answered, 'shown': shown, 'why': UNFINISHED_WHY.get(session.status, 'stopped'),
+            'filed_by': request.user})
+        session.save(update_fields=['document'])
+        touch_patient_stamp(session.patient_id)
+    _log('checkin_unfinished_filed', session_id=session.id, actor_id=request.user.id, form=session.form_key,
+         status=session.status, answered=answered, shown=shown, document_id=session.document_id)
+    return JsonResponse({'success': True, 'already': False, 'session': session_json(session)})
 
 
 @csrf_exempt

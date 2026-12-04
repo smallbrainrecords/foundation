@@ -2682,6 +2682,11 @@ class ScreeningRecordsRequest(models.Model):
     follow_up_todo = models.ForeignKey(ToDo, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
     error = models.TextField(blank=True, default='')
     client_uuid = models.UUIDField(null=True, blank=True, unique=True)
+    # The patient's signed "Get my records from my other doctors" form sent
+    # with the last fax of this request (2026-12-04), or None when there was
+    # none on file (requests go either way: HIPAA treatment, 164.506(c)).
+    release = models.ForeignKey('ConsentRecord', null=True, blank=True, related_name='+',
+                                on_delete=models.SET_NULL)
 
     class Meta:
         indexes = [models.Index(fields=['patient', 'screening', 'created_at'], name='emr_recordsreq_pat'),

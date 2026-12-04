@@ -35,7 +35,8 @@ def pdf_text(data):
     return ' '.join(re.sub(rb'\\(.)', rb'\1', p).decode('cp1252') for p in parts)
 
 
-@override_settings(SCREENING_ENABLED=True, RECORDS_REQUESTS_ENABLED=True)
+@override_settings(SCREENING_ENABLED=True, RECORDS_REQUESTS_ENABLED=True,
+                   PRACTICE_INFO={'practice_name': 'Ryan Family Practice', 'practice_fax': '(231) 425-4401'})
 class RecordsRequestBase(TestCase):
 
     def setUp(self):
@@ -182,11 +183,70 @@ class RecordsRequestRouteTests(RecordsRequestBase):
 
     def test_no_practice_fax_refuses_before_anything_is_written(self):
         self.patient_said()
-        with override_settings(PRACTICE_FAX_NUMBER=''):
+        with override_settings(PRACTICE_INFO={'practice_name': 'Ryan Family Practice'}):
             refused = self.request_report()
         self.assertEqual((refused.status_code, refused.json()['error']), (409, 'no_reply_fax'))
         self.assertFalse(ScreeningRecordsRequest.objects.exists())
         self.assertFalse(FaxTransmission.objects.exists())
+
+    def test_the_letter_and_the_forms_share_one_fax_number(self):
+        from emr import registration
+        self.patient_said()
+        with override_settings(PRACTICE_INFO={'practice_name': 'Ryan Family Practice',
+                                              'practice_fax': '(616) 555-0199'}):
+            self.assertEqual(self.request_report().status_code, 200)
+            self.assertEqual(registration.practice_facts()['practice_fax'], '(616) 555-0199')
+        self.assertIn('Fax it to (616) 555-0199', pdf_text(self.rc.sent[0][0]))
+
+    def _release(self, **extra):
+        from django.core.files.base import ContentFile
+        from emr.models import ConsentRecord
+        doc = Document(document_name='Get my records from my other doctors form', author=self.nurse,
+                       patient=self.patient)
+        doc.document.save('signed-release-test.pdf', ContentFile(b'%PDF-1.4 signed release'), save=False)
+        doc.save()
+        self.addCleanup(lambda: default_storage.delete(doc.document.name))
+        now = timezone.now()
+        fields = dict(patient=self.patient, kind='records_from_others', form_key='records_from_others',
+                      signer_name='Ann Example', signed_at=now - datetime.timedelta(days=3),
+                      expires_at=now + datetime.timedelta(days=362), document=doc)
+        fields.update(extra)
+        return ConsentRecord.objects.create(**fields)
+
+    def test_a_signed_release_goes_with_the_request(self):
+        release = self._release()
+        self.patient_said()
+        self.assertEqual(self.request_report().status_code, 200)
+        self.assertEqual(self.rc.attachments[0], [(b'%PDF-1.4 signed release', 'signed-release.pdf')])
+        text = pdf_text(self.rc.sent[0][0])
+        self.assertIn("signed authorization for us to receive these records follows this page", text)
+        self.assertIn('164.506(c)', text)
+        self.assertEqual(ScreeningRecordsRequest.objects.get().release, release)
+        records = self.screenings()['colon']['records']
+        self.assertEqual(records['release']['id'], release.id)
+        self.assertTrue(records['requests'][0]['release_attached'])
+
+    def test_a_revoked_or_expired_release_is_never_sent(self):
+        now = timezone.now()
+        for change in ({'revoked_at': now}, {'expires_at': now - datetime.timedelta(days=1)}):
+            ScreeningRecordsRequest.objects.all().delete()
+            from emr.models import ConsentRecord
+            ConsentRecord.objects.all().delete()
+            self._release(**change)
+            self.patient_said()
+            self.assertEqual(self.request_report().status_code, 200, change)
+            self.assertEqual(self.rc.attachments[-1], [], change)
+            self.assertNotIn('signed authorization', pdf_text(self.rc.sent[-1][0]))
+            self.assertIsNone(ScreeningRecordsRequest.objects.get().release)
+            self.assertIsNone(self.screenings()['colon']['records']['release'])
+
+    def test_an_unreadable_release_does_not_stop_the_request(self):
+        release = self._release()
+        Document.objects.filter(pk=release.document_id).update(document='')
+        self.patient_said()
+        self.assertEqual(self.request_report().status_code, 200)
+        self.assertEqual(self.rc.attachments[0], [])
+        self.assertIsNone(ScreeningRecordsRequest.objects.get().release)
 
     def test_the_same_place_is_not_asked_twice_while_waiting(self):
         self.patient_said()

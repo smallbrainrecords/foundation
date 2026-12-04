@@ -239,8 +239,11 @@ def physician_for(patient_id):
 # ---------------------------------------------------------------------------
 
 def reply_fax():
-    """The practice's one fax number, ten digits, or '' when not set."""
-    return _last_ten(getattr(settings, 'PRACTICE_FAX_NUMBER', ''))
+    """The practice's one fax number, ten digits, or '' when not set. It is
+    `PRACTICE_INFO`'s `practice_fax`, the number the registration forms print,
+    so the two can never disagree (2026-12-04)."""
+    from .registration import practice_facts
+    return _last_ten(practice_facts().get('practice_fax', ''))
 
 
 def _display(number):
@@ -286,16 +289,50 @@ def when_words(performed_on, reported_range, entered_on=None):
     return 'done recently'
 
 
-def request_pdf(req, *, patient, physician, today, entered_on=None):
+RELEASE_KIND = 'records_from_others'
+
+
+def current_release(patient):
+    """The patient's signed "Get my records from my other doctors" form that
+    is still in force (not revoked, not expired), or None. A revoked or
+    expired one is never sent."""
+    from .registration import latest_consent
+    return latest_consent(patient, RELEASE_KIND)
+
+
+def release_pdf(release):
+    """The signed release as filed on the chart (PDF bytes), or None when it
+    has no document or the file can't be read; the request then goes
+    without it."""
+    document = getattr(release, 'document', None) if release is not None else None
+    if document is None or not document.document or not document.document.name:
+        return None
+    try:
+        with default_storage.open(document.document.name, 'rb') as handle:
+            data = handle.read()
+    except Exception:
+        LOGGER.exception('records release unreadable (non-fatal: the request goes without it)')
+        return None
+    return data if data.startswith(b'%PDF') else None
+
+
+def release_json(release):
+    if release is None:
+        return None
+    return {'id': release.id, 'signed_at': _iso(release.signed_at), 'expires_at': _iso(release.expires_at),
+            'signer_name': release.signer_name, 'document_id': release.document_id, 'paper': release.paper}
+
+
+def request_pdf(req, *, patient, physician, today, entered_on=None, release=None):
     """The request page as PDF bytes. The answer goes to the practice's one
-    fax number (`PRACTICE_FAX_NUMBER`), whatever a physician's own profile
+    fax number (`PRACTICE_INFO`'s `practice_fax`), whatever a physician's own profile
     says. Raises RequestError('no_reply_fax') when it is not set."""
     from .models import UserProfile
 
     profile = UserProfile.objects.filter(user=physician).first()
     reply = reply_fax()
     if not reply:
-        raise RequestError('no_reply_fax', 'The server has no practice fax number (PRACTICE_FAX_NUMBER).')
+        raise RequestError('no_reply_fax', 'The server has no practice fax number (PRACTICE_INFO practice_fax).')
     doctor = _name(physician)
     if profile and profile.credentials:
         doctor = '%s, %s' % (doctor, profile.credentials)
@@ -324,6 +361,12 @@ def request_pdf(req, *, patient, physician, today, entered_on=None):
         test_words(req.screening, req.test_type),
         when_words(req.performed_on, req.reported_range, entered_on), pathology), gap_after=6)
     doc.text('Fax it to %s, attention %s.' % (_display(reply), doctor), gap_after=12)
+    if release is not None:
+        until = (' It is valid until %s.' % _long_date(timezone.localtime(release.expires_at).date())
+                 if release.expires_at else '')
+        doc.text("The patient's signed authorization for us to receive these records follows this page "
+                 "(signed %s).%s" % (_long_date(timezone.localtime(release.signed_at).date()), until),
+                 size=10, bold=True, gap_after=6)
     doc.text("We are this patient's primary care physician and ask for these records for the patient's "
              "care. HIPAA permits a health care provider to share them for treatment without the "
              "patient's authorization (45 CFR 164.506(c)).", size=10, gap_after=6)
@@ -361,7 +404,7 @@ def preflight(physician):
     if not ringcentral_fax.is_configured():
         raise RequestError('fax_not_configured')
     if not reply_fax():
-        raise RequestError('no_reply_fax', 'The server has no practice fax number (PRACTICE_FAX_NUMBER).')
+        raise RequestError('no_reply_fax', 'The server has no practice fax number (PRACTICE_INFO practice_fax).')
 
 
 def send(req, *, actor=None, now=None):
@@ -379,8 +422,14 @@ def send(req, *, actor=None, now=None):
         preflight(req.physician)
         entered_on = (timezone.localtime(req.event.entered_at).date()
                       if req.event_id and req.event and req.event.entered_at else None)
+        # The patient's signed release goes with it when one is in force
+        # (2026-12-04); read at every send, so a revoked one never goes.
+        release = current_release(req.patient)
+        signed = release_pdf(release)
+        if signed is None:
+            release = None
         pdf = request_pdf(req, patient=req.patient, physician=req.physician, today=timezone.localdate(now),
-                          entered_on=entered_on)
+                          entered_on=entered_on, release=release)
     except RequestError as error:
         if req.sent_count == 0:
             req.status = ScreeningRecordsRequest.FAILED
@@ -396,7 +445,8 @@ def send(req, *, actor=None, now=None):
     row.save(update_fields=['file_path'])
 
     try:
-        sent = ringcentral_fax.send_fax(pdf, req.fax_number, filename='records-request.pdf')
+        sent = ringcentral_fax.send_fax(pdf, req.fax_number, filename='records-request.pdf',
+                                        attachments=[(signed, 'signed-release.pdf')] if release else ())
     except (ringcentral_fax.FaxError, ringcentral_fax.FaxNotConfigured) as error:
         from .storable import delete_stored_files
 
@@ -421,6 +471,7 @@ def send(req, *, actor=None, now=None):
     row.save()
     first = req.sent_count == 0
     req.transmission = row
+    req.release = release
     req.sent_count += 1
     req.status = ScreeningRecordsRequest.SENT
     req.error = ''
@@ -431,7 +482,8 @@ def send(req, *, actor=None, now=None):
     req.save()
     _log('records_request_sent' if first else 'records_request_resent', request_id=req.id,
          patient_id=req.patient_id, screening=req.screening, recipient_id=req.recipient_id,
-         fax_number=req.fax_number, transmission_id=row.id, automatic=req.requested_by_id is None)
+         fax_number=req.fax_number, transmission_id=row.id, automatic=req.requested_by_id is None,
+         release_id=release.id if release else None)
     if sent.get('state') in ('delivered', 'failed'):
         from apps.mobile_api.views import _settle_fax
         _settle_fax(row.id, sent)
@@ -516,6 +568,7 @@ def request_json(req):
         'fax_status': tx.status if tx is not None else None,
         'error': req.error,
         'basis': req.basis,
+        'release_attached': req.release_id is not None,
     }
 
 
@@ -548,7 +601,15 @@ def records_json(patient_id, screening, event, requests):
         'suggested_recipient': _recipient_json(lookup(patient_id, screening, event)) if need else None,
         'reported_place': (event.reported_place or '') if need else '',
         'requests': [request_json(r) for r in requests],
+        # The signed release a request would carry now (2026-12-04).
+        'release': release_json(current_release_by_id(patient_id)),
     }
+
+
+def current_release_by_id(patient_id):
+    from django.contrib.auth.models import User
+    patient = User.objects.filter(pk=patient_id).first()
+    return current_release(patient) if patient is not None else None
 
 
 def refresh_open_faxes(patient_id, limit=3):

@@ -3602,6 +3602,7 @@ class StampCoverageSweepTests(TestCase):
         'mobile_fax_review_pages': 'FaxReviewStampTests',
         'kiosk_submit': 'CheckInStampTests',
         'mobile_check_in_apply': 'CheckInStampTests',
+        'mobile_check_in_file_unfinished': 'CheckInUnfinishedTests',
         'mobile_check_in_results': 'CheckInAwvReviewTests',
         'mobile_user_portrait_upload': 'UserPortraitUploadTests',
         'mobile_office_move_in': 'OfficeMoveInTests',
@@ -8568,6 +8569,7 @@ class _FakeRingCentral:
         self.status_calls = 0
         self.next_id = 9000
         self.filenames = []
+        self.attachments = []
 
     def install(self, test):
         from unittest import mock
@@ -8581,12 +8583,13 @@ class _FakeRingCentral:
             patcher.start()
             test.addCleanup(patcher.stop)
 
-    def _send(self, pdf_bytes, to_number, filename='requisition.pdf'):
+    def _send(self, pdf_bytes, to_number, filename='requisition.pdf', attachments=()):
         from emr import ringcentral_fax
         if self.send_error:
             raise ringcentral_fax.FaxError(self.send_error, self.send_status)
         self.sent.append((pdf_bytes, to_number))
         self.filenames.append(filename)
+        self.attachments.append(list(attachments))
         self.next_id += 1
         return dict(self.send_reading, message_id=str(self.next_id))
 
@@ -11063,6 +11066,77 @@ class CheckInStampTests(_CheckInBase):
         sid = self._sent_session_id()
         self._verify(sid)
         self.assertIsNone(self._stamp())
+
+
+class CheckInUnfinishedTests(_CheckInBase):
+    """POST /api/checkin/session/<id>/file-unfinished (2026-12-04): staff
+    file what the patient answered on a form that stopped, as an unfinished
+    form. Only a document; a partly answered questionnaire has no score."""
+
+    PARTIAL = {'phq9_1': 'Several days', 'phq9_2': 'Not at all', 'phq9_3': 'Several days',
+               'phq9_4': 'Not at all', 'phq9_9': 'Several days'}
+
+    def _stopped_phq9(self, answers=None):
+        sid = self._sent_session_id(form_key='phq9')
+        self.assertEqual(self._verify(sid).status_code, 200)
+        draft = self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid,
+                                 {'answers': self.PARTIAL if answers is None else answers})
+        self.assertEqual(draft.status_code, 200, draft.content)
+        self._login(self.team_nurse)
+        self.assertEqual(self._post('/api/checkin/session/%d/cancel' % sid).status_code, 200)
+        return sid
+
+    def _file(self, sid):
+        return self._post('/api/checkin/session/%d/file-unfinished' % sid)
+
+    def test_a_taken_back_phq9_files_its_answers_without_a_total(self):
+        sid = self._stopped_phq9()
+        before = self._stamp()
+        response = self._file(sid)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(response.json()['already'])
+        session = CheckInSession.objects.get(pk=sid)
+        self.assertEqual(session.status, 'cancelled')
+        doc = session.document
+        self.assertEqual(doc.patient, self.patient)
+        self.assertIn('(unfinished: 5 of 10 questions)', doc.document_name)
+        text = doc.extracted_text
+        self.assertIn('NOT FINISHED: taken back by staff', text)
+        self.assertIn('Filed as unfinished by', text)
+        self.assertIn('PHQ-2: 1', text)          # its two questions were answered
+        self.assertNotIn('PHQ-9:', text)         # a partly answered questionnaire has no total
+        self.assertIn('URGENT', text)
+        self.assertFalse(session.results.exists())
+        self.assertNotEqual(self._stamp(), before)
+        self.assertFalse(response.json()['session']['unfinished_fileable'])
+        # A second press files nothing more.
+        again = self._file(sid)
+        self.assertTrue(again.json()['already'])
+        self.assertEqual(Document.objects.filter(patient=self.patient).count(), 1)
+
+    def test_only_a_stopped_form_with_answers(self):
+        sid = self._sent_session_id(form_key='phq9')
+        self._login(self.team_nurse)
+        open_one = self._file(sid)
+        self.assertEqual((open_one.status_code, open_one.json()['error']), (409, 'not_stopped'))
+        self._post('/api/checkin/session/%d/cancel' % sid)
+        empty = self._file(sid)
+        self.assertEqual((empty.status_code, empty.json()['error']), (409, 'nothing_answered'))
+        self.assertFalse(Document.objects.filter(patient=self.patient).exists())
+
+    def test_a_stopped_form_says_how_much_it_holds(self):
+        sid = self._stopped_phq9()
+        rows = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()
+        found = [r for key in ('recent', 'open', 'to_review') for r in rows.get(key, []) if r['id'] == sid]
+        self.assertEqual(len(found), 1, rows)
+        self.assertEqual(found[0]['answered_count'], 5)
+        self.assertTrue(found[0]['unfinished_fileable'])
+
+    def test_another_chart_is_refused(self):
+        sid = self._stopped_phq9()
+        self._login(self.stranger_doc)
+        self.assertEqual(self._file(sid).status_code, 404)
+        self.assertIsNone(CheckInSession.objects.get(pk=sid).document)
 
 
 class CheckInSwitchTests(_CheckInBase):

@@ -129,11 +129,10 @@ SCREENING_DIABETIC_EYE_LAUNCHED_ON = env('SCREENING_DIABETIC_EYE_LAUNCHED_ON', d
 RECORDS_REQUESTS_ENABLED = env.bool('RECORDS_REQUESTS_ENABLED', default=False)
 
 # The practice's one fax number (owner, 2026-12-03: "we only have the one fax
-# number", "231 425 4401 is our fax number"): where a records request asks
-# the report to be sent. It is the main incoming fax line, routed to the
-# RingCentral extension the inbound-fax import reads, so an answer lands in
-# the unassigned pool. Ten digits; blank refuses requests (`no_reply_fax`).
-PRACTICE_FAX_NUMBER = env('PRACTICE_FAX_NUMBER', default='2314254401')
+# number") lives in ONE place: `PRACTICE_INFO`'s `practice_fax` (below). The
+# registration forms print it and a records request asks the report to be
+# faxed to it (`emr.records_requests.reply_fax`). It was also a setting of its
+# own, `PRACTICE_FAX_NUMBER`, until 2026-12-04; that setting is gone.
 # "Where was it done?" on the Yearly physical (plan step 3). The places
 # (`emr.check_in_physical.PLACES`) were confirmed by the owner 2026-12-03, so
 # it is on by default; `CHECK_IN_ASK_WHERE=false` on the service turns it off.
