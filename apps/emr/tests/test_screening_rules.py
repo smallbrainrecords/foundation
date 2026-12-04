@@ -40,12 +40,14 @@ def at(day):
 
 class RuleTableTests(SimpleTestCase):
 
-    def test_version_one_covers_the_six_screenings(self):
-        self.assertEqual(s.RULE_VERSION, 1)
-        self.assertEqual(set(s.RULES), {'colon', 'breast', 'cervix', 'lung', 'bone_density', 'aaa'})
+    def test_version_two_covers_the_six_screenings_and_the_eye_exam(self):
+        self.assertEqual(s.RULE_VERSION, 2)
+        self.assertEqual(set(s.SCREENINGS), {'colon', 'breast', 'cervix', 'lung', 'bone_density', 'aaa'})
+        self.assertEqual(set(s.RULES), set(s.SCREENINGS) | {'diabetic_eye'})
 
     def test_every_rule_names_its_source_and_the_aafp(self):
-        for key, rule in s.RULES.items():
+        for key in s.SCREENINGS:
+            rule = s.RULES[key]
             with self.subTest(key=key):
                 self.assertIn('USPSTF', rule.source)
                 self.assertTrue(rule.url.startswith('https://www.uspreventiveservicestaskforce.org/'))
@@ -60,11 +62,23 @@ class RuleTableTests(SimpleTestCase):
         self.assertEqual(s.RULES['cervix'].intervals, {'cytology': 3, 'hpv': 5, 'cotest': 5})
         self.assertEqual(s.RULES['lung'].intervals, {'ldct': 1})
         self.assertEqual(s.RULES['aaa'].intervals, {'aaa_ultrasound': s.ONCE})
-        ages = {k: (r.sex, r.min_age, r.max_age) for k, r in s.RULES.items()}
+        ages = {k: (s.RULES[k].sex, s.RULES[k].min_age, s.RULES[k].max_age) for k in s.SCREENINGS}
         self.assertEqual(ages, {'colon': (None, 45, 75), 'breast': ('female', 40, 74),
                                 'cervix': ('female', 21, 65), 'lung': (None, 50, 80),
                                 'bone_density': ('female', 65, None), 'aaa': ('male', 65, 75)})
         self.assertEqual((s.RULES['lung'].min_pack_years, s.RULES['lung'].quit_within_years), (20, 15))
+
+    def test_the_eye_exam_names_the_ada_and_measure_117(self):
+        # No USPSTF statement exists for it, and no ICD-10 screening code:
+        # its order carries the diabetes code (rules version 2, 2026-12-03).
+        rule = s.RULES['diabetic_eye']
+        self.assertIn('ADA', rule.source)
+        self.assertIn('measure 117', rule.source)
+        self.assertTrue(rule.aafp)
+        self.assertEqual(rule.code, '')
+        self.assertEqual((rule.sex, rule.min_age, rule.max_age), (None, 18, None))
+        self.assertEqual(rule.intervals, {'eye_exam': 1, 'retinal_photo': 1})
+        self.assertEqual((rule.normal_years, rule.abnormal_years), (2, 1))
 
     def test_the_aafp_difference_on_colon_is_written_down(self):
         self.assertIn('DIFFERS', s.RULES['colon'].aafp)

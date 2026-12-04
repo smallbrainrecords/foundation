@@ -92,6 +92,15 @@ def match(text):
     if (has('aaa') or has('aortic ultrasound') or has('aorta ultrasound') or has('abdominal aorta')
             or has('abdominal aortic aneurysm')):
         return rules.AAA, 'aaa_ultrasound'
+
+    # Diabetic eye exam (2026-12-03). "Ophthalmology" alone is not one: on
+    # the owner's charts it is mostly a follow-up for something else.
+    if (has('retinal photo') or has('retinal photos') or has('retinal imaging') or has('fundus photo')
+            or has('fundus photos') or has('fundus photography')):
+        return rules.DIABETIC_EYE, 'retinal_photo'
+    if (has('eye exam') or has('eye examination') or has('retinal exam') or has('dilated eye')
+            or has('retinopathy screening') or has('diabetic eye')):
+        return rules.DIABETIC_EYE, 'eye_exam'
     return None
 
 

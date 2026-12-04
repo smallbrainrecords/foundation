@@ -70,9 +70,40 @@ def _block(definition, key):
 
 _FIRST = {'key': 'ctx.first_physical', 'equals': True}
 
+# "Where was it done?" (2026-12-03, SBR1 PLAN_OUTSIDE_STUDY_REPORTS_2026-12.md
+# step 3): asked after a screening test the patient reports, so the request
+# for its report goes to the right place. Only while CHECK_IN_ASK_WHERE is on
+# (`ctx.ask_where`; on unless set false). **The places were confirmed by the
+# owner on 2026-12-03 ("Places are right"); bump the form's version if they
+# change.** Each place is tied to a fax directory entry by
+# CHECK_IN_PLACE_RECIPIENTS; "Somewhere else" asks for the name, which staff
+# see on the Screenings row. A stool test is asked about too, in its own
+# words (owner, 2026-12-03: a FIT is often done at a local hospital, a
+# Cologuard comes through the mail), with "Cologuard, by mail" as a place.
+PLACES = ['Corewell Health', 'Trinity Health', 'Somewhere else', 'Not sure']
+THIS_OFFICE = 'Here, at this office'
+BY_MAIL = 'Cologuard, by mail'
+SOMEWHERE_ELSE = 'Somewhere else'
+_ASK_WHERE = {'key': 'ctx.ask_where', 'equals': True}
+
+
+def _where(key, label, after, here=False, by_mail=False):
+    options = ([THIS_OFFICE] if here else []) + list(PLACES)
+    if by_mail:
+        options.insert(options.index(SOMEWHERE_ELSE), BY_MAIL)
+    return [
+        {'key': key, 'type': 'choice', 'required': False, 'show_if': {'all': [_ASK_WHERE, after]},
+         'label': label, 'options': options},
+        {'key': key + '_other', 'type': 'text', 'required': False, 'max_length': 120,
+         'show_if': {'all': [_ASK_WHERE, after, {'key': key, 'equals': SOMEWHERE_ELSE}]},
+         'label': 'What is the name of the place?',
+         'help': "The office's, hospital's or doctor's name is enough."},
+    ]
+
 PHYSICAL = {
     'key': 'physical',
-    'version': 1,
+    # 2: the diabetic eye exam questions and "Where was it done?" (2026-12-03).
+    'version': 2,
     'title': 'Yearly physical',
     'minutes': 10,
     'layout': 'one_per_screen',
@@ -160,10 +191,17 @@ PHYSICAL = {
                  'label': 'When was that test?',
                  'options': ['In the past year', '1 to 3 years ago', '3 to 5 years ago', '5 to 10 years ago',
                              'More than 10 years ago']},
+                *_where('colon_where', 'Where was that test done?',
+                        {'key': 'colon_test', 'any_of': ['Colonoscopy', 'CT colonography', 'Not sure']}),
+                *_where('stool_where', 'Where did you get that stool test?',
+                        {'key': 'colon_test', 'equals': 'Stool test, such as FIT or Cologuard'}, by_mail=True),
                 {'key': 'mammogram_last', 'type': 'choice', 'required': False,
                  'show_if': {'all': [_FEMALE, ages(40, 74)]},
                  'label': 'When was your last mammogram?',
                  'options': ['In the past year', '1 to 2 years ago', 'More than 2 years ago', 'Never', 'Not sure']},
+                *_where('mammogram_where', 'Where was your last mammogram done?',
+                        {'key': 'mammogram_last',
+                         'any_of': ['In the past year', '1 to 2 years ago', 'More than 2 years ago']}),
                 {'key': 'hysterectomy', 'type': 'yesno', 'required': False,
                  'show_if': {'all': [_FEMALE, ages(21, 65)]},
                  'label': 'Have you had a hysterectomy that removed your cervix?'},
@@ -172,9 +210,16 @@ PHYSICAL = {
                  'label': 'When was your last Pap test or HPV test?',
                  'options': ['In the past 3 years', '3 to 5 years ago', 'More than 5 years ago', 'Never',
                              'Not sure']},
+                *_where('cervix_where', 'Where was your last Pap or HPV test done?',
+                        {'key': 'cervix_last',
+                         'any_of': ['In the past 3 years', '3 to 5 years ago', 'More than 5 years ago']},
+                        here=True),
                 {'key': 'lung_ct_past_year', 'type': 'yesno', 'required': False,
                  'show_if': {'all': [ages(50, 80), {'key': 'pack_years', 'at_least': 20}]},
                  'label': 'Have you had a low-dose CT scan of your lungs in the past year?'},
+                *_where('lung_where', 'Where was your lung CT scan done?',
+                        {'key': 'lung_ct_past_year', 'equals': True}),
+                _awv('eye_last'), _awv('eye_doctor'),
             ],
         },
         {

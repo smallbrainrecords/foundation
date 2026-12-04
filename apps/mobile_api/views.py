@@ -7292,6 +7292,9 @@ def _fax_recipient_json(recipient):
         'note': recipient.note,
         'is_active': recipient.is_active,
         'delivered_count': recipient.delivered_count,
+        # Where this place's records requests go (2026-12-03): null = not
+        # known, its own id = this number, another id = that entry.
+        'records_recipient_id': recipient.records_recipient_id,
     }
 
 
@@ -7409,11 +7412,14 @@ def mobile_fax_recipients(request):
 @csrf_exempt
 @login_required
 def mobile_fax_recipient(request, recipient_id):
-    """PATCH {name?, note?, fax_number?+fax_number_confirm} -> the entry.
+    """PATCH {name?, note?, fax_number?+fax_number_confirm,
+    records_recipient_id?} -> the entry.
     DELETE -> retires it (kept so old transmissions still name it).
 
     A changed number starts the entry's delivered count again: the count
     says "this number has been proven", and a new number has not been.
+    `records_recipient_id` says where this place's records requests go
+    (2026-12-03): its own id, another active entry's, or null for not known.
     """
     if not _fax_caller_is_staff(request.user):
         return JsonResponse({'error': 'Not found'}, status=404)
@@ -7435,9 +7441,24 @@ def mobile_fax_recipient(request, recipient_id):
     if request.method != 'PATCH':
         return JsonResponse({'error': 'PATCH or DELETE required'}, status=405)
 
-    fields, error = _read_recipient_fields(_parse_body(request), existing=recipient)
+    body = _parse_body(request)
+    fields, error = _read_recipient_fields(body, existing=recipient)
     if error:
         return JsonResponse({'error': error}, status=400)
+    if 'records_recipient_id' in body:
+        desk_id = body.get('records_recipient_id')
+        if desk_id is None:
+            fields['records_recipient'] = None
+        else:
+            desk = None
+            if not isinstance(desk_id, bool):
+                try:
+                    desk = FaxRecipient.objects.filter(id=int(desk_id), is_active=True).first()
+                except (TypeError, ValueError):
+                    desk = None
+            if desk is None:
+                return JsonResponse({'error': 'records_recipient_not_found'}, status=400)
+            fields['records_recipient'] = desk
     new_number = fields.get('fax_number', recipient.fax_number)
     if new_number != recipient.fax_number:
         clash = FaxRecipient.objects.filter(fax_number=new_number).exclude(id=recipient.id).first()
@@ -7920,6 +7941,11 @@ def _settle_fax(row_id, reading):
             # went, and a failure goes back to the sender in Office.
             from . import chart_fax
             chart_fax.settle_chart_fax(row, state, activity)
+        if row.patient_id and (row.todo_ids or '[]') == '[]' and not row.document_id:
+            # A request for an outside report (2026-12-03): the request
+            # says when its fax failed.
+            from emr import records_requests
+            records_requests.transmission_settled(row, state)
         for todo in todos:
             add_todo_activity(todo, row.sender, activity)
             if state == 'failed' and row.sender_id:

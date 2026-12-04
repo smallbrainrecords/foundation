@@ -52,6 +52,12 @@ TITLE_VECTORS = [
     ('AAA ultrasound', 'aaa', 'aaa_ultrasound'),
     ('Abdominal aortic aneurysm screening due', 'aaa', 'aaa_ultrasound'),
     ('Thoracic aortic aneurysm CT', None, None),
+    ('Diabetic eye exam', 'diabetic_eye', 'eye_exam'),
+    ('annual eye exam', 'diabetic_eye', 'eye_exam'),
+    ('Diabetic eye exam due', 'diabetic_eye', 'eye_exam'),
+    ('Retinal photos', 'diabetic_eye', 'retinal_photo'),
+    ('f/u w ophthalmology', None, None),
+    ('eye excision', None, None),
     ('CMP', None, None),
     ('', None, None),
 ]
@@ -66,7 +72,7 @@ class OrderTitleTests(SimpleTestCase):
                 self.assertEqual(found, (screening, test_type) if screening else None)
 
     def test_each_job_title_reads_back_as_its_screening(self):
-        for key in rules.SCREENINGS:
+        for key in rules.RULES:
             self.assertEqual(screening_orders.screening_for(screening_orders.todo_title(key)), key)
         self.assertEqual(screening_orders.todo_title('breast'), 'Breast cancer screening due')
 

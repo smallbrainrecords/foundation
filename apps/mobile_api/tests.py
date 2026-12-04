@@ -11833,8 +11833,10 @@ class CheckInPhysicalFormTests(TestCase):
                     self.assertEqual({k: v for k, v in field.items() if k not in display_only},
                                      {k: v for k, v in other[key].items() if k not in display_only}, key)
         new = set(physical) - set(awv) - set(gad7)
+        where = {k + suffix for k in ('colon_where', 'stool_where', 'mammogram_where', 'cervix_where', 'lung_where')
+                 for suffix in ('', '_other')}
         self.assertEqual(new, {'colon_screened', 'colon_test', 'colon_when', 'mammogram_last', 'hysterectomy',
-                               'cervix_last', 'lung_ct_past_year'})
+                               'cervix_last', 'lung_ct_past_year'} | where)
         self.assertEqual(shared, len(physical) - len(new))
         for key in ['gad7_%d' % i for i in range(1, 8)]:
             self.assertEqual(physical[key]['label'], gad7[key]['label'])
@@ -12066,6 +12068,45 @@ class CheckInPhysicalTests(_HandOffBase):
         self.assertFalse(opened['context']['first_physical'])
         self.assertEqual(self._submit(nxt, answers=answers, client_uuid='sub-2').status_code, 200)
         self.assertNotIn('past_history', json.loads(CheckInSession.objects.get(pk=nxt).answers))
+
+    def test_eye_and_place_questions_follow_the_chart_and_the_switches(self):
+        # SBR1 PLAN_OUTSIDE_STUDY_REPORTS_2026-12.md step 3.
+        self._set_patient(dob=self._years_ago(52), sex='female')
+        answers = {'partnership': True, 'phq9_1': 'Not at all', 'phq9_2': 'Not at all',
+                   'gad7_1': 'Not at all', 'gad7_2': 'Not at all',
+                   'colon_screened': True, 'colon_test': 'Stool test, such as FIT or Cologuard',
+                   'colon_when': 'In the past year', 'stool_where': 'Cologuard, by mail',
+                   'mammogram_last': '1 to 2 years ago', 'mammogram_where': 'Somewhere else',
+                   'mammogram_where_other': '  Lakeshore   Imaging ',
+                   'eye_last': 'In the past year', 'eye_doctor': 'Dr. Example Eye Care'}
+        dob = self._years_ago(52).isoformat()
+        # Off, and no diabetes: neither is asked, and stray answers are dropped.
+        sid = self._sent_ids(['physical'], client_uuid='w-1')[0]
+        context = self._verify(sid, dob=dob).json()['session']['context']
+        self.assertEqual((context['diabetes'], context['ask_where']), (False, False))
+        with override_settings(SCREENING_ENABLED=True):
+            self.assertEqual(self._submit(sid, answers=answers, client_uuid='ws-1').status_code, 200)
+        kept = json.loads(CheckInSession.objects.get(pk=sid).answers)
+        self.assertNotIn('eye_last', kept)
+        self.assertNotIn('mammogram_where', kept)
+        self.assertEqual(ScreeningEvent.objects.get(patient=self.patient, screening='breast').reported_place, '')
+        ScreeningEvent.objects.all().delete()
+        # On, with a diabetes problem on the chart: both are asked and kept.
+        Problem.objects.create(patient=self.patient, problem_name='Diabetes mellitus type 2', icd10_code='E11.9',
+                               concept_id='44054006', is_active=True)
+        with override_settings(SCREENING_ENABLED=True, SCREENING_DIABETIC_EYE_ENABLED=True,
+                               CHECK_IN_ASK_WHERE=True):
+            sid = self._sent_ids(['physical'], client_uuid='w-2')[0]
+            context = self._verify(sid, dob=dob).json()['session']['context']
+            self.assertEqual((context['diabetes'], context['ask_where']), (True, True))
+            self.assertEqual(self._submit(sid, answers=answers, client_uuid='ws-2').status_code, 200)
+        breast = ScreeningEvent.objects.get(patient=self.patient, screening='breast')
+        self.assertEqual(breast.reported_place, 'Lakeshore Imaging')
+        stool = ScreeningEvent.objects.get(patient=self.patient, screening='colon')
+        self.assertEqual((stool.test_type, stool.reported_place), ('stool_test', 'Cologuard, by mail'))
+        eye = ScreeningEvent.objects.get(patient=self.patient, screening='diabetic_eye')
+        self.assertEqual((eye.test_type, eye.reported_place, eye.source),
+                         ('eye_exam', 'Dr. Example Eye Care', 'patient'))
 
     def test_submitting_files_the_form_and_writes_coded_results(self):
         self._set_patient(dob=self._years_ago(58), sex='female')
@@ -14064,6 +14105,7 @@ class CommandStampSweepTests(TestCase):
     STAMPS_THROUGH = {
         'apply_usual_vital_pins': 'apply_usual_vitals writes an activity row, which stamps',
         'make_screening_todos': 'each todo it makes gets an activity row (add_todo_activity), which stamps',
+        'send_records_requests': 'the only chart write is a follow-up todo, whose activity rows (add_todo_activity) stamp',
     }
 
     NO_CHART_WRITES = {
@@ -14330,7 +14372,7 @@ class MobileScreeningRouteTests(TestCase):
 
     def test_the_list_has_the_six_screenings_worked_out_today(self):
         response = self.send(self.secretary, 'GET', self.url('screenings')).json()
-        self.assertEqual(response['rule_version'], 1)
+        self.assertEqual(response['rule_version'], 2)
         self.assertEqual([r['screening'] for r in response['screenings']],
                          ['colon', 'breast', 'cervix', 'lung', 'bone_density', 'aaa'])
         rows = {r['screening']: r for r in response['screenings']}

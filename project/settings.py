@@ -114,6 +114,36 @@ SCREENING_ENABLED = env.bool('SCREENING_ENABLED', default=False)
 # on the job alike.
 SCREENING_LAUNCHED_ON = env.str('SCREENING_LAUNCHED_ON', default='')
 
+# Requests for outside study reports by fax (emr.records_requests; SBR1
+# PLAN_OUTSIDE_STUDY_REPORTS_2026-12.md, 2026-12-03). OFF unless set: the
+# screening list carries no records section, "Request report" answers 503
+# `records_requests_disabled`, and `send_records_requests --apply` refuses.
+# Needs SCREENING_ENABLED too. Set it on the service and on the job alike.
+# The diabetic eye exam (rules version 2, 2026-12-03): listed for patients
+# with diabetes, written to and acted on only while this is on (and
+# SCREENING_ENABLED). Its todos count "newly due" from its own launch day;
+# unset, the nightly job makes none. Set both on the service and the job.
+SCREENING_DIABETIC_EYE_ENABLED = env.bool('SCREENING_DIABETIC_EYE_ENABLED', default=False)
+SCREENING_DIABETIC_EYE_LAUNCHED_ON = env('SCREENING_DIABETIC_EYE_LAUNCHED_ON', default='')
+
+RECORDS_REQUESTS_ENABLED = env.bool('RECORDS_REQUESTS_ENABLED', default=False)
+
+# The practice's one fax number (owner, 2026-12-03: "we only have the one fax
+# number", "231 425 4401 is our fax number"): where a records request asks
+# the report to be sent. It is the main incoming fax line, routed to the
+# RingCentral extension the inbound-fax import reads, so an answer lands in
+# the unassigned pool. Ten digits; blank refuses requests (`no_reply_fax`).
+PRACTICE_FAX_NUMBER = env('PRACTICE_FAX_NUMBER', default='2314254401')
+# "Where was it done?" on the Yearly physical (plan step 3). The places
+# (`emr.check_in_physical.PLACES`) were confirmed by the owner 2026-12-03, so
+# it is on by default; `CHECK_IN_ASK_WHERE=false` on the service turns it off.
+# It also needs the screening module on (`SCREENING_ENABLED`).
+CHECK_IN_ASK_WHERE = env.bool('CHECK_IN_ASK_WHERE', default=True)
+# Which fax directory entry each of those places is: "Corewell Health:12;Trinity Health:40"
+# (semicolons, so gcloud's comma splitting leaves it whole). A place with no
+# entry here is shown to staff, who pick where to ask.
+CHECK_IN_PLACE_RECIPIENTS = env('CHECK_IN_PLACE_RECIPIENTS', default='')
+
 # Per-patient access check on the mobile chart endpoint (mobile_patient_full).
 # ON since 2026-11-22, after a month report-only with nobody it would have
 # refused. PATIENT_FULL_ACCESS_ENFORCED=false on the service is the emergency

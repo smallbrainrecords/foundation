@@ -45,6 +45,11 @@ Load-bearing rules:
     without one gets no todo, and is counted.
   * A cap per run (`DEFAULT_MAX`): the rest wait for the next night, oldest
     due date first, and are counted.
+  * **The diabetic eye exam** (2026-12-03, rules version 2) goes on the
+    chart's diabetes problem instead of Fit and well (its order then carries
+    the diabetes code a referral needs), and counts "newly due" from its own
+    day, `SCREENING_DIABETIC_EYE_LAUNCHED_ON` (unset: the job makes none).
+    A chart with no active diabetes problem has no eye exam at all.
 """
 import datetime
 import json
@@ -57,7 +62,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from . import screening as rules
-from . import screening_check_in, screening_orders
+from . import screening_check_in, screening_diabetes, screening_orders
 
 LOGGER = logging.getLogger('smallbrain.screening')
 
@@ -76,15 +81,31 @@ LEGACY = 'legacy'                            # the old colon module's todo
 ACTS = (rules.DUE, rules.COMING_DUE)
 
 
-def launched_on():
-    """`SCREENING_LAUNCHED_ON` as a date, or None (unset or not a date)."""
-    raw = (getattr(settings, 'SCREENING_LAUNCHED_ON', '') or '').strip()
+def _setting_date(name):
+    raw = (getattr(settings, name, '') or '').strip()
     if not raw:
         return None
     try:
         return datetime.date.fromisoformat(raw)
     except ValueError:
         return None
+
+
+def launched_on():
+    """`SCREENING_LAUNCHED_ON` as a date, or None (unset or not a date)."""
+    return _setting_date('SCREENING_LAUNCHED_ON')
+
+
+def eye_launched_on():
+    """`SCREENING_DIABETIC_EYE_LAUNCHED_ON` as a date, or None: the day the
+    eye exam's todos count "newly due" from (decision 24, for this rule)."""
+    return _setting_date('SCREENING_DIABETIC_EYE_LAUNCHED_ON')
+
+
+def launch_for(key, launched):
+    """The launch day one screening's todos count from: the module's (or a
+    dry run's `--launch`) for the six, the eye exam's own for it."""
+    return eye_launched_on() if key == rules.DIABETIC_EYE else launched
 
 
 def _civil_dob(value):
@@ -184,10 +205,19 @@ class Chart:
     smoking: rules.Smoking
     plans: dict = field(default_factory=dict)      # screening -> ScreeningPlan
     events: dict = field(default_factory=dict)     # screening -> [ScreeningEvent]
+    diabetes: list = field(default_factory=list)   # [screening_diabetes.DiabetesProblem], host first
 
     def status(self, key, today):
         return rules.status(key, today, birth_date=self.birth_date, sex=self.sex, smoking=self.smoking,
-                            plan=self.plans.get(key), events=self.events.get(key, ()))
+                            plan=self.plans.get(key), events=self.events.get(key, ()),
+                            diabetes=screening_diabetes.since(self.diabetes))
+
+    def host_problem_id(self, key):
+        """The problem a screening's todo goes on: the diabetes problem for
+        the eye exam, Fit and well for the rest."""
+        if key == rules.DIABETIC_EYE:
+            return self.diabetes[0].problem_id if self.diabetes else None
+        return self.problem_id
 
 
 def load_charts(patient_ids=None):
@@ -217,6 +247,7 @@ def load_charts(patient_ids=None):
             physicians[patient_id].append(physician_id)
 
     smoking = screening_check_in.smoking_histories(ids)
+    diabetes = screening_diabetes.diabetes_problems(ids) if rules.diabetic_eye_enabled() else {}
     charts = {}
     for patient_id in ids:
         dob, sex = facts[patient_id]
@@ -225,7 +256,8 @@ def load_charts(patient_ids=None):
             patient_id=patient_id, birth_date=_civil_dob(dob), sex=sex or '',
             problem_id=problem[0] if problem else None,
             physician_ids=tuple(physicians.get(patient_id, ())),
-            smoking=smoking.get(patient_id) or rules.Smoking())
+            smoking=smoking.get(patient_id) or rules.Smoking(),
+            diabetes=diabetes.get(patient_id, []))
     for plan in ScreeningPlan.objects.filter(patient_id__in=ids):
         charts[plan.patient_id].plans[plan.screening] = plan
     for event in (ScreeningEvent.objects.filter(patient_id__in=ids)
@@ -311,16 +343,19 @@ def review(today, launched, patient_ids=None, charts=None, orders=None, made=Non
     result = Review(today=today, launched=launched, patients=len(charts))
     for patient_id, chart in charts.items():
         chart_orders = orders.get(patient_id, {})
-        for key in rules.SCREENINGS:
+        for key in rules.enabled_screenings():
             verdict = chart.status(key, today)
-            outcome, cycle = decide(verdict, chart.plans.get(key), today=today, launched=launched,
+            if verdict.status == rules.DOES_NOT_APPLY and key == rules.DIABETIC_EYE:
+                continue
+            host = chart.host_problem_id(key)
+            outcome, cycle = decide(verdict, chart.plans.get(key), today=today, launched=launch_for(key, launched),
                                     orders=chart_orders.get(key, ()), made=made, patient_id=patient_id,
-                                    has_problem=chart.problem_id is not None)
+                                    has_problem=host is not None)
             result.counts[outcome] += 1
             if outcome == MAKE:
                 result.candidates.append(Candidate(
                     patient_id=patient_id, screening=key, due_on=verdict.due_on, cycle=cycle,
-                    problem_id=chart.problem_id, physician_ids=chart.physician_ids, status=verdict.status))
+                    problem_id=host, physician_ids=chart.physician_ids, status=verdict.status))
             elif outcome == BEFORE_LAUNCH and verdict.status == rules.DUE:
                 result.backlog.append((patient_id, key, verdict.due_on, chart.physician_ids))
     result.candidates.sort(key=lambda c: (c.due_on, c.patient_id, c.screening))
@@ -424,7 +459,7 @@ def forecast(today, launched, days, patient_ids=None):
     # can lapse, need a day-by-day look.
     watch = []
     for patient_id, chart in charts.items():
-        for key in rules.SCREENINGS:
+        for key in rules.enabled_screenings():
             verdict = chart.status(key, today)
             if verdict.status == rules.ORDERED or (
                     verdict.due_on is not None
@@ -438,9 +473,10 @@ def forecast(today, launched, days, patient_ids=None):
         for patient_id, key in watch:
             chart = charts[patient_id]
             verdict = chart.status(key, day)
-            outcome, cycle = decide(verdict, chart.plans.get(key), today=day, launched=launched,
+            outcome, cycle = decide(verdict, chart.plans.get(key), today=day, launched=launch_for(key, launched),
                                     orders=[_BLOCK] if (patient_id, key) in blocked else (),
-                                    made=made, patient_id=patient_id, has_problem=chart.problem_id is not None)
+                                    made=made, patient_id=patient_id,
+                                    has_problem=chart.host_problem_id(key) is not None)
             if outcome == MAKE:
                 counts[key] += 1
                 made.add((patient_id, key, cycle))

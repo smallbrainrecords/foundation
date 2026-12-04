@@ -130,6 +130,25 @@ def ages(low, high):
     return {'all': [{'key': 'ctx.age', 'at_least': low}, {'not': {'key': 'ctx.age', 'at_least': high + 1}}]}
 
 
+# The diabetic eye exam (2026-12-03, SBR1 PLAN_OUTSIDE_STUDY_REPORTS_2026-12.md):
+# asked only of a patient with an active diabetes problem, while the eye
+# exam is switched on (`ctx.diabetes`, set at the send). The answer becomes a
+# patient-reported eye exam (`emr.screening_check_in`), and the eye doctor's
+# name tells staff where to ask for the report. On this form and the Yearly
+# physical, under the same keys.
+_DIABETES = {'key': 'ctx.diabetes', 'equals': True}
+EYE_LAST_OPTIONS = ['In the past year', '1 to 2 years ago', 'More than 2 years ago', 'Never', 'Not sure']
+EYE_EXAM = [
+    {'key': 'eye_last', 'type': 'choice', 'required': False, 'show_if': _DIABETES,
+     'label': 'When was your last eye exam with drops in your eyes, or photos of the back of your eyes?',
+     'options': list(EYE_LAST_OPTIONS)},
+    {'key': 'eye_doctor', 'type': 'text', 'required': False, 'max_length': 120,
+     'show_if': {'all': [_DIABETES, {'key': 'eye_last', 'any_of': EYE_LAST_OPTIONS[:3]}]},
+     'label': 'Who is your eye doctor?',
+     'help': "The doctor's name or the office's name is enough."},
+]
+
+
 PHOTO_MIDWAY = {
     'required': False,
     'prompt': 'We keep a photo in your chart so everyone here knows you.',
@@ -153,7 +172,8 @@ SMOKING_HISTORY = [
 
 AWV = {
     'key': 'awv',
-    'version': 1,
+    # 2: the diabetic eye exam questions (2026-12-03).
+    'version': 2,
     'title': 'Medicare wellness',
     'minutes': 15,
     'layout': 'one_per_screen',
@@ -444,6 +464,11 @@ AWV = {
                  'flag_if': {'equals': False}, 'flag_label': 'Guns not stored locked'},
                 _annual('want_help'),
             ],
+        },
+        {
+            'title': 'Your eyes',
+            'show_if': _DIABETES,
+            'fields': [copy.deepcopy(f) for f in EYE_EXAM],
         },
         {
             'title': 'Planning ahead',

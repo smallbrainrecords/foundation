@@ -33,6 +33,16 @@ the session), so recording a form twice, by the submit and later by
 older or newer test is already on file: the due date is the latest any test
 covers, so an extra patient answer can only add cover it really gives.
 
+The diabetic eye exam (2026-12-03): "When was your last eye exam with drops
+in your eyes, or photos of the back of your eyes?" is a patient-reported eye
+exam, read like the other time ranges; "Who is your eye doctor?" is where it
+was done.
+
+Where a test was done (2026-12-03, `<key>_where` and `<key>_where_other` on
+the Yearly physical) is kept on the event as the patient said it
+(`reported_place`): the place chosen, the typed name for "Somewhere else",
+nothing for "Not sure". `emr.records_requests.lookup` asks there first.
+
 The smoking answers are not events: `smoking_history()` reads them from the
 newest forms whenever lung or aortic aneurysm screening is worked out.
 """
@@ -63,9 +73,20 @@ LUNG_CT = 'lung_ct_past_year'       # yesno: a low-dose CT in the past year
 TOBACCO = 'tobacco'                 # choice (the AWV's existing question)
 PACK_YEARS = 'pack_years'           # number
 QUIT_YEAR = 'quit_year'             # number: the year they quit
+EYE_LAST = 'eye_last'               # choice: a time range, or never / not sure
+EYE_DOCTOR = 'eye_doctor'           # text: the eye doctor or office
+# "Where was it done?": a choice, and the typed name for "Somewhere else".
+# Colon has two: one after a colonoscopy or CT colonography, one after a stool
+# test (which adds "Cologuard, by mail"); a form shows at most one.
+WHERE = {
+    rules.COLON: ('colon_where', 'stool_where'),
+    rules.BREAST: ('mammogram_where',),
+    rules.CERVIX: ('cervix_where',),
+    rules.LUNG: ('lung_where',),
+}
 
 KEYS = (COLON_SCREENED, COLON_TEST, COLON_WHEN, MAMMOGRAM_LAST, CERVIX_LAST, HYSTERECTOMY, LUNG_CT,
-        TOBACCO, PACK_YEARS, QUIT_YEAR)
+        TOBACCO, PACK_YEARS, QUIT_YEAR, EYE_LAST, EYE_DOCTOR) + tuple(k for keys in WHERE.values() for k in keys)
 
 NEVER = 'never'
 UNSURE = 'unsure'
@@ -144,10 +165,29 @@ def smoking_from_answers(answers):
                          int(quit_year) if quit_year is not None else None)
 
 
+def _typed(value, limit=120):
+    return ' '.join(value.split())[:limit] if isinstance(value, str) else ''
+
+
+def place_from_answers(answers, screening):
+    """Where the patient said this screening's test was done, as they said
+    it, or ''. Pure."""
+    if screening == rules.DIABETIC_EYE:
+        return _typed(answers.get(EYE_DOCTOR))
+    key = next((k for k in WHERE.get(screening, ()) if _typed(answers.get(k))), None)
+    choice = _typed(answers.get(key)) if key else ''
+    words = choice.lower()
+    if not choice or 'not sure' in words or 'unsure' in words:
+        return ''
+    if 'somewhere else' in words or words.startswith('other'):
+        return _typed(answers.get(key + '_other'))
+    return choice
+
+
 def history_from_answers(answers, answered_on, form_title='check-in'):
     """-> (events, notes, unread). Events: [{screening, test_type,
-    performed_on, reported_range, key}]; notes: [{screening, text, key}];
-    unread: answer keys whose words could not be read. Pure."""
+    performed_on, reported_range, place, key}]; notes: [{screening, text,
+    key}]; unread: answer keys whose words could not be read. Pure."""
     events, notes, unread = [], [], []
 
     def dated(screening, test_type, key, text):
@@ -155,7 +195,8 @@ def history_from_answers(answers, answered_on, form_title='check-in'):
         if isinstance(years, int):
             events.append({'screening': screening, 'test_type': test_type, 'key': key,
                            'performed_on': rules.add_years(answered_on, -years),
-                           'reported_range': text.strip()[:60]})
+                           'reported_range': text.strip()[:60],
+                           'place': place_from_answers(answers, screening)})
         elif years is None and text:
             unread.append(key)
 
@@ -167,13 +208,34 @@ def history_from_answers(answers, answered_on, form_title='check-in'):
         dated(rules.CERVIX, '', CERVIX_LAST, answers.get(CERVIX_LAST))
     if answers.get(LUNG_CT) is True:
         events.append({'screening': rules.LUNG, 'test_type': 'ldct', 'key': LUNG_CT,
-                       'performed_on': rules.add_years(answered_on, -1), 'reported_range': 'in the past year'})
+                       'performed_on': rules.add_years(answered_on, -1), 'reported_range': 'in the past year',
+                       'place': place_from_answers(answers, rules.LUNG)})
+    if answers.get(EYE_LAST):
+        dated(rules.DIABETIC_EYE, 'eye_exam', EYE_LAST, answers.get(EYE_LAST))
     if answers.get(HYSTERECTOMY) is True:
         notes.append({'screening': rules.CERVIX, 'key': HYSTERECTOMY,
                       'text': 'The patient reports a hysterectomy that removed the cervix (%s form, %s). '
                               'A physician or mid-level marks cervical screening not appropriate once '
                               'it is confirmed.' % (form_title, rules.fmt(answered_on))})
     return events, notes, unread
+
+
+def asks_about_eyes(patient_id):
+    """Whether a form sent now asks the eye questions (`ctx.diabetes`): the
+    eye exam is in use and the chart has an active diabetes problem."""
+    from emr.screening_diabetes import diabetes_problems
+
+    if not rules.is_in_use(rules.DIABETIC_EYE):
+        return False
+    return bool(diabetes_problems([patient_id]).get(int(patient_id)))
+
+
+def asks_where():
+    """Whether a form sent now asks where each reported test was done
+    (`ctx.ask_where`)."""
+    from django.conf import settings
+
+    return bool(getattr(settings, 'CHECK_IN_ASK_WHERE', False)) and rules.enabled()
 
 
 def _key(kind, session_id, part):
@@ -219,7 +281,7 @@ def record(session, answers=None, submitted_at=None, *, force=False, dry_run=Fal
                 ScreeningEvent.objects.create(
                     patient_id=session.patient_id, screening=spec['screening'], test_type=spec['test_type'],
                     performed_on=spec['performed_on'], reported_range=spec['reported_range'],
-                    result=rules.NOT_STATED, source='patient', check_in_session=session,
+                    reported_place=spec.get('place', ''), result=rules.NOT_STATED, source='patient', check_in_session=session,
                     entered_at=submitted_at, client_uuid=key)
         except IntegrityError:
             counts['events'] -= 1

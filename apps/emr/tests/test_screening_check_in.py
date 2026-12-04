@@ -124,6 +124,73 @@ class HistoryFromAnswersTests(SimpleTestCase):
         self.assertEqual(rules.interval_for('colon', events[0]['test_type']), 1)
 
 
+class PlaceAndEyeTests(SimpleTestCase):
+    """Where a test was done and the diabetic eye exam (SBR1
+    PLAN_OUTSIDE_STUDY_REPORTS_2026-12.md step 3)."""
+
+    def test_the_eye_answers_read_as_their_older_end(self):
+        from emr.check_in_awv import EYE_LAST_OPTIONS
+        self.assertEqual([mapping.time_ago(o) for o in EYE_LAST_OPTIONS],
+                         [1, 2, 2, mapping.NEVER, mapping.UNSURE])
+        events, _, unread = mapping.history_from_answers(
+            {mapping.EYE_LAST: '1 to 2 years ago', mapping.EYE_DOCTOR: ' Dr. Example\nEye Care '}, ON)
+        self.assertEqual(unread, [])
+        self.assertEqual([(e['screening'], e['test_type'], e['performed_on'], e['place']) for e in events],
+                         [('diabetic_eye', 'eye_exam', datetime.date(2024, 11, 30), 'Dr. Example Eye Care')])
+        self.assertEqual(mapping.history_from_answers({mapping.EYE_LAST: 'Never'}, ON)[0], [])
+
+    def test_the_place_as_the_patient_said_it(self):
+        def place(screening, **answers):
+            return mapping.place_from_answers(answers, screening)
+        self.assertEqual(place('breast', mammogram_where='Corewell Health'), 'Corewell Health')
+        self.assertEqual(place('breast', mammogram_where='Somewhere else', mammogram_where_other='Lakeshore'),
+                         'Lakeshore')
+        self.assertEqual(place('breast', mammogram_where='Somewhere else'), '')
+        self.assertEqual(place('colon', colon_where='Not sure', colon_where_other='ignored'), '')
+        self.assertEqual(place('cervix', cervix_where='Here, at this office'), 'Here, at this office')
+        self.assertEqual(place('lung', lung_where='Trinity Health'), 'Trinity Health')
+        self.assertEqual(place('lung'), '')
+        # A stool test has its own question, with Cologuard by mail.
+        self.assertEqual(place('colon', stool_where='Cologuard, by mail'), 'Cologuard, by mail')
+        self.assertEqual(place('colon', stool_where='Somewhere else', stool_where_other='County lab'), 'County lab')
+        self.assertEqual(place('colon', stool_where='Trinity Health'), 'Trinity Health')
+        self.assertEqual(place('diabetic_eye', eye_doctor='x' * 200), 'x' * 120)
+
+    def test_every_place_option_on_the_form_reads(self):
+        from emr.check_in_forms import fields
+        from emr.check_in_physical import PHYSICAL
+        by_key = {f['key']: f for f in fields(PHYSICAL)}
+        keys = [(screening, key) for screening, keys in mapping.WHERE.items() for key in keys]
+        self.assertEqual(len(keys), 5)
+        self.assertIn('Cologuard, by mail', by_key['stool_where']['options'])
+        self.assertLessEqual(len(by_key['stool_where']['options']), 5)
+        for screening, key in keys:
+            self.assertIn(key, by_key)
+            self.assertIn(key + '_other', by_key)
+            for option in by_key[key]['options']:
+                said = mapping.place_from_answers({key: option, key + '_other': 'Typed'}, screening)
+                if option == 'Not sure':
+                    self.assertEqual(said, '')
+                elif option == 'Somewhere else':
+                    self.assertEqual(said, 'Typed')
+                else:
+                    self.assertEqual(said, option)
+
+    def test_where_is_asked_by_default_while_the_module_is_on(self):
+        with override_settings(SCREENING_ENABLED=True):
+            self.assertTrue(mapping.asks_where())
+            with override_settings(CHECK_IN_ASK_WHERE=False):
+                self.assertFalse(mapping.asks_where())
+        with override_settings(SCREENING_ENABLED=False):
+            self.assertFalse(mapping.asks_where())
+
+    def test_events_carry_their_place(self):
+        events, _, _ = mapping.history_from_answers(dict(ANSWERS, colon_where='Trinity Health',
+                                                         lung_where='Corewell Health'), ON)
+        places = {e['screening']: e['place'] for e in events}
+        self.assertEqual(places, {'colon': 'Trinity Health', 'breast': '', 'cervix': '', 'lung': 'Corewell Health'})
+
+
 class RecordTests(TestCase):
 
     def setUp(self):
@@ -146,8 +213,8 @@ class RecordTests(TestCase):
         self.assertEqual(set(events.values_list('check_in_session_id', flat=True)), {session.id})
         self.assertEqual(set(events.values_list('result', flat=True)), {'not_stated'})
         colon = events.get(screening='colon')
-        self.assertEqual((colon.test_type, colon.performed_on, colon.reported_range),
-                         ('stool_test', datetime.date(2023, 11, 30), '1–3 years ago'))
+        self.assertEqual((colon.test_type, colon.performed_on, colon.reported_range, colon.reported_place),
+                         ('stool_test', datetime.date(2023, 11, 30), '1–3 years ago', ''))
         note = ScreeningNote.objects.get(patient=self.patient)
         self.assertEqual((note.screening, note.source, note.author_id), ('cervix', 'patient', None))
         again = mapping.record(session)

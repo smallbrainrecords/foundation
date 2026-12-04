@@ -24,7 +24,7 @@ from emr.models import (
     MyStoryTextComponentEntry, Observation, ObservationComponent,
     ObservationPinToProblem, ObservationValue, PatientController, PatientImage,
     PatientMutationStamp, PhysicianTeam, Problem, ProblemActivity, ProblemLabel,
-    ProblemNote, ProblemRelationship, ScreeningEvent, ScreeningNote, ScreeningPlan,
+    ProblemNote, ProblemRelationship, ScreeningEvent, ScreeningNote, ScreeningPlan, ScreeningRecordsRequest,
     TaggedToDoOrder, ToDo, ToDoComment, TodoActivity, TodoProblem, UserProfile,
 )
 from apps.mobile_api import urls as api_urls
@@ -64,9 +64,10 @@ def body_of(response):
     return response.content
 
 
-# The screening routes answer only with the module switched on; the sweeps
-# must reach their real code, not the "switched off" refusal.
-@override_settings(SCREENING_ENABLED=True)
+# The screening routes (and the records requests on them) answer only with
+# the module switched on; the sweeps must reach their real code, not the
+# "switched off" refusal.
+@override_settings(SCREENING_ENABLED=True, RECORDS_REQUESTS_ENABLED=True)
 class Clinic(TestCase):
     """A physician with a patient and a team; the people who are none of those."""
 
@@ -160,6 +161,13 @@ class Clinic(TestCase):
         c['screening_note'] = ScreeningNote.objects.create(
             patient=patient, screening='colon', text=mark + ' screening note', author=by,
             client_uuid=uuid.uuid4())
+        c['patient_said'] = ScreeningEvent.objects.create(
+            patient=patient, screening='breast', test_type='mammogram', performed_on='2025-06-01',
+            source='patient', note=mark + ' patient said', client_uuid=uuid.uuid4())
+        c['records_request'] = ScreeningRecordsRequest.objects.create(
+            patient=patient, screening='breast', event=c['patient_said'], test_type='mammogram',
+            recipient_name=mark + ' records desk', fax_number='15865550123', status='sent',
+            sent_count=1, physician=by, client_uuid=uuid.uuid4())
         return c
 
     def url_ids(self, patient, chart, story=False):
@@ -347,6 +355,9 @@ class ChartIsolationSweepTests(Clinic):
                  'id', 'screening', 'test_type', 'performed_on', 'result', 'note', 'document_id'),
             rows(ScreeningEvent.objects.filter(document_id=c['document'].id), 'id', 'patient_id'),
             rows(ScreeningNote.objects.filter(patient_id=pid), 'id', 'text'),
+            rows(ScreeningRecordsRequest.objects.filter(patient_id=pid),
+                 'id', 'status', 'recipient_id', 'fax_number', 'sent_count', 'closed_at'),
+            rows(ScreeningRecordsRequest.objects.filter(event_id=c['patient_said'].id), 'id', 'patient_id'),
             rows(PatientMutationStamp.objects.filter(patient_id=pid), 'last_mutation_at'),
         ]
 
@@ -380,6 +391,7 @@ class ChartIsolationSweepTests(Clinic):
             'result_detail': 'changed', 'declined': n % 2 == 0, 'declined_on': '2025-01-02',
             'not_appropriate': n % 2 == 0, 'reason': 'changed', 'next_due': '2030-01-02',
             'risk': 'normal', 'risk_factors': 'changed',
+            'event_id': c['patient_said'].id, 'request_id': c['records_request'].id,
         }
 
     def sweep(self, attacker):

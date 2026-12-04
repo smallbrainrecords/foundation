@@ -143,6 +143,12 @@ urlpatterns = [
     url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/ordered$', screening.mobile_screening_ordered),
     url(r'^patient/(?P<patient_id>\d+)/screening-event/(?P<event_id>\d+)/document$',
         screening.mobile_screening_event_document),
+    # Requests for outside study reports by fax (2026-12-03). Off unless
+    # RECORDS_REQUESTS_ENABLED. See apps/emr/records_requests.py.
+    url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/records-request$',
+        screening.mobile_screening_records_request),
+    url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/records-request/no-record$',
+        screening.mobile_screening_records_no_record),
     # Label catalog
     url(r'^labels/$', views.mobile_create_label),
     url(r'^labels/(?P<label_id>\d+)$', views.mobile_update_label),

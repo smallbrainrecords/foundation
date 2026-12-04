@@ -10,6 +10,8 @@ PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B).
     POST   patient/<pid>/screening/<s>/ordered             {ordered: true|false, ordered_on?}
     POST   patient/<pid>/screening-event/<id>/document     {document_id, performed_on?, result?, result_detail?}
     DELETE patient/<pid>/screening-event/<id>/document     unlinks the report
+    POST   patient/<pid>/screening/<s>/records-request     {recipient_id, event_id?, client_uuid?, remember_for_id?}
+    POST   patient/<pid>/screening/<s>/records-request/no-record   {request_id}
 
     * physicians and mid-levels only (owner decisions 8, 9 and 17; risk and its
       factors confirmed 2026-11-30).
@@ -39,6 +41,19 @@ Rules, each load-bearing:
     module's), each saying whether it `blocks` a new reminder. The app reads
     them for the ghost rows and for asking what happened when a screening
     todo is checked off (2026-12-02).
+  * **The diabetic eye exam** (rules version 2, 2026-12-03) is listed only
+    while `SCREENING_DIABETIC_EYE_ENABLED` is on and only for a chart with an
+    active diabetes problem (`emr.screening_diabetes`); `patient` names those
+    problems (`diabetes_problem_ids`, the one its todo goes on first), so the
+    app can show the same row on the diabetes problem's page. Switched off,
+    its routes answer 404 `unknown_screening`, as for any key not in use.
+  * Each screening carries a **records** section (2026-12-03,
+    `emr.records_requests`): whether the test that counts needs a report,
+    a chart document that may be it, where to ask, and the requests sent.
+    `records` is null while `RECORDS_REQUESTS_ENABLED` is off, and the two
+    request routes answer 503 `records_requests_disabled`. Linking a report
+    (a recorded result with a document, or a report linked to a test)
+    answers that screening's open requests.
 """
 import datetime
 import json
@@ -51,9 +66,11 @@ from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
+from emr import records_requests
 from emr import screening as rules
-from emr import screening_check_in, screening_todos
-from emr.models import Document, ScreeningEvent, ScreeningNote, ScreeningPlan, UserProfile
+from emr import screening_check_in, screening_diabetes, screening_todos
+from emr.models import (Document, FaxRecipient, ScreeningEvent, ScreeningNote, ScreeningPlan,
+                        ScreeningRecordsRequest, UserProfile)
 
 from . import views as api
 from .views import requires_patient_access, touches_patient_stamp
@@ -105,7 +122,7 @@ def _body(request):
 
 
 def _screening(key):
-    if key not in rules.RULES:
+    if not rules.is_in_use(key):
         raise _Refusal('unknown_screening', 404)
     return key
 
@@ -205,6 +222,7 @@ def event_json(event, patient_id):
         'test_name': rules.TEST_NAMES.get(event.test_type, 'test (type not stated)'),
         'performed_on': _iso(event.performed_on),
         'reported_range': event.reported_range,
+        'reported_place': event.reported_place,
         'result': event.result,
         'result_detail': event.result_detail,
         'note': event.note,
@@ -267,10 +285,16 @@ def rule_json(rule):
         'url': rule.url,
         'aafp': rule.aafp,
         'note': rule.note,
+        # This screening's words for a result ("no retinopathy" for normal),
+        # and the years a normal or abnormal test covers when that differs
+        # from the test's interval (2026-12-03); empty / null otherwise.
+        'result_words': dict(rule.result_words or {}),
+        'normal_years': rule.normal_years,
+        'abnormal_years': rule.abnormal_years,
     }
 
 
-def _screening_json(key, verdict, plan, events, notes, patient_id, today, orders=()):
+def _screening_json(key, verdict, plan, events, notes, patient_id, today, orders=(), records=None):
     rule = rules.RULES[key]
     due = verdict.due_on
     return {
@@ -289,6 +313,7 @@ def _screening_json(key, verdict, plan, events, notes, patient_id, today, orders
         'events': [event_json(e, patient_id) for e in events],
         'notes': [note_json(n) for n in notes],
         'open_todos': [order.as_json() for order in orders],
+        'records': records,
         'rule': rule_json(rule),
     }
 
@@ -299,7 +324,9 @@ def patient_screenings(patient_id, only=None, today=None):
     today = today or _today()
     birth_date, sex = _patient_facts(patient_id)
     smoking = screening_check_in.smoking_history(patient_id)
-    keys = [only] if only else list(rules.SCREENINGS)
+    keys = [only] if only else list(rules.enabled_screenings())
+    diabetes = (screening_diabetes.diabetes_problems([patient_id]).get(int(patient_id), [])
+                if rules.DIABETIC_EYE in keys else [])
     plans = {p.screening: p for p in ScreeningPlan.objects.filter(patient_id=patient_id, screening__in=keys)
              .select_related('risk_set_by', 'next_due_set_by', 'declined_by', 'not_appropriate_by', 'ordered_by')}
     events, notes = {k: [] for k in keys}, {k: [] for k in keys}
@@ -310,17 +337,32 @@ def patient_screenings(patient_id, only=None, today=None):
                  .select_related('author').order_by('-created_at', '-id')):
         notes[note.screening].append(note)
     orders = screening_todos.open_orders([patient_id], today).get(int(patient_id), {})
+    with_records = records_requests.enabled()
+    asked = {k: [] for k in keys}
+    if with_records:
+        for req in (ScreeningRecordsRequest.objects.filter(patient_id=patient_id, screening__in=keys)
+                    .select_related('transmission', 'requested_by', 'closed_by')
+                    .order_by('-created_at', '-id')):
+            asked[req.screening].append(req)
     rows = []
     for key in keys:
         verdict = rules.status(key, today, birth_date=birth_date, sex=sex, smoking=smoking,
-                               plan=plans.get(key), events=events[key])
+                               plan=plans.get(key), events=events[key],
+                               diabetes=screening_diabetes.since(diabetes))
+        if key == rules.DIABETIC_EYE and verdict.status == rules.DOES_NOT_APPLY and not only:
+            continue        # listed only for patients with diabetes
+        records = (records_requests.records_json(patient_id, key, verdict.covering, asked[key])
+                   if with_records else None)
         rows.append(_screening_json(key, verdict, plans.get(key), events[key], notes[key], patient_id, today,
-                                    orders=orders.get(key, ())))
+                                    orders=orders.get(key, ()), records=records))
     facts = {
         'age': rules.age_on(birth_date, today),
         'sex': sex,
         'smoking': {'status': smoking.status, 'pack_years': smoking.pack_years,
                     'quit_year': smoking.quit_year, 'from': smoking.source},
+        # The chart's active diabetes problems, the one an eye-exam todo goes
+        # on first; empty while the eye exam is switched off.
+        'diabetes_problem_ids': [p.problem_id for p in diabetes],
     }
     return rows, facts
 
@@ -347,6 +389,8 @@ def mobile_patient_screenings(request, patient_id):
     if not rules.enabled():
         return JsonResponse({'success': True, 'enabled': False, 'screenings': []})
     today = _today()
+    if records_requests.enabled():
+        records_requests.refresh_open_faxes(patient_id)
     rows, facts = patient_screenings(patient_id, today=today)
     launched = screening_todos.launched_on()
     return JsonResponse({'success': True, 'enabled': True, 'rule_version': rules.RULE_VERSION,
@@ -408,6 +452,8 @@ def mobile_screening_record(request, patient_id, screening):
         return _one(patient_id, key, already=True, event=event_json(existing, patient_id))
     _log('screening_event_recorded', request, patient_id=int(patient_id), screening=key,
          event_id=event.id, test_type=test_type, result=result, document_id=event.document_id)
+    if document is not None:
+        records_requests.answered(patient_id, key, document, request.user)
     return _one(patient_id, key, already=False, event=event_json(event, patient_id))
 
 
@@ -659,7 +705,166 @@ def mobile_screening_event_document(request, patient_id, event_id):
                 if field in changes:
                     setattr(event, field, changes[field])
         event.save()
+        if request.method == 'POST':
+            records_requests.answered(patient_id, event.screening, event.document, request.user)
     _log('screening_report_linked' if request.method == 'POST' else 'screening_report_unlinked', request,
          patient_id=int(patient_id), screening=event.screening, event_id=event.id,
          document_id=event.document_id)
     return _one(patient_id, event.screening, event=event_json(event, patient_id))
+
+
+# ---------------------------------------------------------------------------
+# Records requests (2026-12-03)
+# ---------------------------------------------------------------------------
+
+_PREFLIGHT_STATUS = {'no_physician': 409, 'no_reply_fax': 409, 'fax_not_configured': 503}
+
+
+def _records_gate(request):
+    refusal = _gate(request, ('POST',))
+    if refusal:
+        return refusal
+    if not records_requests.enabled():
+        return _refuse('records_requests_disabled', 503)
+    return None
+
+
+def _directory_entry(value, error):
+    if isinstance(value, bool):
+        raise _Refusal(error, 404)
+    try:
+        entry_id = int(value)
+    except (TypeError, ValueError):
+        raise _Refusal(error, 404)
+    entry = FaxRecipient.objects.filter(id=entry_id, is_active=True).first()
+    if entry is None:
+        raise _Refusal(error, 404)
+    return entry
+
+
+def _send_refused(error):
+    if error.code == 'fax_send_failed':
+        return _refuse('fax_send_failed', 502, detail=error.detail, busy=error.busy)
+    return _refuse(error.code, _PREFLIGHT_STATUS.get(error.code, 409), detail=error.detail)
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_screening_records_request(request, patient_id, screening):
+    """POST {recipient_id, event_id?, client_uuid?, remember_for_id?} -> fax
+    a request for the report of a test the chart holds no report for, to a
+    directory entry, now. `event_id` defaults to the test the screening's due
+    date comes from. `remember_for_id` records the entry as that place's
+    records desk (`FaxRecipient.records_recipient`), so the nightly job can
+    send there next time. A retry with the same `client_uuid` returns the
+    request, and sends again only one that could not go."""
+    refusal = _records_gate(request)
+    if refusal:
+        return refusal
+    try:
+        key = _screening(screening)
+        body = _body(request)
+        client_uuid, existing = _client_uuid(body, ScreeningRecordsRequest, patient_id)
+        if existing is not None:
+            if existing.screening != key:
+                raise _Refusal('client_uuid_reused', 409)
+            if existing.status != ScreeningRecordsRequest.FAILED:
+                return _one(patient_id, key, already=True, request=records_requests.request_json(existing))
+        recipient = _directory_entry(body.get('recipient_id'), 'recipient_not_found')
+        remember_for = None
+        if body.get('remember_for_id') not in (None, ''):
+            remember_for = _directory_entry(body.get('remember_for_id'), 'remember_for_not_found')
+        if existing is None:
+            event = _records_event(patient_id, key, body.get('event_id'))
+            if ScreeningRecordsRequest.objects.filter(
+                    patient_id=patient_id, event=event, recipient=recipient,
+                    status__in=(ScreeningRecordsRequest.SENDING, ScreeningRecordsRequest.SENT)).exists():
+                raise _Refusal('already_requested', 409)
+        physician = records_requests.physician_for(patient_id)
+        records_requests.preflight(physician)
+    except _Refusal as refused:
+        return refused.response
+    except records_requests.RequestError as error:
+        return _send_refused(error)
+
+    if remember_for is not None:
+        FaxRecipient.objects.filter(id=remember_for.id).update(records_recipient=recipient)
+        _log('fax_records_desk_set', request, recipient_id=remember_for.id, records_recipient_id=recipient.id)
+    if existing is not None:
+        req = existing
+        req.recipient, req.recipient_name, req.fax_number = recipient, recipient.name, recipient.fax_number
+        req.requested_by = request.user
+        req.save(update_fields=['recipient', 'recipient_name', 'fax_number', 'requested_by'])
+    else:
+        try:
+            req = records_requests.new_request(patient_id, key, event, recipient, requested_by=request.user,
+                                               physician=physician, client_uuid=client_uuid)
+        except IntegrityError:
+            return _refuse('client_uuid_reused', 409)
+    try:
+        records_requests.send(req, actor=request.user)
+    except records_requests.RequestError as error:
+        return _send_refused(error)
+    _log('screening_records_requested', request, patient_id=int(patient_id), screening=key,
+         request_id=req.id, recipient_id=recipient.id)
+    return _one(patient_id, key, already=False, request=records_requests.request_json(req))
+
+
+def _records_event(patient_id, key, event_id):
+    """The test a request asks about: the one named, or the one the
+    screening's due date comes from. It must need a report."""
+    if event_id not in (None, ''):
+        if isinstance(event_id, bool):
+            raise _Refusal('not_found', 404)
+        try:
+            event = ScreeningEvent.objects.filter(id=int(event_id), patient_id=patient_id, screening=key).first()
+        except (TypeError, ValueError):
+            raise _Refusal('not_found', 404)
+        if event is None:
+            raise _Refusal('not_found', 404)
+    else:
+        rows, _ = patient_screenings(patient_id, only=key)
+        covering = rows[0]['covering_event_id']
+        event = ScreeningEvent.objects.filter(id=covering).first() if covering else None
+        if event is None:
+            raise _Refusal('no_test', 409)
+    if not records_requests.needs_report(event):
+        raise _Refusal('report_on_file', 409)
+    return event
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_screening_records_no_record(request, patient_id, screening):
+    """POST {request_id} -> the place asked has no record of the test: the
+    request is closed and a note says so on the screening. Nothing more is
+    sent there for it."""
+    refusal = _records_gate(request)
+    if refusal:
+        return refusal
+    try:
+        key = _screening(screening)
+        body = _body(request)
+        raw = body.get('request_id')
+        if isinstance(raw, bool):
+            raise _Refusal('not_found', 404)
+        try:
+            req = ScreeningRecordsRequest.objects.filter(id=int(raw), patient_id=patient_id, screening=key).first()
+        except (TypeError, ValueError):
+            raise _Refusal('not_found', 404)
+        if req is None:
+            raise _Refusal('not_found', 404)
+    except _Refusal as refused:
+        return refused.response
+    if req.status == ScreeningRecordsRequest.NO_RECORD:
+        return _one(patient_id, key, already=True, request=records_requests.request_json(req))
+    if req.status not in (ScreeningRecordsRequest.SENT, ScreeningRecordsRequest.NO_ANSWER,
+                          ScreeningRecordsRequest.FAILED):
+        return _refuse('request_closed', 409)
+    records_requests.mark_no_record(req, request.user)
+    _log('screening_records_no_record', request, patient_id=int(patient_id), screening=key, request_id=req.id)
+    return _one(patient_id, key, already=False, request=records_requests.request_json(req))

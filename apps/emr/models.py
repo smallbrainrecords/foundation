@@ -1876,6 +1876,14 @@ class FaxRecipient(models.Model):
     created_on = models.DateTimeField(auto_now_add=True)
     updated_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
     updated_on = models.DateTimeField(auto_now=True)
+    # Where a request for this place's reports goes (2026-12-03, SBR1
+    # PLAN_OUTSIDE_STUDY_REPORTS_2026-12.md): a hospital's medical records
+    # desk usually has its own fax, not the scheduling number orders go to.
+    # Null: not known, so no automatic request goes there; this entry itself:
+    # the same number takes records requests; another entry: that one. Set
+    # from the app's "Request report" sheet. `emr.records_requests` reads it.
+    records_recipient = models.ForeignKey('self', null=True, blank=True, related_name='+',
+                                          on_delete=models.SET_NULL)
 
     class Meta:
         ordering = ['name']
@@ -2549,6 +2557,10 @@ class ScreeningEvent(models.Model):
     test_type = models.CharField(max_length=30, blank=True, default='')
     performed_on = models.DateField()
     reported_range = models.CharField(max_length=60, blank=True, default='')
+    # Where the patient said the test was done (a check-in form's "Where was
+    # it done?" or "Who is your eye doctor?"), as they said it; '' when not
+    # said. `emr.records_requests.lookup` asks there first.
+    reported_place = models.CharField(max_length=120, blank=True, default='')
     result = models.CharField(max_length=12, default='not_stated')
     result_detail = models.CharField(max_length=255, blank=True, default='')
     note = models.TextField(blank=True, default='')
@@ -2612,3 +2624,65 @@ class ScreeningTodo(models.Model):
     class Meta:
         constraints = [models.UniqueConstraint(fields=['patient', 'screening', 'cycle'],
                                                name='emr_screeningtodo_one')]
+
+
+class ScreeningRecordsRequest(models.Model):
+    """A fax asking another facility for the report of a study done there
+    (2026-12-03; SBR1 PLAN_OUTSIDE_STUDY_REPORTS_2026-12.md, build step 1).
+
+    One row per request: a staff member's "Request report" on Fit and well,
+    or the nightly job (`send_records_requests`, `requested_by` null). It
+    asks for the report behind one `ScreeningEvent` the chart holds with no
+    document (the patient's word, staff's "done elsewhere", the old colon
+    module's record), so the test can be confirmed and kept as a report.
+
+    The test and the place are copied here, so the row stays true if the
+    event or the directory entry changes. `transmission` is the latest fax
+    (a resend after 14 days replaces it; `sent_count` counts them).
+
+    States: `sending` (row written, RingCentral not yet answered), `sent`,
+    `failed` (RingCentral refused it, or the fax failed), `answered` (a
+    report for this screening was linked on the chart), `no_record` (the
+    facility said it has none; a person marked it), `no_answer` (30 days
+    with no report; a todo asks a person to call). `basis` says what the
+    request rested on: 'treatment' (HIPAA lets a facility send records to a
+    treating physician) or, once the release consent exists, 'consent'.
+    """
+    SENDING = 'sending'
+    SENT = 'sent'
+    FAILED = 'failed'
+    ANSWERED = 'answered'
+    NO_RECORD = 'no_record'
+    NO_ANSWER = 'no_answer'
+
+    patient = models.ForeignKey(User, related_name='screening_records_requests', on_delete=models.CASCADE)
+    screening = models.CharField(max_length=20)
+    event = models.ForeignKey(ScreeningEvent, null=True, blank=True, related_name='records_requests',
+                              on_delete=models.SET_NULL)
+    test_type = models.CharField(max_length=30, blank=True, default='')
+    performed_on = models.DateField(null=True, blank=True)
+    reported_range = models.CharField(max_length=60, blank=True, default='')
+    recipient = models.ForeignKey(FaxRecipient, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    recipient_name = models.CharField(max_length=255)
+    fax_number = models.CharField(max_length=16)
+    transmission = models.ForeignKey(FaxTransmission, null=True, blank=True, related_name='+',
+                                     on_delete=models.SET_NULL)
+    sent_count = models.PositiveSmallIntegerField(default=0)
+    basis = models.CharField(max_length=10, default='treatment')
+    status = models.CharField(max_length=12, default=SENDING)
+    requested_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    physician = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(default=timezone.now)
+    sent_at = models.DateTimeField(null=True, blank=True)
+    resent_at = models.DateTimeField(null=True, blank=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    closed_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    answered_document = models.ForeignKey('Document', null=True, blank=True, related_name='+',
+                                          on_delete=models.SET_NULL)
+    follow_up_todo = models.ForeignKey(ToDo, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    error = models.TextField(blank=True, default='')
+    client_uuid = models.UUIDField(null=True, blank=True, unique=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['patient', 'screening', 'created_at'], name='emr_recordsreq_pat'),
+                   models.Index(fields=['status', 'sent_at'], name='emr_recordsreq_status')]

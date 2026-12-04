@@ -11,6 +11,17 @@ stands. The models (`emr.models.ScreeningPlan`, `ScreeningEvent`) fit its
 arguments as they are; so does any object with the same attributes, which is
 how the tests and the import's dry run call it.
 
+**Rules version 2** (2026-12-03, PLAN_OUTSIDE_STUDY_REPORTS_2026-12.md step
+2) adds the diabetic eye exam (`DIABETIC_EYE`): adults with an active
+diabetes problem, a dilated or retinal exam by an eye professional (or
+retinal photos one reads) every year, every 2 years after an exam with no
+retinopathy (measure 117 counts either; the ADA allows 1 to 2 years). An exam
+that finds retinopathy keeps the yearly interval instead of waiting for a
+physician's date: the eye doctor follows the retinopathy, and the chart still
+needs the next exam. It is listed only for patients with diabetes and only
+while `SCREENING_DIABETIC_EYE_ENABLED` is on; its todos start from
+`SCREENING_DIABETIC_EYE_LAUNCHED_ON`, not the module's launch day.
+
 **Rules version 1** is the USPSTF's routine screening. The owner follows his
 association, the AAFP (decision 18), which adopts the USPSTF's
 recommendations; each rule names its source and says where the AAFP differs.
@@ -33,7 +44,8 @@ function never has to guess):
   abnormal         the last result was abnormal: a physician or mid-level
                    sets the next due date (decision 9)
   does_not_apply   outside the screened group: the other sex, past the upper
-                   age, never smoked, too few pack-years, quit too long ago
+                   age, never smoked, too few pack-years, quit too long ago,
+                   no diabetes (the eye exam)
   needs_info       the rule cannot decide without a date of birth, the sex
                    or a smoking history
 
@@ -58,7 +70,7 @@ from dataclasses import dataclass
 
 from django.conf import settings
 
-RULE_VERSION = 1
+RULE_VERSION = 2
 
 COMING_DUE_DAYS = 30
 DECLINED_YEARS = 1          # due again 12 months after declining (decision 8)
@@ -72,6 +84,9 @@ CERVIX = 'cervix'
 LUNG = 'lung'
 BONE_DENSITY = 'bone_density'
 AAA = 'aaa'
+DIABETIC_EYE = 'diabetic_eye'
+#: The six on every Fit and well problem. The diabetic eye exam is listed
+#: beside them only while switched on (`enabled_screenings`).
 SCREENINGS = (COLON, BREAST, CERVIX, LUNG, BONE_DENSITY, AAA)
 
 NORMAL, ABNORMAL, NOT_STATED = 'normal', 'abnormal', 'not_stated'
@@ -106,6 +121,8 @@ TEST_NAMES = {
     'ldct': 'low-dose CT of the chest',
     'dexa': 'DEXA scan',
     'aaa_ultrasound': 'aortic ultrasound',
+    'eye_exam': 'diabetic eye exam',
+    'retinal_photo': 'retinal photos',
 }
 
 
@@ -126,6 +143,10 @@ class Rule:
     min_pack_years: int | None = None    # lung
     quit_within_years: int | None = None  # lung
     ever_smoked: bool = False            # aaa
+    needs_diabetes: bool = False         # diabetic eye: an active diabetes problem
+    normal_years: int | None = None      # diabetic eye: a normal test covers this long instead
+    abnormal_years: int | None = None    # diabetic eye: an abnormal test still covers this long
+    result_words: dict | None = None     # 'normal' / 'abnormal' in this screening's words
 
     def shortest(self):
         years = [y for y in self.intervals.values() if y != ONCE]
@@ -141,6 +162,8 @@ class Rule:
                 self.min_pack_years, self.quit_within_years)
         elif self.ever_smoked:
             extra = ' who have ever smoked'
+        elif self.needs_diabetes:
+            extra = ' with diabetes'
         return '%s %s%s' % (who, ages, extra)
 
 
@@ -209,6 +232,22 @@ RULES = {
         url='https://www.uspreventiveservicestaskforce.org/uspstf/recommendation/abdominal-aortic-aneurysm-screening',
         aafp='Same, as far as American Family Physician\'s summary of the USPSTF statement shows.',
     ),
+    DIABETIC_EYE: Rule(
+        key=DIABETIC_EYE, title='Diabetic eye exam', sex=None, min_age=18, max_age=None,
+        intervals={'eye_exam': 1, 'retinal_photo': 1}, needs_diabetes=True, normal_years=2,
+        abnormal_years=1, result_words={NORMAL: 'no retinopathy', ABNORMAL: 'retinopathy'},
+        code='',
+        source='ADA Standards of Care in Diabetes 2025, section 12 (Retinopathy, Neuropathy, and Foot '
+               'Care): a dilated, comprehensive '
+               'eye exam by an ophthalmologist or optometrist, or retinal photographs read by one, every '
+               'year; every 1 to 2 years after an exam with no retinopathy. CMS measure 117 (Diabetes: Eye '
+               'Exam) counts a retinal exam in the year, or one with no retinopathy the year before.',
+        url='https://diabetesjournals.org/care/issue/48/Supplement_1',
+        aafp='The USPSTF and the AAFP have no statement on it; this follows the ADA and measure 117.',
+        note='Every year; every 2 years after an exam that found no retinopathy (owner\'s choice of the '
+             'two, 2026-12-03). An exam that found retinopathy keeps the yearly interval: the eye doctor '
+             'follows the retinopathy. No ICD-10 screening code: the order carries the diabetes code.',
+    ),
 }
 
 #: test type -> the screening it belongs to
@@ -218,6 +257,22 @@ TEST_SCREENING = {test: key for key, rule in RULES.items() for test in rule.inte
 def enabled():
     """The module's switch, `SCREENING_ENABLED` (off unless set)."""
     return bool(getattr(settings, 'SCREENING_ENABLED', False))
+
+
+def diabetic_eye_enabled():
+    """The eye exam's own switch, `SCREENING_DIABETIC_EYE_ENABLED` (off
+    unless set): off, it is listed nowhere, written to by no route and acted
+    on by no job."""
+    return enabled() and bool(getattr(settings, 'SCREENING_DIABETIC_EYE_ENABLED', False))
+
+
+def enabled_screenings():
+    """The screenings in use today, in order."""
+    return SCREENINGS + ((DIABETIC_EYE,) if diabetic_eye_enabled() else ())
+
+
+def is_in_use(key):
+    return key in SCREENINGS or (key == DIABETIC_EYE and diabetic_eye_enabled())
 
 
 # ---------------------------------------------------------------------------
@@ -307,6 +362,10 @@ def interval_for(screening, test_type, birth_date=None, performed_on=None):
 
 def _covered_until(rule, event, birth_date):
     years = interval_for(rule.key, event.test_type, birth_date, event.performed_on)
+    if rule.normal_years and event.result == NORMAL:
+        years = rule.normal_years
+    elif rule.abnormal_years and event.result == ABNORMAL:
+        years = rule.abnormal_years
     return (None if years == ONCE else add_years(event.performed_on, years)), years
 
 
@@ -343,10 +402,12 @@ def _physician_due(plan, tests):
     return plan.next_due
 
 
-def _population(rule, age, sex, smoking, birth_date, today):
+def _population(rule, age, sex, smoking, birth_date, today, diabetes=None):
     """-> (status, start, reason, missing): DOES_NOT_APPLY or NEEDS_INFO with
     a reason, or None with the day the patient enters the group."""
     missing = []
+    if rule.needs_diabetes and not diabetes:
+        return DOES_NOT_APPLY, None, 'For patients with diabetes.', ()
     if rule.sex is not None:
         if sex not in ('female', 'male'):
             missing.append('sex')
@@ -370,6 +431,9 @@ def _population(rule, age, sex, smoking, birth_date, today):
     if missing:
         return NEEDS_INFO, None, 'Needs the %s.' % ' and '.join(missing), tuple(missing)
     start = add_years(birth_date, rule.min_age)
+    if rule.needs_diabetes and isinstance(diabetes, datetime.date) and diabetes > start:
+        # The eye exam is owed from the day diabetes reached the chart.
+        start = diabetes
     if age >= rule.min_age and smokes:
         if ever is None:
             missing.append('smoking history')
@@ -383,9 +447,11 @@ def _population(rule, age, sex, smoking, birth_date, today):
     return None, start, '', ()
 
 
-def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=None, events=()):
+def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=None, events=(), diabetes=None):
     """Where one screening stands for one patient today. See the module
-    docstring for the statuses and rules."""
+    docstring for the statuses and rules. `diabetes`: the patient has an
+    active diabetes problem (the eye exam's group): the day it was added to
+    the chart, True when that is not known, or None/False."""
     rule = RULES[screening]
     smoking = smoking or Smoking()
     tests = _tests(screening, events, today)
@@ -401,7 +467,7 @@ def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=No
     age = age_on(birth_date, today)
     start = None
     if physician_due is None and not high_risk:
-        verdict, start, why, missing = _population(rule, age, sex, smoking, birth_date, today)
+        verdict, start, why, missing = _population(rule, age, sex, smoking, birth_date, today, diabetes)
         if verdict is not None:
             return Status(screening, verdict, False if verdict == DOES_NOT_APPLY else None,
                           reason=why, missing=missing, last=last, start=start)
@@ -409,14 +475,15 @@ def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=No
     # The latest day any normal or not-stated test covers.
     covering, covered, years, forever = None, None, None, False
     for test in tests:
-        if test.result == ABNORMAL:
+        if test.result == ABNORMAL and not rule.abnormal_years:
             continue
         until, test_years = _covered_until(rule, test, birth_date)
         if until is None:
             covering, covered, years, forever = test, None, test_years, True
         elif not forever and (covered is None or until >= covered):
             covering, covered, years = test, until, test_years
-    abnormal = last is not None and last.result == ABNORMAL and physician_due is None
+    abnormal = (last is not None and last.result == ABNORMAL and physician_due is None
+                and not rule.abnormal_years)
 
     if physician_due is not None:
         due, basis = physician_due, 'physician'
@@ -505,6 +572,8 @@ def _due_reason(result, rule, plan, due, basis, covering, years, today):
         why = 'declined %s, due again 12 months later' % fmt(plan.declined_on)
     elif basis == 'high_risk':
         why = 'high risk, no test on record'
+    elif rule.needs_diabetes:
+        why = 'no eye exam on record since %s' % fmt(result.start) if result.start else 'no eye exam on record'
     else:
         why = 'no test on record from age %d' % rule.min_age
     return '%s: %s.' % (when, why)

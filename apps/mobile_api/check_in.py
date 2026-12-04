@@ -1584,6 +1584,11 @@ def mobile_check_in_send(request, patient_id):
             patient=patient, form_key='physical', status__in=('submitted', 'reviewed')).exists(),
         'has_meds_list': bool(meds),
         'minicog': minicog_enabled(),
+        # The diabetic eye exam questions: a chart with active diabetes,
+        # while the eye exam is switched on (SBR1 PLAN_OUTSIDE_STUDY_REPORTS_2026-12.md).
+        'diabetes': screening_check_in.asks_about_eyes(patient.id),
+        # "Where was it done?" after a reported screening test.
+        'ask_where': screening_check_in.asks_where(),
     }
     needed = max([d.get('min_app_build') or 0 for d in definitions]
                  + ([MULTI_FORM_MIN_APP_BUILD] if len(keys) > 1 else []))
