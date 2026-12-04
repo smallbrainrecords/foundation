@@ -32,6 +32,7 @@ from django.views.decorators.csrf import csrf_exempt
 from emr import check_in_forms as forms
 from emr import registration as rules
 from emr.models import Document
+from emr.mutation_stamp import touch_patient_stamp
 
 from . import views as api
 from .views import requires_patient_access, touches_patient_stamp
@@ -140,13 +141,18 @@ def mobile_registration_paper(request, patient_id):
 @csrf_exempt
 @login_required
 @requires_patient_access
-@touches_patient_stamp
 def mobile_registration_openemr(request, patient_id):
     """POST {address?: {line1, line2, city, state, zip}, coverages?: [{rank,
     payer, plan, member_id, group_number, subscriber_name,
     subscriber_relationship}]} -> OpenEMR's values, brought in by the
     fingerprint rule. The Mac reads them from OpenEMR (its own signed-in
-    session, the chart's OpenEMR link) and sends them here."""
+    session, the chart's OpenEMR link) and sends them here.
+
+    The chart's stamp moves only when the import created, changed or
+    disputed something (StampCoverageSweepTests.MANUAL_TOUCH): from
+    2026-12-04 the check-in sheet brings OpenEMR in on its own for every
+    linked chart, and an import that keeps everything must not make every
+    Mac re-pull the chart."""
     refusal = _gate(request, ('POST',))
     if refusal:
         return refusal
@@ -155,6 +161,8 @@ def mobile_registration_openemr(request, patient_id):
         return _refuse('invalid_json', 400)
     patient = _patient(patient_id)
     counts = rules.apply_openemr_snapshot(patient, body, request.user)
+    if counts['created'] or counts['updated'] or counts['conflicts']:
+        touch_patient_stamp(patient)
     return JsonResponse(dict({'success': True, 'imported': counts}, **rules.status(patient)))
 
 

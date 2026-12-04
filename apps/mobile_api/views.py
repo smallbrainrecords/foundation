@@ -4886,9 +4886,10 @@ def mobile_openemr_patient_link(request, patient_id):
     PUT    `{openemr_patient_uuid}` -> confirm the link; same body back.
     DELETE -> remove a wrong link; `{success, linked: false}`.
 
-    The app reads this when ⌃O runs and writes it only after a clinician has
-    picked the OpenEMR chart from a list of candidates. Patients may read
-    their own link but never write one.
+    The app reads this when ⌃O runs or the check-in sheet opens, and writes
+    it only after a staff member has picked the OpenEMR chart from a list of
+    candidates (⌃O's sheet, or the check-in sheet from 2026-12-04). Patients
+    may read their own link but never write one.
 
     PUT on an already-linked patient replaces the link (the old uuid is
     logged); PUT of the uuid it already holds changes nothing. An OpenEMR
@@ -4896,11 +4897,20 @@ def mobile_openemr_patient_link(request, patient_id):
     `openemr_chart_already_linked`, which does not say whose it is: the
     caller may not have access to that patient.
 
-    Not stamped (StampCoverageSweepTests.ALLOWLIST): the link is not part of
-    patient_full, and the app fetches it fresh every time ⌃O runs.
+    Removing a link, or replacing it with another chart, also forgets what
+    registration brought in from the old chart and nobody confirmed
+    (`emr.registration.forget_openemr`, in the same transaction): a wrong
+    link must never put another person's address or insurance in front of
+    this patient on the check-in iPad.
+
+    The link itself is not stamped (StampCoverageSweepTests.ALLOWLIST): it is
+    not part of patient_full and the app reads it fresh. When forgetting
+    removed or changed registration rows, the stamp moves, as it does for
+    every other registration write.
     """
     from django.db import IntegrityError
     from django.utils import timezone
+    from emr import registration as registration_rules
     from emr.models import OpenEMRPatientLink
 
     if request.method not in ('GET', 'PUT', 'DELETE'):
@@ -4923,7 +4933,12 @@ def mobile_openemr_patient_link(request, patient_id):
     if request.method == 'DELETE':
         if link is not None:
             removed = link.openemr_patient_uuid
-            link.delete()
+            patient = link.patient
+            with transaction.atomic():
+                link.delete()
+                forgot = registration_rules.forget_openemr(patient, request.user)
+            if any(forgot.values()):
+                touch_patient_stamp(patient.id)
             _log_openemr_link('openemr_link_removed', request, patient_id, None, removed)
         return JsonResponse(_openemr_link_body(None))
 
@@ -4950,13 +4965,19 @@ def mobile_openemr_patient_link(request, patient_id):
     link.openemr_patient_uuid = uuid
     link.confirmed_by = request.user
     link.confirmed_at = timezone.now()
+    forgot = {}
     try:
         with transaction.atomic():
             link.save()
+            if previous is not None:
+                # Another chart replaces the old one: its imports go too.
+                forgot = registration_rules.forget_openemr(link.patient, request.user)
     except IntegrityError:
         # Another request linked this chart (or this patient) in between.
         return JsonResponse(
             {'error': 'openemr_chart_already_linked'}, status=409)
+    if any(forgot.values()):
+        touch_patient_stamp(link.patient_id)
 
     _log_openemr_link('openemr_link_set', request, patient_id, uuid, previous)
     return JsonResponse(_openemr_link_body(link))

@@ -3609,6 +3609,8 @@ class StampCoverageSweepTests(TestCase):
         'mobile_office_to_chart': 'OfficeToChartTests',
         'mobile_office_from_chart': 'OfficeFromChartTests',
         'mobile_update_label': 'OfflineCopyStampTests',
+        # Stamps only when the import changed something (2026-12-04).
+        'mobile_registration_openemr': 'RegistrationOpenEMRStampTests',
     }
 
     ALLOWLIST = {
@@ -3626,7 +3628,7 @@ class StampCoverageSweepTests(TestCase):
         'mobile_unassigned_document_release': 'pool claim state, patient-unbound',
         'mobile_unassigned_document_delete': 'pool row never belonged to a patient (also PATCH: renames the pool row)',
         'mobile_document_text': 'derived OCR index, excluded from patient_full by design; a stamp would trigger pulls that fetch nothing, and a backfill would bump once per document. Liveness via document-texts refetch on search (2026-08-17)',
-        'mobile_openemr_patient_link': 'cross-system link, not part of patient_full; the app reads it fresh on every ⌃O (2026-11-03)',
+        'mobile_openemr_patient_link': 'cross-system link, not part of patient_full; the app reads it fresh on every ⌃O and check-in sheet (2026-11-03). Removing or replacing a link touches the stamp itself when it forgets registration rows (RegistrationOpenEMRLinkTests, 2026-12-04)',
         'mobile_fax_recipients': 'practice fax directory, not chart data',
         'mobile_fax_recipient': 'practice fax directory, not chart data',
         'mobile_fax_sets': 'practice fax directory (named groups of its entries), not chart data',
@@ -8408,6 +8410,38 @@ class ChartSearchTextTests(_RBACTestBase):
                                                document_name='d%d' % i, extracted_text='dt%d' % i)
             document.labels.add(Label.objects.create(name='dl%d' % i))
         self.assertEqual(count(), before)
+
+
+@override_settings(REGISTRATION_FORMS_ENABLED=True)
+class RegistrationOpenEMRStampTests(_RBACTestBase):
+    """`mobile_registration_openemr` moves the chart's stamp only when the
+    import created, changed or disputed something (2026-12-04): the check-in
+    sheet brings OpenEMR in on its own for every linked chart, and an import
+    that keeps everything must not make every Mac re-pull the chart."""
+
+    SNAPSHOT = {'address': {'line1': '12 Oak St', 'city': 'Ludington', 'state': 'MI', 'zip': '49431'}}
+
+    def _stamp(self):
+        row = PatientMutationStamp.objects.filter(patient_id=self.patient.id).first()
+        return row.last_mutation_at if row else None
+
+    def _import(self, snapshot):
+        response = self.client.post('/api/patient/%d/registration/openemr' % self.patient.id,
+                                    data=json.dumps(snapshot), content_type='application/json')
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()['imported']
+
+    def test_only_an_import_that_changes_something_moves_the_stamp(self):
+        self._login(self.team_nurse)
+        PatientMutationStamp.objects.filter(patient_id=self.patient.id).delete()
+        self.assertEqual(self._import(self.SNAPSHOT)['created'], 1)
+        first = self._stamp()
+        self.assertIsNotNone(first)
+        PatientMutationStamp.objects.filter(patient_id=self.patient.id).delete()
+        self.assertEqual(self._import(self.SNAPSHOT)['kept'], 1)       # the same again: nothing changed
+        self.assertIsNone(self._stamp())
+        self.assertEqual(self._import({'address': dict(self.SNAPSHOT['address'], line1='40 Elm St')})['updated'], 1)
+        self.assertIsNotNone(self._stamp())
 
 
 class OpenEMRPatientLinkTests(_RBACTestBase):

@@ -533,6 +533,121 @@ class RegistrationOpenEMRTests(_RegistrationBase):
             OpenEMRPatientLink.objects.create(patient=self.patient, openemr_patient_uuid='abc', confirmed_at=timezone.now())
             self.assertIsNotNone(registration.enqueue(self.patient, 'address', {'line1': 'x'}, ['line1']))
 
+    def test_an_address_confirmed_before_openemr_was_read_is_kept(self):
+        """2026-12-04: the patient typed a new address on the iPad before
+        anyone read OpenEMR for them. The first import used to replace it
+        with OpenEMR's (the 11-18 Practice Fusion copy) and unconfirm it."""
+        PatientAddress.objects.create(patient=self.patient, kind='home', line1='40 Elm St', city='Scottville',
+                                      state='MI', zip_code='49454', source='check_in', confirmed_at=timezone.now())
+        self.assertEqual(self._import(self.OLD)['kept'], 1)
+        row = PatientAddress.objects.get(patient=self.patient)
+        self.assertEqual((row.line1, row.source), ('40 Elm St', 'check_in'))
+        self.assertIsNotNone(row.confirmed_at)
+        self.assertTrue(row.openemr_fingerprint)                   # OpenEMR's value is the baseline now
+        self.assertTrue(registration.status(self.patient)['addresses'][0]['differs_from_openemr'])
+        self.assertEqual(self._import(self.OLD)['kept'], 1)          # OpenEMR unchanged: still the patient's
+        # OpenEMR changes as well: both sides differ from the baseline.
+        self.assertEqual(self._import(dict(self.OLD, line1='5 Lake St'))['conflicts'], 1)
+        self.assertEqual(PatientAddress.objects.get(patient=self.patient).line1, '40 Elm St')
+
+    def test_an_insurance_entered_by_staff_before_openemr_was_read_is_kept(self):
+        PatientCoverage.objects.create(patient=self.patient, rank='primary', plan='Priority Health',
+                                       member_id='PH123', source='staff', confirmed_at=timezone.now())
+        counts = registration.apply_openemr_snapshot(
+            self.patient, {'coverages': [{'rank': 'primary', 'plan': 'Blue Care Network', 'member_id': 'BCN9'}]},
+            self.team_nurse)
+        self.assertEqual(counts['kept'], 1)
+        row = PatientCoverage.objects.get(patient=self.patient, rank='primary')
+        self.assertEqual((row.plan, row.member_id, row.source), ('Priority Health', 'PH123', 'staff'))
+        self.assertTrue(row.openemr_fingerprint)
+
+    def test_the_status_says_whether_macs_may_bring_openemr_in(self):
+        self.assertTrue(registration.status(self.patient)['openemr_auto_import'])
+        with override_settings(OPENEMR_AUTO_IMPORT_ENABLED=False):
+            self.assertFalse(registration.status(self.patient)['openemr_auto_import'])
+
+
+class RegistrationOpenEMRLinkTests(_RegistrationBase):
+    """2026-12-04: removing or replacing a chart's OpenEMR link takes what
+    was brought in from the old chart, and never confirmed, with it."""
+
+    FIRST = '6f9619ff-8b86-4011-b42d-00c04fc964ff'
+    SECOND = '0e8c1f2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b'
+    SNAPSHOT = {'address': {'line1': '12 Oak St', 'city': 'Ludington', 'state': 'MI', 'zip': '49431'},
+                'coverages': [{'rank': 'primary', 'plan': 'Blue Care Network', 'member_id': 'BCN9'}]}
+
+    def _url(self):
+        return '/api/patient/%d/openemr-link' % self.patient.id
+
+    def _link(self, uuid):
+        self._login(self.team_nurse)
+        response = self.client.put(self._url(), data=json.dumps({'openemr_patient_uuid': uuid}),
+                                   content_type='application/json')
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()
+
+    def _bring_in(self):
+        registration.apply_openemr_snapshot(self.patient, self.SNAPSHOT, self.team_nurse)
+
+    def test_removing_the_link_forgets_unconfirmed_imports_and_keeps_confirmed_values(self):
+        self._link(self.FIRST)
+        self._bring_in()
+        confirmed = PatientCoverage.objects.create(patient=self.patient, rank='secondary', plan='Medigap Plan G',
+                                                   source='check_in', confirmed_at=timezone.now(),
+                                                   openemr_fingerprint='a' * 64)
+        OpenEMRSyncItem.objects.create(patient=self.patient, kind='address', status='conflict', payload='{}')
+        response = self.client.delete(self._url())
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()['linked'])
+        self.assertFalse(PatientAddress.objects.filter(patient=self.patient).exists())
+        self.assertFalse(PatientCoverage.objects.filter(patient=self.patient, rank='primary').exists())
+        confirmed.refresh_from_db()
+        self.assertEqual((confirmed.plan, confirmed.openemr_fingerprint), ('Medigap Plan G', ''))
+        self.assertFalse(OpenEMRSyncItem.objects.filter(patient=self.patient, status='conflict').exists())
+        status = registration.status(self.patient)
+        self.assertEqual(status['addresses'], [])
+        _, _, prefill = registration.send_extras(self.patient, self.patient.profile, ['coverage'], timezone.now())
+        self.assertNotIn('line1', prefill)
+        self.assertNotIn('group_number', prefill)
+
+    def test_another_chart_replaces_the_first_and_relinking_the_same_chart_forgets_nothing(self):
+        self._link(self.FIRST)
+        self._bring_in()
+        self._link(self.FIRST)                                       # the same chart: nothing changes
+        self.assertTrue(PatientAddress.objects.filter(patient=self.patient).exists())
+        body = self._link(self.SECOND)
+        self.assertEqual(body['openemr_patient_uuid'], self.SECOND)
+        self.assertFalse(PatientAddress.objects.filter(patient=self.patient).exists())
+        self.assertFalse(PatientCoverage.objects.filter(patient=self.patient).exists())
+
+    def test_removing_no_link_changes_nothing(self):
+        self._bring_in()                                             # imported, never linked here
+        self._login(self.team_nurse)
+        self.assertEqual(self.client.delete(self._url()).status_code, 200)
+        self.assertTrue(PatientAddress.objects.filter(patient=self.patient).exists())
+
+    def test_the_stamp_moves_only_when_registration_rows_were_forgotten(self):
+        from emr.models import PatientMutationStamp
+
+        def stamp():
+            row = PatientMutationStamp.objects.filter(patient_id=self.patient.id).first()
+            return row.last_mutation_at if row else None
+
+        PatientMutationStamp.objects.filter(patient_id=self.patient.id).delete()
+        self._link(self.FIRST)                                       # a link alone is not chart data
+        self.assertIsNone(stamp())
+        self.assertEqual(self.client.delete(self._url()).status_code, 200)
+        self.assertIsNone(stamp())                                   # nothing brought in, nothing forgotten
+        self._link(self.FIRST)
+        self._bring_in()
+        self.assertEqual(self.client.delete(self._url()).status_code, 200)
+        self.assertIsNotNone(stamp())
+        PatientMutationStamp.objects.filter(patient_id=self.patient.id).delete()
+        self._link(self.FIRST)
+        self._bring_in()
+        self._link(self.SECOND)                                      # replacing forgets, so it stamps too
+        self.assertIsNotNone(stamp())
+
 
 class RegistrationPrivateTests(_RegistrationBase):
 

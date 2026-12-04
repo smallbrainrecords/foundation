@@ -24,9 +24,19 @@ What this module decides, each rule load-bearing:
     unless OpenEMR changed since the last import (staff updated it), in
     which case OpenEMR's. When both changed, nothing is overwritten and a
     conflict is kept for staff (an `OpenEMRSyncItem` with status
-    'conflict').
+    'conflict'). A value the patient or staff confirmed before OpenEMR was
+    ever read for it is kept, and OpenEMR's value becomes the baseline: the
+    confirmation is the newer evidence (until go-live OpenEMR holds the
+    Practice Fusion copy of 2026-11-18).
+  * **A removed or replaced OpenEMR link takes its imports with it**
+    (`forget_openemr`, 2026-12-04): what was brought in and never confirmed
+    is deleted, the baselines are cleared and open conflicts are dropped, so
+    a wrong link can never show one patient another person's address or
+    insurance on the iPad.
 
 Nothing here is deleted: a replaced, revoked or expired row stays, marked.
+The one exception is `forget_openemr`'s unconfirmed imports, which may not
+be this patient's at all.
 """
 import datetime
 import hashlib
@@ -87,6 +97,18 @@ def enabled():
 def sync_enabled():
     """OPENEMR_SYNC_ENABLED (default off, until OpenEMR is live)."""
     return bool(getattr(settings, 'OPENEMR_SYNC_ENABLED', False))
+
+
+def auto_import_enabled():
+    """OPENEMR_AUTO_IMPORT_ENABLED (default on, 2026-12-04): a Mac signed in
+    to OpenEMR brings a linked chart's address and insurance in on its own
+    when the insurance-and-address form is ticked on the check-in sheet.
+    `status` reports it as `openemr_auto_import`, so switching it off quiets
+    every Mac with no app update. A server without this rule never reports
+    it, and the Mac then brings nothing in on its own: before this rule an
+    import replaced a value the patient had confirmed when OpenEMR had never
+    been read for them."""
+    return bool(getattr(settings, 'OPENEMR_AUTO_IMPORT_ENABLED', True))
 
 
 def _log(event, **fields):
@@ -311,6 +333,9 @@ def status(patient, now=None):
         'photo_id': _photo_id_json(photo_id, today),
         'conflicts': [_conflict_json(x) for x in OpenEMRSyncItem.objects.filter(patient=patient, status='conflict')
                       .order_by('id')],
+        # The Mac may bring a linked chart's OpenEMR address and insurance in
+        # on its own (`auto_import_enabled`). Absent on older servers.
+        'openemr_auto_import': auto_import_enabled(),
     }
 
 
@@ -1129,7 +1154,17 @@ def apply_openemr_snapshot(patient, snapshot, user=None, now=None):
             row.openemr_fingerprint = new_fp        # both say the same thing now
             row.save(update_fields=['openemr_fingerprint'])
             counts['kept'] += 1
-        elif not row.openemr_fingerprint or current_fp == row.openemr_fingerprint:
+        elif not row.openemr_fingerprint:
+            # Confirmed before OpenEMR was ever read for it (the patient typed
+            # it on the iPad, or staff entered it). Nothing says OpenEMR is
+            # newer, and until go-live it holds the 11-18 Practice Fusion copy:
+            # keep the confirmation, and OpenEMR's value becomes the baseline,
+            # so a later change there is still noticed and the chart can say
+            # OpenEMR still has the old one.
+            row.openemr_fingerprint = new_fp
+            row.save(update_fields=['openemr_fingerprint'])
+            counts['kept'] += 1
+        elif current_fp == row.openemr_fingerprint:
             _set(row, values)                       # only OpenEMR changed: it is newer
             row.source, row.openemr_fingerprint, row.updated_at, row.updated_by = 'openemr', new_fp, now, user
             row.confirmed_at = None
@@ -1178,6 +1213,37 @@ def resolve_conflict(patient, item_id, keep, user, now=None):
     item.save(update_fields=['status', 'last_error', 'sent_at'])
     _log('registration_conflict_resolved', item_id=item.id, keep=keep, actor_id=user.id)
     return item
+
+
+def forget_openemr(patient, user=None, now=None):
+    """The chart's OpenEMR link was removed, or replaced by another chart
+    (2026-12-04): what came from the old OpenEMR chart goes with it.
+
+      * Values brought in and never confirmed are deleted. A link can be
+        wrong, and those may be another person's address and insurance; the
+        iPad must never offer them to this patient.
+      * Baselines on what the patient or staff confirmed are cleared, so the
+        next chart's first import keeps the confirmed value and starts a new
+        baseline instead of opening a conflict against the old chart.
+      * Open conflicts are dropped: their OpenEMR side came from the old
+        chart.
+
+    An insurance card photo is a chart document and stays on the chart.
+    Returns counts; the log names counts, never values."""
+    now = now or timezone.now()
+    imported = Q(source='openemr', confirmed_at__isnull=True)
+    counts = {
+        'addresses_removed': PatientAddress.objects.filter(imported, patient=patient).delete()[0],
+        'coverages_removed': PatientCoverage.objects.filter(imported, patient=patient).delete()[0],
+        'baselines_cleared': 0,
+    }
+    for model in (PatientAddress, PatientCoverage):
+        counts['baselines_cleared'] += (model.objects.filter(patient=patient).exclude(openemr_fingerprint='')
+                                        .update(openemr_fingerprint=''))
+    counts['conflicts_dropped'] = OpenEMRSyncItem.objects.filter(patient=patient, status='conflict').update(
+        status='refused', last_error='dropped: the OpenEMR link was removed', sent_at=now)
+    _log('registration_openemr_forgotten', patient_id=patient.id, actor_id=getattr(user, 'id', None), **counts)
+    return counts
 
 
 def enqueue(patient, kind, payload, fields):

@@ -153,6 +153,11 @@ TEEN_PRIVATE_FORM_ENABLED = env.bool('TEEN_PRIVATE_FORM_ENABLED', default=False)
 # Small Brain -> OpenEMR (the outbox, phase 5). OFF until OpenEMR is the live
 # record: until then nothing is queued.
 OPENEMR_SYNC_ENABLED = env.bool('OPENEMR_SYNC_ENABLED', default=False)
+# OpenEMR -> Small Brain from the Mac (2026-12-04): a Mac signed in to OpenEMR
+# brings a linked chart's address and insurance in on its own when the
+# insurance-and-address form is ticked. ON unless set false: false quiets every
+# Mac with no app update (the registration status reports it).
+OPENEMR_AUTO_IMPORT_ENABLED = env.bool('OPENEMR_AUTO_IMPORT_ENABLED', default=True)
 # What the forms say about the practice, as JSON. Kept on the server, never in
 # this public repository. Keys (each optional; a missing one reads blank):
 # practice_name, physician_name, office_hours, office_phone, after_hours_line,
