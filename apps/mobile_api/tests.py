@@ -11572,6 +11572,124 @@ class CheckInResumeTests(_HandOffBase):
         self.assertNotIn('Cough', '\n'.join(logs.output))
 
 
+class CheckInLateSaveTests(_HandOffBase):
+    """A form closed partway keeps its answers (2026-12-04, SBR1
+    PLAN_CHECKIN_REPLACED_FORM_2026-12.md): sending another patient's forms
+    to a busy iPad closed the open form, the iPad's saves after that were
+    refused, and most forms had saved nothing before. iPad side:
+    `SBRCheckInTests/SavingAnswersTests`; Mac side: `CheckInReplacedFormTests`."""
+
+    def setUp(self):
+        super().setUp()
+        _give_chart(self.attending, self.other_patient)
+
+    def _draft(self, sid, answers):
+        return self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid, {'answers': answers})
+
+    def _open_form(self, answers=None):
+        sid = self._sent_ids(['checkin'], client_uuid='first')[0]
+        self.assertEqual(self._verify(sid).status_code, 200)
+        if answers is not None:
+            self.assertEqual(self._draft(sid, answers).status_code, 200)
+        return sid
+
+    def test_a_draft_keeps_what_passes(self):
+        sid = self._open_form()
+        response = self._draft(sid, {'reason': 'Cough', 'phone': '231-55'})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['dropped'], ['phone'])
+        self.assertEqual(json.loads(CheckInSession.objects.get(pk=sid).answers), {'reason': 'Cough'})
+        self.assertEqual(self._draft(sid, ['not answers']).status_code, 400)
+        self.assertEqual(self._draft(sid, {'nope': 1}).status_code, 400)      # a mismatch, not half typed
+        self.assertEqual(json.loads(CheckInSession.objects.get(pk=sid).answers), {'reason': 'Cough'})
+
+    def test_another_patients_send_closes_the_form_but_the_ipads_last_save_still_counts(self):
+        sid = self._open_form({'reason': 'Cough'})
+        other = self._sent_session_id(patient=self.other_patient)
+        first = CheckInSession.objects.get(pk=sid)
+        self.assertEqual(first.status, 'cancelled')
+        self.assertEqual(json.loads(first.kiosk_data)['closed_by'], 'replaced')
+        response = self._draft(sid, {'reason': 'Cough', 'other': 'Knee pain too'})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertTrue(response.json()['closed'])
+        first.refresh_from_db()
+        self.assertEqual(first.status, 'cancelled')
+        self.assertEqual(json.loads(first.answers), {'reason': 'Cough', 'other': 'Knee pain too'})
+        self.assertEqual(json.loads(CheckInSession.objects.get(pk=other).answers or '{}'), {})
+        # The Mac sees why it closed and what it holds.
+        self._login(self.team_nurse)
+        recent = self.client.get('/api/checkin/sessions').json()['recent']
+        row = next(x for x in recent if x['id'] == sid)
+        self.assertEqual(row['closed_reason'], 'replaced')
+        self.assertEqual(row['answered_count'], 2)
+        self.assertTrue(row['unfinished_fileable'])
+
+    def test_a_late_save_needs_a_form_opened_on_this_ipad_closed_moments_ago_and_not_filed(self):
+        from apps.mobile_api import check_in
+        sid = self._open_form({'reason': 'Cough'})
+        self._sent_session_id(patient=self.other_patient)
+        CheckInSession.objects.filter(pk=sid).update(
+            closed_at=timezone.now() - datetime.timedelta(seconds=check_in.LATE_SAVE_SECONDS + 5))
+        self.assertEqual(self._draft(sid, {'reason': 'Late'}).status_code, 409)
+        CheckInSession.objects.filter(pk=sid).update(closed_at=timezone.now())
+        self.assertEqual(self._draft(sid, {}).json()['saved'], 0)          # never emptied
+        self.assertEqual(json.loads(CheckInSession.objects.get(pk=sid).answers), {'reason': 'Cough'})
+        self._login(self.team_nurse)
+        self.assertEqual(self._post('/api/checkin/session/%d/file-unfinished' % sid).status_code, 200)
+        self.assertEqual(self._draft(sid, {'reason': 'After filing'}).status_code, 409)
+        # A form the patient never opened takes nothing.
+        waiting = self._sent_ids(['checkin'], client_uuid='never-opened')[0]
+        self._sent_session_id(patient=self.other_patient)
+        self.assertEqual(self._draft(waiting, {'reason': 'x'}).status_code, 409)
+        # Nor does another iPad.
+        _, other_token = self._pair('Back office iPad')
+        self.assertEqual(self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid,
+                                          {'answers': {'reason': 'x'}}, token=other_token).status_code, 404)
+
+    def test_taken_back_says_so_and_still_takes_the_last_save(self):
+        sid = self._open_form({'reason': 'Cough'})
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/cancel' % sid)
+        row = CheckInSession.objects.get(pk=sid)
+        self.assertEqual(json.loads(row.kiosk_data)['closed_by'], 'taken_back')
+        self.assertEqual(self._draft(sid, {'reason': 'Cough', 'other': 'More'}).status_code, 200)
+        self.assertEqual(len(json.loads(CheckInSession.objects.get(pk=sid).answers)), 2)
+
+    def test_walking_away_carries_the_answers(self):
+        sid = self._open_form({'reason': 'Cough'})
+        response = self._kiosk_post('/api/checkin/kiosk/session/%d/abandon' % sid,
+                                    {'answers': {'reason': 'Cough', 'other': 'Dizzy', 'phone': '1'}})
+        self.assertEqual(response.status_code, 200, response.content)
+        row = CheckInSession.objects.get(pk=sid)
+        self.assertEqual(row.status, 'abandoned')
+        self.assertEqual(json.loads(row.answers), {'reason': 'Cough', 'other': 'Dizzy'})
+        # An older iPad sends nothing: the saved answers stay.
+        sid2 = self._sent_ids(['checkin'], client_uuid='second')[0]
+        self.assertEqual(self._verify(sid2).status_code, 200)
+        self.assertEqual(self._draft(sid2, {'reason': 'Second'}).status_code, 200)
+        self._kiosk_post('/api/checkin/kiosk/session/%d/abandon' % sid2)
+        self.assertEqual(json.loads(CheckInSession.objects.get(pk=sid2).answers), {'reason': 'Second'})
+
+    def test_send_again_reads_the_stopped_form_when_the_patient_starts(self):
+        sid = self._open_form({'reason': 'Cough'})
+        again = self._sent_ids(['checkin'], client_uuid='again')[0]       # the same patient, sent again
+        self.assertEqual(json.loads(CheckInSession.objects.get(pk=sid).kiosk_data)['closed_by'], 'resent')
+        self.assertEqual(self._draft(sid, {'reason': 'Cough', 'other': 'Knee pain too'}).status_code, 200)
+        self.assertEqual(self._verify(again).status_code, 200)
+        opened = self._kiosk_get('/api/checkin/kiosk/current').json()['session']
+        self.assertEqual(opened['draft'], {'reason': 'Cough', 'other': 'Knee pain too'})
+
+    def test_the_unfinished_document_says_why_without_naming_anyone(self):
+        sid = self._open_form({'reason': 'Cough'})
+        self._sent_session_id(patient=self.other_patient)
+        self._login(self.team_nurse)
+        response = self._post('/api/checkin/session/%d/file-unfinished' % sid)
+        self.assertEqual(response.status_code, 200, response.content)
+        text = Document.objects.get(pk=response.json()['session']['document_id']).extracted_text
+        self.assertIn('NOT FINISHED: closed when new forms were sent to the iPad', text)
+        self.assertNotIn(self.other_patient.username, text)
+
+
 class CheckInPlaceTests(_HandOffBase):
     """Where the patient is in the form (owner 2026-12-03, "build 1 by
     question"): the iPad adds its place to the poll it already makes, and the

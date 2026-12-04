@@ -89,6 +89,7 @@ FILL_MINUTES = 60          # started, not yet submitted
 VERIFY_ATTEMPTS = 3
 PHOTO_MAX_BYTES = 15 * 1024 * 1024
 PHOTO_MAX_SIDE = 1200
+LATE_SAVE_SECONDS = 120    # a closed form still takes the iPad's last save
 RECENT_HOURS = 12          # closed sessions still listed, so the Mac can say what happened
 _CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'  # no 0/O, 1/I/L
 OPEN = ('waiting', 'verified')
@@ -336,6 +337,61 @@ def _resumable(definition, raw, kiosk):
     return {}
 
 
+_DROPPABLE = ('bad_value', 'too_long')
+
+
+def _draft_answers(definition, raw, kiosk):
+    """A draft's answers, keeping what passes (2026-12-04): the iPad saves as
+    the patient types, so a half-typed phone number or email costs that one
+    answer, not the whole save. (answers, dropped keys). A body that isn't
+    answers, or names a question the form doesn't have, still raises
+    AnswerError: that is a mismatch, not something half typed."""
+    if not isinstance(raw, dict):
+        raise forms.AnswerError('not_an_object')
+    raw = dict(raw)
+    context = kiosk.get('context') or {}
+    dropped = []
+    while True:
+        try:
+            return forms.clean_answers(definition, raw, context, kiosk, partial=True), dropped
+        except forms.AnswerError as error:
+            if error.code not in _DROPPABLE or not error.field or error.field not in raw:
+                raise
+            raw.pop(error.field)
+            dropped.append(error.field)
+
+
+def _takes_late_save(session, now):
+    """A form this iPad had open that closed in the last two minutes (taken
+    back, closed by a new send, walked away from, out of time) still takes
+    the iPad's last save (2026-12-04): the iPad hears of the closing at its
+    next poll, up to 10 seconds later, and what the patient entered meanwhile
+    used to be refused and lost. Never a filed form; the form stays closed."""
+    return (session.status in STOPPED and session.verified_at is not None
+            and session.document_id is None and session.closed_at is not None
+            and now - session.closed_at <= datetime.timedelta(seconds=LATE_SAVE_SECONDS))
+
+
+def _refresh_resume(session, now):
+    """Send Again's answers read again as the patient starts (2026-12-04):
+    the form it picks up from may have taken the iPad's last save after this
+    one was sent (a form closed moments before). Only for a form with nothing
+    of its own yet: one that was waiting for a date of birth, or the next
+    form of a hand-off. True when the answers changed."""
+    kiosk = _kiosk_data(session)
+    definition = _definition(session, kiosk)
+    if definition is None:
+        return False
+    source, answers = _stopped_answers(session.patient, definition, kiosk, now)
+    if source is None or source.id >= session.id or answers == _json_dict(session.answers):
+        return False
+    kiosk['resumed'] = {'from': source.id, 'answers': len(answers)}
+    session.answers = json.dumps(answers)
+    session.kiosk_data = json.dumps(kiosk)
+    _log('checkin_resumed', session_id=session.id, from_session=source.id, answers=len(answers), at='start')
+    return True
+
+
 def _expire_if_due(session, now=None):
     deadline = _deadline(session)
     if deadline is not None and (now or timezone.now()) >= deadline:
@@ -410,6 +466,9 @@ def session_json(session, include_answers=False, viewer=None):
         answers = _json_dict(session.answers)
         data['answered_count'] = len(answers)
         data['unfinished_fileable'] = bool(answers) and fileable_unfinished(session, definition)
+        # Why a form closed at the front desk did (2026-12-04): taken_back,
+        # replaced (the iPad was sent another patient's forms) or resent.
+        data['closed_reason'] = _kiosk_data(session).get('closed_by')
     place = place_json(session)
     if place is not None:
         data['place'] = place
@@ -989,7 +1048,10 @@ def kiosk_verify(request, session_id):
             return _refuse('no_match', 400, attempts_left=VERIFY_ATTEMPTS - session.verify_attempts)
         session.status = 'verified'
         session.verified_at = timezone.now()
-        session.save(update_fields=['status', 'verified_at'])
+        fields = ['status', 'verified_at']
+        if _refresh_resume(session, session.verified_at):
+            fields += ['answers', 'kiosk_data']
+        session.save(update_fields=fields)
     _log('checkin_verified', session_id=session.id)
     return JsonResponse(dict(success=True, session=_kiosk_session_json(session)))
 
@@ -1318,7 +1380,10 @@ def _open_next(session, now):
         return None
     nxt.status = 'verified'
     nxt.verified_at = now
-    nxt.save(update_fields=['status', 'verified_at'])
+    fields = ['status', 'verified_at']
+    if _refresh_resume(nxt, now):
+        fields += ['answers', 'kiosk_data']
+    nxt.save(update_fields=fields)
     return nxt.id
 
 
@@ -1326,7 +1391,10 @@ def _open_next(session, now):
 def kiosk_draft(request, session_id):
     """POST {answers} -> the answers so far, kept while the form is open, so
     a patient called in mid-form carries on where they stopped. Counts as
-    activity for the form's time limit. Required questions aren't checked."""
+    activity for the form's time limit. Required questions aren't checked,
+    and an answer that fails its check is dropped rather than refusing the
+    save (`dropped`). A form closed in the last two minutes still takes this
+    iPad's last save (`_takes_late_save`; `closed: true`)."""
     if request.method != 'POST':
         return _refuse('method_not_allowed', 405)
     device = _device_for(request)
@@ -1339,20 +1407,32 @@ def kiosk_draft(request, session_id):
         session = _device_session(device, session_id, lock=True)
         if session is None:
             return _not_found()
-        if session.status != 'verified' or _expire_if_due(session):
+        now = timezone.now()
+        if session.status == 'verified':
+            _expire_if_due(session, now)       # just ran out of time: a late save below
+        late = session.status != 'verified'
+        if late and not _takes_late_save(session, now):
             return _refuse('not_open', 409, status=session.status)
         kiosk = _kiosk_data(session)
         definition = _definition(session, kiosk)
         try:
-            answers = forms.clean_answers(definition, body.get('answers', {}), kiosk.get('context') or {},
-                                          kiosk, partial=True)
+            answers, dropped = _draft_answers(definition, body.get('answers', {}), kiosk)
         except forms.AnswerError as error:
             return _refuse(error.code, 400, field=error.field)
-        kiosk['draft_at'] = timezone.now().isoformat()
+        if late and not answers:
+            # A closed form never loses what it holds to an empty save.
+            return JsonResponse({'success': True, 'saved': 0, 'closed': True, 'dropped': dropped})
         session.answers = json.dumps(answers)
-        session.kiosk_data = json.dumps(kiosk)
-        session.save(update_fields=['answers', 'kiosk_data'])
-    return JsonResponse({'success': True, 'saved': len(answers)})
+        fields = ['answers']
+        if not late:
+            kiosk['draft_at'] = now.isoformat()
+            session.kiosk_data = json.dumps(kiosk)
+            fields.append('kiosk_data')
+        session.save(update_fields=fields)
+    if late:
+        _log('checkin_late_save', session_id=session.id, status=session.status, answers=len(answers),
+             dropped=len(dropped))
+    return JsonResponse({'success': True, 'saved': len(answers), 'closed': late, 'dropped': dropped})
 
 
 def _clean_drawing(raw):
@@ -1457,23 +1537,40 @@ def _place_photo(doc, session):
 
 @csrf_exempt
 def kiosk_abandon(request, session_id):
-    """POST -> the patient walked away mid-form (the iPad's idle timer).
-    Nothing was filed; the Mac can send the form again."""
+    """POST [{answers}] -> the patient walked away mid-form (the iPad's idle
+    timer). Nothing was filed; the Mac can send the form again or file what
+    was answered. `answers` (2026-12-04): what was on screen and not saved
+    yet, kept with the form (an older iPad sends none)."""
     if request.method != 'POST':
         return _refuse('method_not_allowed', 405)
     device = _device_for(request)
     if device is None:
         return _unpaired()
+    raw = _body(request).get('answers')
     with transaction.atomic():
         session = _device_session(device, session_id, lock=True)
         if session is None:
             return _not_found()
+        now = timezone.now()
+        kept = None
+        if raw and (session.status == 'verified' or _takes_late_save(session, now)):
+            kiosk = _kiosk_data(session)
+            try:
+                kept, _ = _draft_answers(_definition(session, kiosk), raw, kiosk)
+            except forms.AnswerError:
+                kept = None
+        fields = ['answers'] if kept else []
+        if kept:
+            session.answers = json.dumps(kept)
         if session.status in OPEN:
             session.status = 'abandoned'
-            session.closed_at = timezone.now()
-            session.save(update_fields=['status', 'closed_at'])
+            session.closed_at = now
+            fields += ['status', 'closed_at']
+        if fields:
+            session.save(update_fields=fields)
+        if 'status' in fields:
             rest = _close_rest(session, 'abandoned', session.closed_at)
-            _log('checkin_abandoned', session_id=session.id, also=rest)
+            _log('checkin_abandoned', session_id=session.id, also=rest, answers=len(kept or {}))
     return JsonResponse({'success': True, 'status': session.status})
 
 
@@ -1739,8 +1836,16 @@ def mobile_check_in_send(request, patient_id):
                 return _refuse('device_not_paired', 409)
             if needed and (device.app_build or 0) < needed:
                 return _refuse('update_ipad', 409, min_app_build=needed, app_build=device.app_build)
-            replaced = list(CheckInSession.objects.filter(device=device, status__in=OPEN).values_list('id', flat=True))
-            CheckInSession.objects.filter(id__in=replaced).update(status='cancelled', closed_at=now)
+            # Whatever was open on this iPad closes. Each remembers why
+            # (2026-12-04): its patient's chart says so, and the iPad's last
+            # save still reaches it (`_takes_late_save`).
+            replaced = []
+            for row in CheckInSession.objects.select_for_update().filter(device=device, status__in=OPEN):
+                kiosk_row = _kiosk_data(row)
+                kiosk_row['closed_by'] = 'resent' if row.patient_id == patient.id else 'replaced'
+                row.status, row.closed_at, row.kiosk_data = 'cancelled', now, json.dumps(kiosk_row)
+                row.save(update_fields=['status', 'closed_at', 'kiosk_data'])
+                replaced.append(row.id)
             sessions = []
             resumed = []
             for definition in definitions:
@@ -1855,9 +1960,12 @@ def mobile_check_in_cancel(request, session_id):
         if session is None:
             return _not_found()
         if session.status in OPEN:
+            kiosk = _kiosk_data(session)
+            kiosk['closed_by'] = 'taken_back'
             session.status = 'cancelled'
             session.closed_at = timezone.now()
-            session.save(update_fields=['status', 'closed_at'])
+            session.kiosk_data = json.dumps(kiosk)
+            session.save(update_fields=['status', 'closed_at', 'kiosk_data'])
             rest = _close_rest(session, 'cancelled', session.closed_at)
             _log('checkin_cancelled', session_id=session.id, actor_id=request.user.id, also=rest)
     return JsonResponse({'success': True, 'session': session_json(session)})
@@ -1868,6 +1976,14 @@ UNFINISHED_WHY = {
     'abandoned': 'the iPad was left untouched and closed the form',
     'expired': 'the form ran out of time',
 }
+
+
+def _unfinished_why(session, kiosk):
+    """Why a stopped form stopped, for the unfinished document. Never names
+    another patient."""
+    if session.status == 'cancelled' and kiosk.get('closed_by') in ('replaced', 'resent'):
+        return 'closed when new forms were sent to the iPad'
+    return UNFINISHED_WHY.get(session.status, 'stopped')
 
 
 def unfinished_counts(definition, answers, context):
@@ -1921,7 +2037,7 @@ def mobile_check_in_file_unfinished(request, session_id):
             return _refuse('nothing_answered', 409)
         now = timezone.now()
         session.document = _file_form(session, definition, answers, now, unfinished={
-            'answered': answered, 'shown': shown, 'why': UNFINISHED_WHY.get(session.status, 'stopped'),
+            'answered': answered, 'shown': shown, 'why': _unfinished_why(session, kiosk),
             'filed_by': request.user})
         session.save(update_fields=['document'])
         touch_patient_stamp(session.patient_id)
