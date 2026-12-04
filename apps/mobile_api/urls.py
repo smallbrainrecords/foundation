@@ -8,6 +8,7 @@ from . import waiting_faxes
 from . import chart_fax
 from . import offline_copy
 from . import screening
+from . import registration
 
 urlpatterns = [
     url(r'^healthz/?$', views.mobile_healthz),
@@ -54,6 +55,15 @@ urlpatterns = [
     url(r'^checkin/session/(?P<session_id>\d+)/apply$', check_in.mobile_check_in_apply),
     url(r'^checkin/session/(?P<session_id>\d+)/results$', check_in.mobile_check_in_results),
     url(r'^checkin/session/(?P<session_id>\d+)/drawing/(?P<field_key>[a-z0-9_]+)$', check_in.mobile_check_in_drawing),
+    # Registration on the check-in iPad (2026-12-03); see apps/mobile_api/registration.py.
+    url(r'^patient/(?P<patient_id>\d+)/registration$', registration.mobile_registration),
+    url(r'^patient/(?P<patient_id>\d+)/registration/revoke$', registration.mobile_registration_revoke),
+    url(r'^patient/(?P<patient_id>\d+)/registration/paper$', registration.mobile_registration_paper),
+    url(r'^patient/(?P<patient_id>\d+)/registration/openemr$', registration.mobile_registration_openemr),
+    url(r'^patient/(?P<patient_id>\d+)/registration/conflict/(?P<item_id>\d+)$',
+        registration.mobile_registration_conflict),
+    url(r'^registration/changes$', registration.mobile_registration_changes),
+    url(r'^registration/blank$', registration.mobile_registration_blank),
     # User profile self-update (mirrors macOS AuthService.updateUserProfile)
     # + signature upload (multipart, self-only).
     url(r'^user/(?P<user_id>\d+)/update/$', views.mobile_update_user),

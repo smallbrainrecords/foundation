@@ -2686,3 +2686,262 @@ class ScreeningRecordsRequest(models.Model):
     class Meta:
         indexes = [models.Index(fields=['patient', 'screening', 'created_at'], name='emr_recordsreq_pat'),
                    models.Index(fields=['status', 'sent_at'], name='emr_recordsreq_status')]
+
+
+# ---------------------------------------------------------------------------
+# Registration (2026-12-03; SBR1 PLAN_REGISTRATION_FORMS_2026-12.md).
+#
+# What the check-in iPad's registration forms collect and what staff keep on
+# a chart: address, insurance, a minor's parents, a patient advocate, contact
+# preferences, signed consents, the people the practice may talk with,
+# records releases, the adults a parent lets bring a child, photo ID, and the
+# queue of changes for OpenEMR once it is live. Written only by
+# `apps.mobile_api.registration` (and the check-in submit it is called from).
+# Rows are never deleted by app code: a revoked, replaced or expired row
+# stays, marked, with who and when.
+# ---------------------------------------------------------------------------
+
+REGISTRATION_SOURCES = ('openemr', 'check_in', 'staff', 'paper')
+
+
+class PatientAddress(models.Model):
+    """One address of a patient: 'home', 'home2' (a child who lives in two
+    homes) or 'mailing'.
+
+    `source` says where the value came from. A value imported from OpenEMR
+    and not yet confirmed has `confirmed_at` null. `openemr_fingerprint` is
+    the hash of what OpenEMR said at the last import, so the next import can
+    tell "OpenEMR still says what it said when the patient confirmed" (keep
+    the patient's value) from "OpenEMR changed since" (show OpenEMR's).
+    """
+    patient = models.ForeignKey(User, related_name='registration_addresses', on_delete=models.CASCADE)
+    kind = models.CharField(max_length=10, default='home')
+    line1 = models.CharField(max_length=200, blank=True, default='')
+    line2 = models.CharField(max_length=200, blank=True, default='')
+    city = models.CharField(max_length=100, blank=True, default='')
+    state = models.CharField(max_length=2, blank=True, default='')
+    zip_code = models.CharField(max_length=10, blank=True, default='')
+    source = models.CharField(max_length=10, default='check_in')
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    openemr_fingerprint = models.CharField(max_length=64, blank=True, default='')
+    updated_at = models.DateTimeField(default=timezone.now)
+    updated_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+
+    class Meta:
+        unique_together = [('patient', 'kind')]
+
+
+class PatientCoverage(models.Model):
+    """One insurance coverage of a patient: rank 'primary', 'secondary' or
+    'third'. `active` false = the patient said they no longer have it. The
+    card's photos are a chart document (`card_document`, Registration label).
+    Fingerprint rule as `PatientAddress`."""
+    patient = models.ForeignKey(User, related_name='registration_coverages', on_delete=models.CASCADE)
+    rank = models.CharField(max_length=10, default='primary')
+    active = models.BooleanField(default=True)
+    payer = models.CharField(max_length=200, blank=True, default='')
+    plan = models.CharField(max_length=200, blank=True, default='')
+    member_id = models.CharField(max_length=60, blank=True, default='')
+    group_number = models.CharField(max_length=60, blank=True, default='')
+    subscriber_name = models.CharField(max_length=200, blank=True, default='')
+    subscriber_dob = models.DateField(null=True, blank=True)
+    subscriber_relationship = models.CharField(max_length=40, blank=True, default='')
+    rx_bin = models.CharField(max_length=20, blank=True, default='')
+    rx_pcn = models.CharField(max_length=20, blank=True, default='')
+    rx_group = models.CharField(max_length=40, blank=True, default='')
+    card_document = models.ForeignKey('Document', null=True, blank=True, related_name='+',
+                                      on_delete=models.SET_NULL)
+    card_photographed_at = models.DateTimeField(null=True, blank=True)
+    source = models.CharField(max_length=10, default='check_in')
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    openemr_fingerprint = models.CharField(max_length=64, blank=True, default='')
+    updated_at = models.DateTimeField(default=timezone.now)
+    updated_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+
+    class Meta:
+        unique_together = [('patient', 'rank')]
+
+
+class PatientParent(models.Model):
+    """One of a minor's parents, step-parents included (owner 2026-12-03).
+    `legal` is "a legal parent or court-appointed guardian": a step-parent by
+    marriage alone is not (counsel, 2026-12-03). `ended_at` is set when the
+    list is replaced or the patient turns 18; the row stays as history."""
+    patient = models.ForeignKey(User, related_name='registration_parents', on_delete=models.CASCADE)
+    position = models.PositiveSmallIntegerField(default=1)
+    name = models.CharField(max_length=200)
+    relationship = models.CharField(max_length=40, blank=True, default='')
+    legal = models.BooleanField(default=False)
+    lives_with = models.CharField(max_length=10, blank=True, default='')
+    phone = models.CharField(max_length=20, blank=True, default='')
+    email = models.CharField(max_length=254, blank=True, default='')
+    address = models.CharField(max_length=300, blank=True, default='')
+    carries_insurance = models.BooleanField(default=False)
+    pays_bills = models.BooleanField(default=False)
+    linked_user = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    court_order = models.BooleanField(default=False)
+    court_order_document = models.ForeignKey('Document', null=True, blank=True, related_name='+',
+                                             on_delete=models.SET_NULL)
+    foster_card_document = models.ForeignKey('Document', null=True, blank=True, related_name='+',
+                                             on_delete=models.SET_NULL)
+    source = models.CharField(max_length=10, default='check_in')
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
+    ended_reason = models.CharField(max_length=20, blank=True, default='')
+
+
+class PatientAdvocate(models.Model):
+    """The patient advocate (health care power of attorney) a patient named.
+    Their authority takes effect only as MCL 700.5508 says; this row records
+    who, not that it is in effect. `document` is the scanned designation."""
+    patient = models.OneToOneField(User, related_name='registration_advocate', on_delete=models.CASCADE)
+    has_advocate = models.CharField(max_length=10, default='unknown')
+    name = models.CharField(max_length=200, blank=True, default='')
+    relationship = models.CharField(max_length=40, blank=True, default='')
+    phone = models.CharField(max_length=20, blank=True, default='')
+    wants_information = models.BooleanField(default=False)
+    document = models.ForeignKey('Document', null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    source = models.CharField(max_length=10, default='check_in')
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+
+
+class ContactPreference(models.Model):
+    """How the patient wants to be contacted ("How we contact you"), and the
+    emergency contact. An emergency contact alone may not hear about care;
+    that is `SharingContact`."""
+    patient = models.OneToOneField(User, related_name='registration_contact', on_delete=models.CASCADE)
+    detailed_voicemail = models.BooleanField(default=False)
+    texts = models.BooleanField(default=False)
+    email_ok = models.BooleanField(default=False)
+    emergency_name = models.CharField(max_length=200, blank=True, default='')
+    emergency_relationship = models.CharField(max_length=40, blank=True, default='')
+    emergency_phone = models.CharField(max_length=20, blank=True, default='')
+    guarantor_name = models.CharField(max_length=200, blank=True, default='')
+    guarantor_relationship = models.CharField(max_length=40, blank=True, default='')
+    guarantor_phone = models.CharField(max_length=20, blank=True, default='')
+    guarantor_address = models.CharField(max_length=300, blank=True, default='')
+    source = models.CharField(max_length=10, default='check_in')
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+
+
+class ConsentRecord(models.Model):
+    """One signed document: 'registration' (care, payment, privacy notice,
+    contact), 'sharing_people', 'records_release', 'minor_parents',
+    'minor_adults'. Keeps the form version and the SHA-256 of the exact text
+    shown, the signer and their authority, and the filed PDF. A revoked or
+    expired consent stays, marked. `paper` = signed on paper and scanned."""
+    patient = models.ForeignKey(User, related_name='registration_consents', on_delete=models.CASCADE)
+    kind = models.CharField(max_length=20)
+    form_key = models.CharField(max_length=40, blank=True, default='')
+    form_version = models.PositiveIntegerField(default=1)
+    text_sha256 = models.CharField(max_length=64, blank=True, default='')
+    signer_name = models.CharField(max_length=200, blank=True, default='')
+    signer_relationship = models.CharField(max_length=40, blank=True, default='')
+    paper = models.BooleanField(default=False)
+    session = models.ForeignKey('CheckInSession', null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    document = models.ForeignKey('Document', null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    device_name = models.CharField(max_length=100, blank=True, default='')
+    signed_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    revoke_note = models.CharField(max_length=300, blank=True, default='')
+    recorded_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+
+
+class SharingContact(models.Model):
+    """A person the practice may talk with about the patient's care (HIPAA
+    164.510(b)), from a signed 'sharing_people' consent. `hears`:
+    'everything' or 'appointments_billing'."""
+    patient = models.ForeignKey(User, related_name='registration_sharing', on_delete=models.CASCADE)
+    consent = models.ForeignKey(ConsentRecord, null=True, blank=True, related_name='contacts',
+                                on_delete=models.SET_NULL)
+    name = models.CharField(max_length=200)
+    relationship = models.CharField(max_length=40, blank=True, default='')
+    phone = models.CharField(max_length=20, blank=True, default='')
+    hears = models.CharField(max_length=24, default='everything')
+    voicemail = models.BooleanField(default=False)
+    pickup = models.BooleanField(default=False)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    revoke_note = models.CharField(max_length=300, blank=True, default='')
+
+
+class RecordRelease(models.Model):
+    """A HIPAA authorization to send records to one recipient who is not
+    treating the patient (45 CFR 164.508), from a signed 'records_release'
+    consent. `parts` and `sensitive` are JSON lists."""
+    patient = models.ForeignKey(User, related_name='registration_releases', on_delete=models.CASCADE)
+    consent = models.ForeignKey(ConsentRecord, null=True, blank=True, related_name='releases',
+                                on_delete=models.SET_NULL)
+    fax_recipient = models.ForeignKey('FaxRecipient', null=True, blank=True, related_name='+',
+                                      on_delete=models.SET_NULL)
+    recipient_name = models.CharField(max_length=255)
+    recipient_detail = models.CharField(max_length=300, blank=True, default='')
+    scope = models.CharField(max_length=10, default='whole')
+    date_from = models.DateField(null=True, blank=True)
+    date_to = models.DateField(null=True, blank=True)
+    parts = models.TextField(default='[]')
+    purpose = models.CharField(max_length=100, blank=True, default='')
+    sensitive = models.TextField(default='[]')
+    expires_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    revoke_note = models.CharField(max_length=300, blank=True, default='')
+
+
+class MinorCareAdult(models.Model):
+    """An adult a minor's legal parent or guardian lets bring the child and
+    agree to the care marked (`may_agree_to`, JSON list), from a signed
+    'minor_adults' consent. Lasts 180 days (MCL 700.5103); counsel agreed
+    2026-12-03 that it may be signed on the iPad."""
+    patient = models.ForeignKey(User, related_name='registration_minor_adults', on_delete=models.CASCADE)
+    consent = models.ForeignKey(ConsentRecord, null=True, blank=True, related_name='adults',
+                                on_delete=models.SET_NULL)
+    name = models.CharField(max_length=200)
+    relationship = models.CharField(max_length=40, blank=True, default='')
+    phone = models.CharField(max_length=20, blank=True, default='')
+    may_agree_to = models.TextField(default='[]')
+    id_document = models.ForeignKey('Document', null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    revoke_note = models.CharField(max_length=300, blank=True, default='')
+
+
+class PhotoIdRecord(models.Model):
+    """A photographed photo ID: the patient's, or for a minor the signing
+    parent's or a listed adult's (`whose`, `whose_name`). The license number
+    is never stored as data; it is only in the filed image. The name and
+    date of birth read from the barcode are compared with the chart and the
+    results kept (`name_matches`, `dob_matches`; null when not read)."""
+    patient = models.ForeignKey(User, related_name='registration_photo_ids', on_delete=models.CASCADE)
+    whose = models.CharField(max_length=10, default='patient')
+    whose_name = models.CharField(max_length=200, blank=True, default='')
+    kind = models.CharField(max_length=12, default='license')
+    issuing_state = models.CharField(max_length=2, blank=True, default='')
+    expires_on = models.DateField(null=True, blank=True)
+    name_matches = models.BooleanField(null=True, blank=True)
+    dob_matches = models.BooleanField(null=True, blank=True)
+    document = models.ForeignKey('Document', null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    session = models.ForeignKey('CheckInSession', null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    photographed_at = models.DateTimeField(default=timezone.now)
+
+
+class OpenEMRSyncItem(models.Model):
+    """One change waiting to be written to OpenEMR once it is live (owner
+    2026-12-03: synchronize after the migration). `kind`: 'address',
+    'coverage', 'contact', 'parents', 'document'. `payload` is JSON of the
+    values to write; `fields` the field names (the log names fields, never
+    values). `status`: 'queued', 'sent', 'refused', 'conflict'. Nothing is
+    queued while OPENEMR_SYNC_ENABLED is off."""
+    patient = models.ForeignKey(User, related_name='openemr_sync_items', on_delete=models.CASCADE)
+    kind = models.CharField(max_length=12)
+    payload = models.TextField(default='{}')
+    fields = models.TextField(default='[]')
+    status = models.CharField(max_length=10, default='queued', db_index=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    last_error = models.CharField(max_length=300, blank=True, default='')
+    created_at = models.DateTimeField(default=timezone.now)
+    sent_at = models.DateTimeField(null=True, blank=True)

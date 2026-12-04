@@ -3706,6 +3706,11 @@ class StampCoverageSweepTests(TestCase):
         'mobile_offline_files',
         'mobile_offline_file_urls',
         'mobile_patient_screenings',
+        # Registration (2026-12-03): what is on file, the changes list, a
+        # blank form to print.
+        'mobile_registration',
+        'mobile_registration_changes',
+        'mobile_registration_blank',
     }
 
     @staticmethod
@@ -3736,9 +3741,10 @@ class StampCoverageSweepTests(TestCase):
         self.assertGreaterEqual(
             len(callbacks), 40,
             'mobile_api URL enumeration looks broken (too few views)')
-        # Raised from 120 on 2026-11-18 (waiting faxes, chart fax): the API
-        # outgrew it; the bound only guards against a broken enumeration.
-        self.assertLessEqual(len(callbacks), 160)
+        # Raised from 120 on 2026-11-18 (waiting faxes, chart fax), and from
+        # 160 on 2026-12-03 (registration): the API outgrew it; the bound
+        # only guards against a broken enumeration.
+        self.assertLessEqual(len(callbacks), 200)
 
         unaccounted = []
         multi = []
@@ -11313,7 +11319,9 @@ class CheckInHandOffTests(_HandOffBase):
         cases = [
             (['checkin', 'checkin'], 'repeated_form'),
             (['checkin', 'nope'], 'unknown_form'),
-            (['checkin', 'annual', 'phq9', 'gad7', 'photo', 'awv'], 'too_many_forms'),
+            # Eight a hand-off since registration (2026-12-03).
+            (['checkin', 'annual', 'phq9', 'gad7', 'photo', 'coverage', 'registration', 'sharing',
+              'records_from_others'], 'too_many_forms'),
             (['awv', 'phq9'], 'form_included'),
         ]
         for n, (keys, error) in enumerate(cases):
@@ -12001,7 +12009,8 @@ class CheckInPhysicalFormTests(TestCase):
                          (True, 18, False, 93, True))
         self.assertEqual((listed['awv']['medicare_only'], listed['awv']['non_medicare_only'],
                           listed['awv']['min_age']), (True, False, None))
-        self.assertEqual(list(listed), ['checkin', 'annual', 'awv', 'physical', 'phq9', 'gad7', 'photo'])
+        self.assertEqual([k for k in listed if not listed[k]['registration']],
+                         ['checkin', 'annual', 'awv', 'physical', 'phq9', 'gad7', 'photo'])
 
 
 class CheckInPhysicalTests(_HandOffBase):
@@ -14152,6 +14161,7 @@ class CommandStampSweepTests(TestCase):
         'report_search_list_timing': 'read-only report',
         'screening_from_check_ins': 'screening rows, which no chart copy holds (the app reads the screening list)',
         'sync_team': 'access, which every offline chart list carries',
+        'sync_openemr_registration': 'sends to OpenEMR; only the outbox row changes, never a chart',
         'todo_stats': 'read-only report',
         'user_stats': 'read-only report',
     }

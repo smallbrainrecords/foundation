@@ -69,9 +69,11 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
 from emr import check_in_forms as forms
+from emr import registration
 from emr import screening_check_in
 from emr import simple_pdf
-from emr.models import (CheckInDevice, CheckInResult, CheckInSession, Document, MyStoryTab, MyStoryTextComponent,
+from emr.models import (CheckInDevice, CheckInResult, CheckInSession, Document, FaxRecipient, MyStoryTab,
+                        MyStoryTextComponent,
                         MyStoryTextComponentEntry, PatientController, PortraitHistory, UserProfile)
 from emr.mutation_stamp import touch_patient_stamp
 from emr.portrait_history import set_new_portrait
@@ -98,8 +100,8 @@ STOPPED = ('abandoned', 'cancelled', 'expired')
 # Never carried into another form: a memory test is taken in one sitting,
 # with a word list chosen for that send, and a drawing belongs to the form
 # that stored it.
-_NOT_RESUMED = ('word_registration', 'word_recall', 'drawing')
-MAX_FORMS_PER_SEND = 5
+_NOT_RESUMED = ('word_registration', 'word_recall', 'drawing', 'signature', 'card_photo')
+MAX_FORMS_PER_SEND = 8      # registration (2026-12-03) can add up to five short forms
 # The first Small Brain Check-In build with the between-forms screen and the
 # AWV's answer types. Both clinic iPads must run it before either is used.
 MULTI_FORM_MIN_APP_BUILD = 92
@@ -143,7 +145,32 @@ def _offered(key):
         return awv_enabled()
     if key == 'physical':
         return physical_enabled()
+    if forms.FORMS[key].get('registration'):
+        # Registration forms (2026-12-03): off until REGISTRATION_FORMS_ENABLED;
+        # the teen page has its own switch (later phase).
+        if key == 'teen_private':
+            return registration.enabled() and bool(getattr(settings, 'TEEN_PRIVATE_FORM_ENABLED', False))
+        return registration.enabled()
     return True
+
+
+def _definition(session, kiosk=None):
+    """The form as this patient was sent it: the facts kept with the
+    session (names, the insurance line, the practice's numbers) filled in.
+    Every route that reads or checks a form's fields uses this, so a choice
+    built from facts ("Who brought Sam today?") checks against the options
+    the patient saw."""
+    definition = forms.form(session.form_key)
+    facts = (kiosk if kiosk is not None else _kiosk_data(session)).get('facts')
+    return forms.personalize(definition, facts) if facts else definition
+
+
+def _ref_of(field, value):
+    """The upload ref an image answer carries (a drawing or signature is
+    the ref itself; a card photo is {ref, barcode?})."""
+    if field['type'] == 'card_photo':
+        return value.get('ref') if isinstance(value, dict) else None
+    return value
 
 
 def enabled():
@@ -347,8 +374,11 @@ def device_json(device, now=None):
     }
 
 
-def session_json(session, include_answers=False):
-    definition = forms.form(session.form_key)
+PRIVATE_READERS = ('physician', 'mid-level')
+
+
+def session_json(session, include_answers=False, viewer=None):
+    definition = _definition(session)
     data = {
         'id': session.id,
         'patient_id': session.patient_id,
@@ -377,6 +407,11 @@ def session_json(session, include_answers=False):
     place = place_json(session)
     if place is not None:
         data['place'] = place
+    if include_answers and definition and definition.get('private') and \
+            getattr(_profile(viewer), 'role', None) not in PRIVATE_READERS:
+        # A teen's private page: physicians and mid-levels only.
+        data['private'] = True
+        include_answers = False
     if include_answers:
         answers = _json_dict(session.answers)
         kiosk = _kiosk_data(session)
@@ -387,7 +422,8 @@ def session_json(session, include_answers=False):
         ]
         profile = _profile(session.patient)
         data['proposed'] = _proposed_changes(session.patient, profile, answers)
-        data['flags'] = forms.flags(definition, answers, context, kiosk) if definition else []
+        data['flags'] = (forms.flags(definition, answers, context, kiosk) if definition else []) + \
+            list(kiosk.get('registration_notes') or [])
         data['urgent'] = forms.urgent(definition, answers, context) if definition else []
         data['scores'] = [{'key': x['key'], 'name': x['name'], 'total': x['total'], 'band': x['band'],
                            'flagged': x['flagged']}
@@ -821,8 +857,10 @@ def _batch_json(session):
     ids = [i for i, _ in keys]
     index = ids.index(session.id)
     nxt = forms.FORMS.get(keys[index + 1][1]) if index + 1 < len(keys) else None
+    facts = _kiosk_data(session).get('facts')
     return {'index': index + 1, 'count': len(keys),
-            'next_title': nxt['title'] if nxt else None,
+            'next_title': (forms.personalize({'title': nxt['title'], 'pages': []}, facts)['title']
+                           if facts else nxt['title']) if nxt else None,
             'next_minutes': nxt.get('minutes') if nxt else None}
 
 
@@ -841,17 +879,22 @@ def _photo_taken_earlier(session, definition):
 
 
 def _kiosk_open_form(session, profile):
-    definition = forms.form(session.form_key)
+    kiosk = _kiosk_data(session)
+    definition = _definition(session, kiosk)
     if _photo_taken_earlier(session, definition):
         definition = dict(definition, photo=None)
     prefill = {}
+    offered = kiosk.get('prefill') or {}
     for field in forms.fields(definition):
         source = field.get('prefill')
         if source == 'phone' and profile and profile.phone_number:
             prefill[field['key']] = forms.normalize_phone(profile.phone_number) or profile.phone_number
         elif source == 'email' and session.patient.email:
             prefill[field['key']] = session.patient.email
-    kiosk = _kiosk_data(session)
+        elif source == 'reg' and offered.get(field['key']):
+            # What Small Brain holds (from OpenEMR or the last check-in), for
+            # the patient to confirm or correct.
+            prefill[field['key']] = str(offered[field['key']])
     context = kiosk.get('context') or {}
     version, words = forms.word_list(kiosk)
     return {
@@ -1029,8 +1072,8 @@ def kiosk_submit(request, session_id):
             return _refuse('not_open', 409, status=session.status)
         if session.status != 'verified' or _expire_if_due(session):
             return _refuse('not_open', 409, status=session.status)
-        definition = forms.form(session.form_key)
         kiosk = _kiosk_data(session)
+        definition = _definition(session, kiosk)
         context = kiosk.get('context') or {}
         try:
             answers = forms.clean_answers(definition, body.get('answers', {}), context, kiosk)
@@ -1038,8 +1081,8 @@ def kiosk_submit(request, session_id):
             return _refuse(error.code, 400, field=error.field)
         drawings = kiosk.get('drawings') or {}
         for field in forms.fields(definition):
-            if field['type'] == 'drawing' and field['key'] in answers and \
-                    drawings.get(field['key'], {}).get('ref') != answers[field['key']]:
+            if field['type'] in forms.IMAGE_TYPES and field['key'] in answers and \
+                    drawings.get(field['key'], {}).get('ref') != _ref_of(field, answers[field['key']]):
                 return _refuse('bad_value', 400, field=field['key'])
         has_photo = bool(session.photo and session.photo.name)
         if definition['photo'] and definition['photo'].get('required') and not has_photo:
@@ -1056,6 +1099,8 @@ def kiosk_submit(request, session_id):
         session.save(update_fields=['answers', 'status', 'submitted_at', 'submit_client_uuid', 'document'])
         _write_results(session, definition, answers, context, now)
         _record_screening_history(session, answers, now)
+        if definition.get('registration'):
+            _record_registration(session, definition, answers, now)
         opened = _open_next(session, now)
         touch_patient_stamp(session.patient_id)
     _log('checkin_submitted', session_id=session.id, form=session.form_key, next_session=opened,
@@ -1123,14 +1168,28 @@ def _file_form(session, definition, answers, now):
             doc.text('- %s' % item, size=11, gap_after=2, indent=12)
         doc.space(10)
     drawings = kiosk.get('drawings') or {}
+    shown = []
     for field, question, answer in items:
         doc.text(question, size=11, bold=True, gap_after=2)
-        drawing = drawings.get(field['key']) if field['type'] == 'drawing' else None
+        if field['type'] == 'consent':
+            # The words the patient agreed to, as they read them.
+            for block in (field.get('summary'), field.get('document_text') if field.get('print_text', True)
+                          else None):
+                for part in (block or '').split('\n'):
+                    if part.strip():
+                        doc.text(part, size=9, gap_after=2, indent=12)
+            if field.get('document_text') and not field.get('print_text', True):
+                doc.text('(The full text the patient was offered is kept with this record.)', size=9,
+                         gap_after=2, indent=12)
+            shown.append(field)
+        drawing = drawings.get(field['key']) if field['type'] in ('drawing', 'signature') else None
         if drawing and field['key'] in answers and _place_drawing(doc, drawing):
             continue
         for part in answer.split('\n'):
             doc.text(part, size=11, gap_after=2, indent=12)
         doc.space(8)
+    if shown:
+        doc.text('Text shown, SHA-256: %s' % registration.text_hash(definition, answers), size=8, gap_after=2)
     if not lines:
         doc.text('(This form has no questions.)', size=11)
 
@@ -1197,6 +1256,27 @@ def _record_screening_history(session, answers, now):
         LOGGER.exception('screening history from check-in session %s failed (non-fatal)', session.id)
 
 
+def _record_registration(session, definition, answers, now):
+    """Address, insurance, consents and the lists a registration form
+    carries (emr.registration). In its own savepoint: a failure never costs
+    the patient the form, which is filed either way, and staff see a note
+    on review saying what to check. Care is never blocked on paperwork."""
+    # The label first, on its own: a registration paper never reaches ⌃O,
+    # whatever happens below.
+    registration.label_document(session.document)
+    try:
+        with transaction.atomic():
+            notes = registration.record(session, definition, answers, now)
+    except Exception:
+        LOGGER.exception('registration from check-in session %s failed (non-fatal)', session.id)
+        notes = ['Registration details could not be saved: check the filed form and enter them by hand']
+    if notes:
+        kiosk = _kiosk_data(session)
+        kiosk['registration_notes'] = notes
+        session.kiosk_data = json.dumps(kiosk)
+        session.save(update_fields=['kiosk_data'])
+
+
 def _open_next(session, now):
     """The next form of the hand-off opens at once: the patient already
     proved who they are. Its time starts now."""
@@ -1232,8 +1312,8 @@ def kiosk_draft(request, session_id):
             return _not_found()
         if session.status != 'verified' or _expire_if_due(session):
             return _refuse('not_open', 409, status=session.status)
-        definition = forms.form(session.form_key)
         kiosk = _kiosk_data(session)
+        definition = _definition(session, kiosk)
         try:
             answers = forms.clean_answers(definition, body.get('answers', {}), kiosk.get('context') or {},
                                           kiosk, partial=True)
@@ -1249,10 +1329,11 @@ def kiosk_draft(request, session_id):
 def _clean_drawing(raw):
     """JPEG bytes of a drawing, on white (a transparent PNG would turn
     black), at most PHOTO_MAX_SIDE px. None when not an image."""
-    from PIL import Image
+    from PIL import Image, ImageOps
     try:
         image = Image.open(io.BytesIO(raw))
         image.load()
+        image = ImageOps.exif_transpose(image)
     except Exception:
         return None
     if image.mode in ('RGBA', 'LA', 'P'):
@@ -1311,7 +1392,7 @@ def kiosk_drawing(request, session_id, field_key):
         if session.status != 'verified' or _expire_if_due(session):
             return _refuse('not_open', 409, status=session.status)
         definition = forms.form(session.form_key)
-        if not any(f['key'] == field_key and f['type'] == 'drawing' for f in forms.fields(definition)):
+        if not any(f['key'] == field_key and f['type'] in forms.IMAGE_TYPES for f in forms.fields(definition)):
             return _refuse('unknown_field', 400, field=field_key)
         kiosk = _kiosk_data(session)
         drawings = kiosk.setdefault('drawings', {})
@@ -1573,6 +1654,30 @@ def mobile_check_in_send(request, patient_id):
     for definition in definitions:
         if definition.get('min_age') and age is not None and age < definition['min_age']:
             return _refuse('form_not_for_age', 400, form=definition['key'], min_age=definition['min_age'])
+        if definition.get('max_age') is not None and age is not None and age > definition['max_age']:
+            return _refuse('form_not_for_age', 400, form=definition['key'], max_age=definition['max_age'])
+        if definition.get('minor_only') and age is not None and age >= 18:
+            return _refuse('form_not_for_age', 400, form=definition['key'], max_age=17)
+        if definition.get('adult_only') and age is not None and age < 18:
+            return _refuse('form_not_for_age', 400, form=definition['key'], min_age=18)
+    recipient = None
+    if any(d.get('needs_recipient') for d in definitions):
+        # A records release names where the records go (from the fax
+        # directory, or typed by staff); the patient sees it on the form.
+        raw = body.get('release_recipient') if isinstance(body.get('release_recipient'), dict) else {}
+        entry = None
+        if raw.get('fax_recipient_id'):
+            try:
+                entry = FaxRecipient.objects.filter(pk=int(raw['fax_recipient_id']), is_active=True).first()
+            except (TypeError, ValueError):
+                entry = None
+        name = (entry.name if entry else str(raw.get('name') or '')).strip()[:255]
+        detail = str(raw.get('detail') or '').strip()[:300]
+        if entry and not detail:
+            detail = 'Fax %s' % api._display_fax_number(entry.fax_number)
+        if not name:
+            return _refuse('recipient_required', 400)
+        recipient = (name, detail, entry.id if entry else None)
     context = {
         'age': age,
         'sex': (profile.sex if profile else '') or '',
@@ -1590,6 +1695,10 @@ def mobile_check_in_send(request, patient_id):
         # "Where was it done?" after a reported screening test.
         'ask_where': screening_check_in.asks_where(),
     }
+    facts, prefill = None, {}
+    if any(d.get('registration') for d in definitions):
+        facts, extra, prefill = registration.send_extras(patient, profile, keys, now, recipient)
+        context.update(extra)
     needed = max([d.get('min_app_build') or 0 for d in definitions]
                  + ([MULTI_FORM_MIN_APP_BUILD] if len(keys) > 1 else []))
     try:
@@ -1608,6 +1717,14 @@ def mobile_check_in_send(request, patient_id):
             for definition in definitions:
                 kinds = {f['type'] for f in forms.fields(definition)}
                 kiosk = {'context': context}
+                if facts:
+                    kiosk['facts'] = facts
+                    definition = forms.personalize(definition, facts)
+                if definition.get('registration'):
+                    kiosk['prefill'] = prefill
+                if definition.get('needs_recipient'):
+                    kiosk['release_recipient'] = {'name': recipient[0], 'detail': recipient[1],
+                                                  'fax_recipient_id': recipient[2]}
                 if 'med_review' in kinds:
                     kiosk['meds'] = meds
                 if 'word_recall' in kinds:
@@ -1665,7 +1782,7 @@ def mobile_check_in_sessions(request):
         else:
             open_rows.append(session_json(session))
     for session in qs.filter(status='submitted').order_by('-submitted_at')[:50]:
-        review_rows.append(session_json(session, include_answers=True))
+        review_rows.append(session_json(session, include_answers=True, viewer=request.user))
     since = now - datetime.timedelta(hours=RECENT_HOURS)
     for session in (qs.filter(status__in=('reviewed', 'cancelled', 'locked', 'abandoned', 'expired'),
                               closed_at__gte=since).order_by('-closed_at')[:50]):
@@ -1894,7 +2011,8 @@ def mobile_check_in_results(request, session_id):
         if written:
             touch_patient_stamp(session.patient_id)
     _log('checkin_results', session_id=session.id, written=written, actor_id=request.user.id)
-    return JsonResponse({'success': True, 'session': session_json(session, include_answers=True)})
+    return JsonResponse({'success': True,
+                         'session': session_json(session, include_answers=True, viewer=request.user)})
 
 
 @csrf_exempt

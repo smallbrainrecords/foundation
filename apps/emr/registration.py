@@ -1,0 +1,1165 @@
+"""Registration on the check-in iPad: the rules (2026-12-03; SBR1
+PLAN_REGISTRATION_FORMS_2026-12.md).
+
+What this module decides, each rule load-bearing:
+
+  * **Which registration forms are due** for a patient (`status`): the
+    insurance and address check every visit; the registration bundle when
+    none is on file, when a minor turned 18 (a bundle signed by a parent no
+    longer counts), or when the wording changed in a way that needs a new
+    signature (`resign_from_version`); the sharing list and the records
+    request yearly; a minor's parents yearly; the adults list after 180 days.
+  * **What the iPad is told when a form is sent** (`send_extras`): the facts
+    filled into the text (the practice's numbers come from the
+    `PRACTICE_INFO` setting, never from this public repository), the
+    context the form's rules read, and the values offered for the patient
+    to confirm.
+  * **What a submitted form writes** (`record`), inside the submit's
+    transaction: address and insurance as "patient-confirmed", consents with
+    a hash of the exact text shown, the people and adults lists (replacing
+    the previous list, which stays as history), parents, the patient
+    advocate, contact preferences, photo ID, and the card and ID documents.
+  * **Which value the patient sees next time** (`apply_openemr_snapshot`):
+    OpenEMR's value until the patient confirms one; then Small Brain's,
+    unless OpenEMR changed since the last import (staff updated it), in
+    which case OpenEMR's. When both changed, nothing is overwritten and a
+    conflict is kept for staff (an `OpenEMRSyncItem` with status
+    'conflict').
+
+Nothing here is deleted: a replaced, revoked or expired row stays, marked.
+"""
+import datetime
+import hashlib
+import io
+import json
+import logging
+import os
+import uuid
+
+from django.conf import settings
+from django.core.files.base import ContentFile
+from django.db.models import Q
+from django.utils import timezone
+
+from emr import simple_pdf
+from emr.models import (ConsentRecord, ContactPreference, Document, FaxRecipient, Label, MinorCareAdult,
+                        OpenEMRPatientLink, OpenEMRSyncItem, PatientAddress, PatientAdvocate, PatientCoverage,
+                        PatientParent, PhotoIdRecord, RecordRelease, SharingContact)
+
+LOGGER = logging.getLogger('smallbrain.registration')
+
+LABEL_NAME = 'Registration'
+LABEL_CSS = 'todo-label-outline'
+SHARING_DAYS = 365
+ADULTS_DAYS = 180          # MCL 700.5103
+PARENTS_CONFIRM_DAYS = 365
+CARD_PHOTO_DAYS = 365
+REGISTRATION_KEYS = ('coverage', 'registration', 'minor_family', 'sharing', 'records_from_others', 'release',
+                     'teen_private')
+
+PRACTICE_DEFAULTS = {
+    'practice_name': 'our practice',
+    'physician_name': '',
+    'office_hours': '',
+    'office_phone': '',
+    'after_hours_line': '',
+    'privacy_officer': 'our Privacy Officer',
+    'privacy_phone': '',
+    'practice_address': '',
+    'practice_fax': '',
+    'npp_effective_date': '',
+}
+
+ADDRESS_FIELDS = ('line1', 'line2', 'city', 'state', 'zip_code')
+COVERAGE_FIELDS = ('payer', 'plan', 'member_id', 'group_number', 'subscriber_name', 'subscriber_relationship')
+HEARS = {'everything': 'Everything', 'appointments_billing': 'Only appointments and billing'}
+ADVOCATE = {'yes': 'Yes', 'no': 'No', 'unknown': "I'm not sure"}
+
+
+def enabled():
+    """REGISTRATION_FORMS_ENABLED (default off): the forms are offered and
+    the registration routes answer. Off, nothing changes for any Mac or
+    iPad."""
+    return bool(getattr(settings, 'REGISTRATION_FORMS_ENABLED', False))
+
+
+def sync_enabled():
+    """OPENEMR_SYNC_ENABLED (default off, until OpenEMR is live)."""
+    return bool(getattr(settings, 'OPENEMR_SYNC_ENABLED', False))
+
+
+def _log(event, **fields):
+    LOGGER.info(json.dumps(dict(severity='INFO', message=event, event=event,
+                                serviceContext={'service': 'smallbrain-api'}, **fields), default=str))
+
+
+def practice_facts():
+    raw = getattr(settings, 'PRACTICE_INFO', None) or os.environ.get('PRACTICE_INFO') or {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            LOGGER.warning('PRACTICE_INFO is not JSON; using defaults')
+            raw = {}
+    facts = dict(PRACTICE_DEFAULTS)
+    if isinstance(raw, dict):
+        facts.update({k: str(v) for k, v in raw.items() if k in PRACTICE_DEFAULTS and v not in (None, '')})
+    return facts
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+def civil_dob(profile):
+    if profile is None or profile.date_of_birth is None:
+        return None
+    return profile.date_of_birth.astimezone(datetime.timezone.utc).date()
+
+
+def age_on(dob, day):
+    if dob is None:
+        return None
+    return day.year - dob.year - ((day.month, day.day) < (dob.month, dob.day))
+
+
+def eighteenth_birthday(dob):
+    if dob is None:
+        return None
+    try:
+        return dob.replace(year=dob.year + 18)
+    except ValueError:                      # 29 February
+        return datetime.date(dob.year + 18, 3, 1)
+
+
+def _profile(user):
+    try:
+        return user.profile
+    except Exception:
+        return None
+
+
+def _display(user):
+    if user is None:
+        return ''
+    return user.get_full_name() or user.username
+
+
+def _day(value):
+    """m/d/yyyy, no leading zeros."""
+    return '%d/%d/%d' % (value.month, value.day, value.year)
+
+
+def _norm(value):
+    return ' '.join(str(value or '').split()).lower()
+
+
+def fingerprint(values, names):
+    """A hash of the fields that matter, spaces and case ignored, so the same
+    value typed twice compares equal."""
+    joined = '\x1f'.join(_norm(values.get(n) if isinstance(values, dict) else getattr(values, n, ''))
+                         for n in names)
+    return hashlib.sha256(joined.encode('utf-8')).hexdigest()
+
+
+def _values(row, names):
+    return {n: getattr(row, n) or '' for n in names}
+
+
+def coverage_line(coverage):
+    if coverage is None:
+        return ''
+    name = coverage.plan or coverage.payer or 'Insurance on file'
+    digits = ''.join(ch for ch in coverage.member_id if ch.isalnum())
+    return '%s · Member ID ending in %s' % (name, digits[-4:]) if digits else name
+
+
+def address_line(address):
+    if address is None:
+        return ''
+    parts = [address.line1, address.line2, address.city]
+    text = ', '.join(p for p in parts if p)
+    tail = ' '.join(p for p in (address.state, address.zip_code) if p)
+    return '%s, %s' % (text, tail) if tail else text
+
+
+def _valid(row, now):
+    return row.revoked_at is None and (row.expires_at is None or row.expires_at > now)
+
+
+def _active(qs, now):
+    return qs.filter(revoked_at__isnull=True).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+
+
+def latest_consent(patient, kind, now=None):
+    now = now or timezone.now()
+    return (_active(ConsentRecord.objects.filter(patient=patient, kind=kind), now)
+            .order_by('-signed_at', '-id').first())
+
+
+def registration_label():
+    """The shared "Registration" label (drawn as a border only on the Mac),
+    created on first use. One canonical row, never one per document."""
+    label = Label.objects.filter(name__iexact=LABEL_NAME, is_all=True).order_by('id').first()
+    if label is None:
+        label = Label.objects.create(name=LABEL_NAME, css_class=LABEL_CSS, is_all=True)
+    return label
+
+
+def label_document(document):
+    if document is not None:
+        document.labels.add(registration_label())
+
+
+# ---------------------------------------------------------------------------
+# What is due
+# ---------------------------------------------------------------------------
+
+def status(patient, now=None):
+    """Everything registration knows about a chart, for the Mac: the due
+    forms (with reasons and whether the Check-In sheet ticks them), the
+    address, insurance, parents, advocate, contact preferences, consents,
+    people and adults lists, releases, photo ID, and OpenEMR differences and
+    conflicts."""
+    from emr import check_in_forms as forms
+    now = now or timezone.now()
+    today = timezone.localdate(now)
+    profile = _profile(patient)
+    dob = civil_dob(profile)
+    age = age_on(dob, today)
+    minor = age is not None and age < 18
+
+    due = [{'form': 'coverage', 'reason': 'Every visit: confirm insurance and address', 'tick': True}]
+    reg = latest_consent(patient, 'registration', now)
+    eighteen = eighteenth_birthday(dob)
+    turned_18 = bool(reg and not minor and eighteen and
+                     timezone.localtime(reg.signed_at).date() < eighteen)
+    resign = forms.FORMS['registration'].get('resign_from_version', 1)
+    registration_ok = bool(reg) and not turned_18 and reg.form_version >= resign
+    if not registration_ok:
+        if turned_18:
+            reason = 'Turned 18 on %s: adult forms are due' % _day(eighteen)
+        elif reg is not None:
+            reason = 'The wording changed: a new signature is needed'
+        else:
+            reason = 'New: no registration on file'
+        due.append({'form': 'registration', 'reason': reason, 'tick': True})
+
+    def _yearly(kind, form_key, nothing):
+        current = latest_consent(patient, kind, now)
+        if current is not None and not (turned_18 and timezone.localtime(current.signed_at).date() < eighteen):
+            return
+        last = ConsentRecord.objects.filter(patient=patient, kind=kind).order_by('-signed_at').first()
+        if not registration_ok:
+            reason = 'Asked with registration'
+        elif last is not None and last.revoked_at is None and last.expires_at and last.expires_at <= now:
+            reason = 'The list expired on %s' % _day(timezone.localtime(last.expires_at).date())
+        else:
+            reason = nothing
+        due.append({'form': form_key, 'reason': reason, 'tick': True})
+
+    _yearly('sharing_people', 'sharing', 'No list on file')
+    _yearly('records_from_others', 'records_from_others', 'Not on file')
+    if minor:
+        parents = latest_consent(patient, 'minor_parents', now)
+        if parents is None or parents.signed_at < now - datetime.timedelta(days=PARENTS_CONFIRM_DAYS):
+            due.append({'form': 'minor_family',
+                        'reason': 'Parents not on file' if parents is None else 'Confirm the parents (yearly)',
+                        'tick': True})
+        else:
+            last_adults = ConsentRecord.objects.filter(patient=patient, kind='minor_adults') \
+                .order_by('-signed_at').first()
+            if last_adults and last_adults.revoked_at is None and last_adults.expires_at and \
+                    last_adults.expires_at <= now:
+                due.append({'form': 'minor_family', 'tick': True,
+                            'reason': 'Adults list expired on %s' % _day(
+                                timezone.localtime(last_adults.expires_at).date())})
+    if age is not None and 14 <= age <= 17:
+        due.append({'form': 'teen_private', 'reason': 'Ages 14–17: a private page for the teen', 'tick': False})
+
+    addresses = list(PatientAddress.objects.filter(patient=patient).order_by('kind'))
+    coverages = list(PatientCoverage.objects.filter(patient=patient).order_by('rank'))
+    advocate = PatientAdvocate.objects.filter(patient=patient).first()
+    contact = ContactPreference.objects.filter(patient=patient).first()
+    photo_id = PhotoIdRecord.objects.filter(patient=patient).order_by('-photographed_at').first()
+    consents = {}
+    for row in ConsentRecord.objects.filter(patient=patient).select_related('recorded_by', 'revoked_by') \
+            .order_by('-signed_at', '-id'):
+        consents.setdefault(row.kind, row)
+    return {
+        'enabled': True,
+        'minor': minor,
+        'age': age,
+        'turned_18': turned_18,
+        'turned_18_on': eighteen.isoformat() if turned_18 else None,
+        'due': due,
+        'addresses': [_address_json(a) for a in addresses],
+        'coverages': [_coverage_json(c) for c in coverages],
+        'parents': [_parent_json(p) for p in PatientParent.objects.filter(patient=patient, ended_at__isnull=True)
+                    .order_by('position', 'id')],
+        'parents_history': PatientParent.objects.filter(patient=patient, ended_at__isnull=False).count(),
+        'advocate': _advocate_json(advocate),
+        'contact': _contact_json(contact),
+        'consents': [_consent_json(c, now) for c in consents.values()],
+        'sharing': [_contact_person_json(c) for c in _active(SharingContact.objects.filter(patient=patient), now)
+                    .order_by('id')],
+        'minor_adults': [_adult_json(a) for a in _active(MinorCareAdult.objects.filter(patient=patient), now)
+                         .order_by('id')],
+        'releases': [_release_json(r) for r in _active(RecordRelease.objects.filter(patient=patient), now)
+                     .order_by('-id')],
+        'photo_id': _photo_id_json(photo_id, today),
+        'conflicts': [_conflict_json(x) for x in OpenEMRSyncItem.objects.filter(patient=patient, status='conflict')
+                      .order_by('id')],
+    }
+
+
+def _iso(value):
+    return value.isoformat() if value else None
+
+
+def differs_from_openemr(row, names):
+    return bool(row.openemr_fingerprint) and fingerprint(_values(row, names), names) != row.openemr_fingerprint
+
+
+def _address_json(a):
+    return {'id': a.id, 'kind': a.kind, 'line1': a.line1, 'line2': a.line2, 'city': a.city, 'state': a.state,
+            'zip': a.zip_code, 'source': a.source, 'confirmed_at': _iso(a.confirmed_at),
+            'differs_from_openemr': differs_from_openemr(a, ADDRESS_FIELDS) and a.source != 'openemr'}
+
+
+def _coverage_json(c):
+    return {'id': c.id, 'rank': c.rank, 'active': c.active, 'payer': c.payer, 'plan': c.plan,
+            'member_id': c.member_id, 'group_number': c.group_number, 'subscriber_name': c.subscriber_name,
+            'subscriber_relationship': c.subscriber_relationship,
+            'subscriber_dob': c.subscriber_dob.isoformat() if c.subscriber_dob else None,
+            'card_document_id': c.card_document_id, 'card_photographed_at': _iso(c.card_photographed_at),
+            'source': c.source, 'confirmed_at': _iso(c.confirmed_at),
+            'differs_from_openemr': differs_from_openemr(c, COVERAGE_FIELDS) and c.source != 'openemr'}
+
+
+def _parent_json(p):
+    return {'id': p.id, 'name': p.name, 'relationship': p.relationship, 'legal': p.legal,
+            'lives_with': p.lives_with, 'phone': p.phone, 'email': p.email,
+            'carries_insurance': p.carries_insurance, 'pays_bills': p.pays_bills, 'court_order': p.court_order,
+            'court_order_document_id': p.court_order_document_id,
+            'foster_card_document_id': p.foster_card_document_id, 'confirmed_at': _iso(p.confirmed_at)}
+
+
+def _advocate_json(a):
+    if a is None:
+        return None
+    return {'has_advocate': a.has_advocate, 'name': a.name, 'relationship': a.relationship, 'phone': a.phone,
+            'wants_information': a.wants_information, 'document_id': a.document_id,
+            'confirmed_at': _iso(a.confirmed_at)}
+
+
+def _contact_json(c):
+    if c is None:
+        return None
+    return {'detailed_voicemail': c.detailed_voicemail, 'texts': c.texts, 'email_ok': c.email_ok,
+            'emergency_name': c.emergency_name, 'emergency_relationship': c.emergency_relationship,
+            'emergency_phone': c.emergency_phone, 'guarantor_name': c.guarantor_name,
+            'guarantor_relationship': c.guarantor_relationship, 'guarantor_phone': c.guarantor_phone,
+            'guarantor_address': c.guarantor_address, 'confirmed_at': _iso(c.confirmed_at)}
+
+
+def _consent_json(c, now):
+    if c.revoked_at:
+        state = 'revoked'
+    elif c.expires_at and c.expires_at <= now:
+        state = 'expired'
+    else:
+        state = 'active'
+    return {'id': c.id, 'kind': c.kind, 'form_version': c.form_version, 'signer_name': c.signer_name,
+            'signer_relationship': c.signer_relationship, 'paper': c.paper, 'document_id': c.document_id,
+            'signed_at': _iso(c.signed_at), 'expires_at': _iso(c.expires_at), 'revoked_at': _iso(c.revoked_at),
+            'revoked_by_name': _display(c.revoked_by), 'revoke_note': c.revoke_note, 'state': state}
+
+
+def _contact_person_json(c):
+    return {'id': c.id, 'name': c.name, 'relationship': c.relationship, 'phone': c.phone, 'hears': c.hears,
+            'voicemail': c.voicemail, 'pickup': c.pickup, 'expires_at': _iso(c.expires_at)}
+
+
+def _adult_json(a):
+    return {'id': a.id, 'name': a.name, 'relationship': a.relationship, 'phone': a.phone,
+            'may_agree_to': _list(a.may_agree_to), 'expires_at': _iso(a.expires_at)}
+
+
+def _release_json(r):
+    return {'id': r.id, 'recipient_name': r.recipient_name, 'recipient_detail': r.recipient_detail,
+            'scope': r.scope, 'parts': _list(r.parts), 'purpose': r.purpose, 'sensitive': _list(r.sensitive),
+            'expires_at': _iso(r.expires_at)}
+
+
+def _photo_id_json(p, today):
+    if p is None:
+        return None
+    return {'id': p.id, 'whose': p.whose, 'whose_name': p.whose_name, 'kind': p.kind,
+            'issuing_state': p.issuing_state, 'expires_on': p.expires_on.isoformat() if p.expires_on else None,
+            'expired': bool(p.expires_on and p.expires_on < today), 'name_matches': p.name_matches,
+            'dob_matches': p.dob_matches, 'document_id': p.document_id,
+            'photographed_at': _iso(p.photographed_at)}
+
+
+def _conflict_json(item):
+    payload = _dict(item.payload)
+    return {'id': item.id, 'kind': item.kind, 'openemr': payload.get('openemr'),
+            'small_brain': payload.get('small_brain'), 'rank': payload.get('rank'),
+            'address_kind': payload.get('address_kind'), 'created_at': _iso(item.created_at)}
+
+
+def _list(text):
+    try:
+        value = json.loads(text or '[]')
+    except ValueError:
+        return []
+    return value if isinstance(value, list) else []
+
+
+def _dict(text):
+    try:
+        value = json.loads(text or '{}')
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# What a send tells the iPad
+# ---------------------------------------------------------------------------
+
+def send_extras(patient, profile, keys, now, recipient=None):
+    """(facts, context, prefill) for a send that includes registration forms.
+    `recipient` is (name, detail, fax_recipient_id) for the records release."""
+    today = timezone.localdate(now)
+    dob = civil_dob(profile)
+    age = age_on(dob, today)
+    minor = age is not None and age < 18
+    facts = practice_facts()
+    facts['first_name'] = patient.first_name or 'your child' if minor else (patient.first_name or '')
+    primary = PatientCoverage.objects.filter(patient=patient, rank='primary', active=True).first()
+    secondary = PatientCoverage.objects.filter(patient=patient, rank='secondary', active=True).first()
+    home = PatientAddress.objects.filter(patient=patient, kind='home').exclude(line1='').first()
+    facts['coverage_line'] = coverage_line(primary)
+    facts['address_line'] = address_line(home)
+    parents = list(PatientParent.objects.filter(patient=patient, ended_at__isnull=True).order_by('position', 'id'))
+    for n, parent in enumerate(parents[:4], start=1):
+        facts['parent_%d' % n] = parent.name
+    adults = list(_active(MinorCareAdult.objects.filter(patient=patient), now).order_by('id'))
+    facts['who_brought_options'] = [p.name for p in parents] + [a.name for a in adults]
+    facts['one_year_from_today'] = _day(today + datetime.timedelta(days=365))
+    if recipient:
+        facts['recipient_line'] = ' · '.join(x for x in recipient[:2] if x)
+
+    reg = latest_consent(patient, 'registration', now)
+    eighteen = eighteenth_birthday(dob)
+    photo_id = PhotoIdRecord.objects.filter(patient=patient).order_by('-photographed_at').first()
+    context = {
+        'minor': minor,
+        'turned_18': bool(not minor and eighteen and reg and timezone.localtime(reg.signed_at).date() < eighteen),
+        'has_coverage': primary is not None,
+        'card_due': primary is None or primary.card_document_id is None or primary.card_photographed_at is None or
+        primary.card_photographed_at < now - datetime.timedelta(days=CARD_PHOTO_DAYS),
+        'id_due': photo_id is None or (photo_id.expires_on is not None and photo_id.expires_on < today) or
+        photo_id.document_id is None,
+        'has_address': home is not None,
+        'parent_count': len(parents[:4]) if not minor else 0,
+        'has_email': bool(patient.email),
+    }
+
+    prefill = {}
+    if primary:
+        prefill.update(plan=primary.plan or primary.payer, group_number=primary.group_number)
+    if secondary:
+        prefill['plan2'] = secondary.plan or secondary.payer
+    for kind, prefix in (('home', ''), ('home2', 'home2_'), ('mailing', 'mail_')):
+        row = PatientAddress.objects.filter(patient=patient, kind=kind).first()
+        if row:
+            prefill.update({prefix + 'line1': row.line1, prefix + 'line2': row.line2, prefix + 'city': row.city,
+                            prefix + 'state': row.state, prefix + 'zip': row.zip_code})
+    for prefix in ('', 'home2_', 'mail_'):
+        prefill.setdefault(prefix + 'state', 'MI')
+    contact = ContactPreference.objects.filter(patient=patient).first()
+    if contact:
+        prefill.update(emergency_name=contact.emergency_name, emergency_relationship=contact.emergency_relationship,
+                       emergency_phone=contact.emergency_phone)
+    advocate = PatientAdvocate.objects.filter(patient=patient).first()
+    if advocate:
+        prefill.update(advocate=ADVOCATE.get(advocate.has_advocate, ''), advocate_name=advocate.name,
+                       advocate_relationship=advocate.relationship, advocate_phone=advocate.phone)
+    people = list(_active(SharingContact.objects.filter(patient=patient), now).order_by('id'))[:4]
+    for n, person in enumerate(people, start=1):
+        prefill.update({'person%d_name' % n: person.name, 'person%d_relationship' % n: person.relationship,
+                        'person%d_phone' % n: person.phone, 'person%d_hears' % n: HEARS.get(person.hears, '')})
+    for n, parent in enumerate(parents[:4], start=1):
+        prefill.update({'parent%d_name' % n: parent.name, 'parent%d_relationship' % n: parent.relationship,
+                        'parent%d_phone' % n: parent.phone, 'parent%d_email' % n: parent.email})
+    prefill = {k: v for k, v in prefill.items() if v}
+    return facts, context, prefill
+
+
+# ---------------------------------------------------------------------------
+# What a submitted form writes
+# ---------------------------------------------------------------------------
+
+def text_hash(definition, answers):
+    """SHA-256 of the exact text the patient was shown for the documents
+    they answered (as personalized for them), with the form and version."""
+    from emr import check_in_forms as forms
+    parts = ['%s v%s' % (definition['key'], definition['version'])]
+    for field in forms.fields(definition):
+        if field['type'] == 'consent' and field['key'] in answers:
+            parts += [field.get('summary', ''), field.get('document_text', '')]
+    return hashlib.sha256('\n\x1e\n'.join(parts).encode('utf-8')).hexdigest()
+
+
+def _signer(answers, patient):
+    relationship = answers.get('signer_adult') or answers.get('signer_minor') or ''
+    if relationship == 'Me, the patient':
+        return _display(patient), 'Patient'
+    return answers.get('signer_name') or '', relationship
+
+
+def _consent(session, definition, answers, now, kind, expires_days=None, expires_at=None):
+    name, relationship = _signer(answers, session.patient)
+    if expires_at is None and expires_days:
+        expires_at = now + datetime.timedelta(days=expires_days)
+    return ConsentRecord.objects.create(
+        patient=session.patient, kind=kind, form_key=definition['key'], form_version=definition['version'],
+        text_sha256=text_hash(definition, answers), signer_name=name[:200], signer_relationship=relationship[:40],
+        session=session, document=session.document, device_name=(session.device.name if session.device_id else '')[:100],
+        signed_at=now, expires_at=expires_at, recorded_by=session.sent_by)
+
+
+def _replace(qs, now, note):
+    """End the previous active rows of a list the patient just answered
+    again: they stay, marked."""
+    return qs.filter(revoked_at__isnull=True).update(revoked_at=now, revoke_note=note[:300])
+
+
+def record(session, definition, answers, now):
+    """Write what a submitted registration form says. Runs inside the
+    submit's transaction. Returns notes for staff (shown with the flags)."""
+    notes = []
+    key = definition['key']
+    label_document(session.document)
+    handler = {'coverage': _record_coverage, 'registration': _record_registration,
+               'sharing': _record_sharing, 'minor_family': _record_minor_family,
+               'release': _record_release, 'records_from_others': _record_records_from_others}.get(key)
+    if handler:
+        handler(session, definition, answers, now, notes)
+    _log('registration_recorded', session_id=session.id, form=key, notes=len(notes))
+    return notes
+
+
+def _storage_image(kiosk, field_key):
+    from django.core.files.storage import default_storage
+    from PIL import Image
+    drawing = (kiosk.get('drawings') or {}).get(field_key)
+    if not drawing:
+        return None
+    try:
+        with default_storage.open(drawing['image'], 'rb') as handle:
+            jpeg = handle.read()
+        width, height = Image.open(io.BytesIO(jpeg)).size
+    except Exception:
+        LOGGER.exception('registration image unreadable (non-fatal)')
+        return None
+    return jpeg, width, height
+
+
+def _file_images(session, title, header, images, now, uuid_key):
+    """One chart document (Registration label) holding `images` [(caption,
+    (jpeg, w, h))], one per page section. Returns it, or None when no image
+    could be read."""
+    pages = [(caption, image) for caption, image in images if image]
+    if not pages:
+        return None
+    local = timezone.localtime(now)
+    doc = simple_pdf.Document()
+    doc.text(title, size=18, bold=True, gap_after=6)
+    for line in header:
+        doc.text(line, size=10, gap_after=2)
+    doc.space(10)
+    for caption, (jpeg, width, height) in pages:
+        doc.text(caption, size=12, bold=True, gap_after=4)
+        doc.image(jpeg, width, height, box=420)
+        doc.space(8)
+    name = '%s %s' % (title, local.strftime('%-m/%-d/%Y'))
+    document = Document(
+        document_name=name, author=session.sent_by or session.patient, patient=session.patient,
+        client_uuid=uuid.uuid5(uuid.NAMESPACE_URL, 'smallbrain-registration/%d/%s' % (session.id, uuid_key)),
+        original_file_name='%s.pdf' % name.replace('/', '-'),
+        extracted_text='\n'.join([title] + header + [c for c, _ in pages]), extracted_text_at=now)
+    pdf = doc.render()
+    document.file_size = len(pdf)
+    document.document.save('registration.pdf', ContentFile(pdf), save=False)
+    document.save()
+    label_document(document)
+    from problems_app.operations import add_problem_activity
+    add_problem_activity(None, session.sent_by or session.patient,
+                         'Added document: %s (photographed on the check-in iPad)' % name)
+    return document
+
+
+def _set(row, values):
+    changed = []
+    for name, value in values.items():
+        value = value if value is not None else ''
+        if getattr(row, name) != value:
+            setattr(row, name, value)
+            changed.append(name)
+    return changed
+
+
+def _record_coverage(session, definition, answers, now, notes):
+    kiosk = _dict(session.kiosk_data)
+    patient = session.patient
+    primary = PatientCoverage.objects.filter(patient=patient, rank='primary').first()
+    same = answers.get('coverage_same')
+    changed_or_new = same == 'It changed' or answers.get('has_insurance') is True
+    none_now = same == "I don't have insurance now" or answers.get('has_insurance') is False
+    if none_now:
+        PatientCoverage.objects.filter(patient=patient, active=True).update(
+            active=False, source='check_in', confirmed_at=now, updated_at=now)
+        primary = PatientCoverage.objects.filter(patient=patient, rank='primary').first()
+    elif changed_or_new:
+        if primary is None:
+            primary = PatientCoverage(patient=patient, rank='primary')
+        mine = answers.get('in_your_name') is not False
+        changed = _set(primary, {
+            'active': True, 'plan': answers.get('plan', ''), 'payer': answers.get('plan', ''),
+            'member_id': answers.get('member_id', ''), 'group_number': answers.get('group_number', ''),
+            'subscriber_name': '' if mine else answers.get('subscriber_name', ''),
+            'subscriber_relationship': '' if mine else answers.get('subscriber_relationship', '')})
+        primary.subscriber_dob = (datetime.date.fromisoformat(answers['subscriber_dob'])
+                                  if answers.get('subscriber_dob') and not mine else None)
+        primary.source, primary.confirmed_at, primary.updated_at = 'check_in', now, now
+        primary.save()
+        enqueue(patient, 'coverage', _values(primary, COVERAGE_FIELDS) | {'rank': 'primary'}, changed)
+    elif same == 'Still the same' and primary is not None:
+        primary.source, primary.confirmed_at, primary.updated_at = 'check_in', now, now
+        primary.save(update_fields=['source', 'confirmed_at', 'updated_at'])
+    if not none_now and 'other_insurance' in answers:
+        secondary = PatientCoverage.objects.filter(patient=patient, rank='secondary').first()
+        if answers['other_insurance']:
+            if secondary is None:
+                secondary = PatientCoverage(patient=patient, rank='secondary')
+            changed = _set(secondary, {'active': True, 'plan': answers.get('plan2', ''),
+                                       'payer': answers.get('plan2', ''), 'member_id': answers.get('member_id2', '')})
+            secondary.source, secondary.confirmed_at, secondary.updated_at = 'check_in', now, now
+            secondary.save()
+            if changed:
+                enqueue(patient, 'coverage', _values(secondary, COVERAGE_FIELDS) | {'rank': 'secondary'}, changed)
+        elif secondary is not None and secondary.active:
+            secondary.active, secondary.source, secondary.confirmed_at, secondary.updated_at = \
+                False, 'check_in', now, now
+            secondary.save()
+
+    local = timezone.localtime(now)
+    who = 'photographed %s on %s' % (local.strftime('%-m/%-d/%Y'), session.device.name if session.device_id else 'the iPad')
+    if answers.get('insurance_card_front') or answers.get('pharmacy_card_front'):
+        images = [('Insurance card: front', _storage_image(kiosk, 'insurance_card_front')),
+                  ('Insurance card: back', _storage_image(kiosk, 'insurance_card_back')),
+                  ('Pharmacy card', _storage_image(kiosk, 'pharmacy_card_front'))]
+        plan = primary.plan or primary.payer or 'insurance'
+        document = _file_images(session, 'Insurance card', ['%s · %s' % (plan, who)], images, now, 'card')
+        if document is not None and answers.get('insurance_card_front') and primary is not None:
+            primary.card_document, primary.card_photographed_at = document, now
+            primary.save(update_fields=['card_document', 'card_photographed_at'])
+
+    if answers.get('id_front'):
+        _record_photo_id(session, answers, kiosk, now, notes, who)
+
+    _record_addresses(session, answers, now)
+    if answers.get('who_brought') == 'Someone else':
+        notes.append('Brought today by %s, who is not on the parents or adults list' %
+                     (answers.get('who_brought_name') or 'someone'))
+
+
+def _record_photo_id(session, answers, kiosk, now, notes, who):
+    patient = session.patient
+    profile = _profile(patient)
+    barcode = (answers.get('id_back') or {}).get('barcode') or {}
+    kinds = {"Driver's license or state ID": 'license', 'Passport': 'passport', 'Other photo ID': 'other'}
+    kind = kinds.get(answers.get('id_kind'), 'other')
+    minor = (_dict(session.kiosk_data).get('context') or {}).get('minor') is True
+    expires = None
+    if barcode.get('expires_on'):
+        try:
+            expires = datetime.date.fromisoformat(barcode['expires_on'])
+        except ValueError:
+            expires = None
+    name_matches = dob_matches = None
+    if barcode and not minor:
+        if barcode.get('last_name'):
+            name_matches = _norm(barcode.get('last_name')) == _norm(patient.last_name) and \
+                (not barcode.get('first_name') or _norm(patient.first_name).startswith(_norm(barcode['first_name'])[:3]))
+        if barcode.get('date_of_birth'):
+            dob_matches = barcode['date_of_birth'] == (civil_dob(profile).isoformat() if civil_dob(profile) else '')
+    header = [{'license': "Driver's license or state ID", 'passport': 'Passport'}.get(kind, 'Photo ID')
+              + (' · %s' % barcode['issuing_state'] if barcode.get('issuing_state') else '')
+              + (' · expires %s' % _day(expires) if expires else '') + ' · ' + who]
+    if minor:
+        header.append('For a child: the ID of the parent or guardian who filled in the form.')
+    document = _file_images(session, 'Photo ID', header,
+                            [('Front', _storage_image(kiosk, 'id_front')), ('Back', _storage_image(kiosk, 'id_back'))],
+                            now, 'id')
+    PhotoIdRecord.objects.create(
+        patient=patient, whose='parent' if minor else 'patient', kind=kind,
+        issuing_state=(barcode.get('issuing_state') or '')[:2].upper(), expires_on=expires,
+        name_matches=name_matches, dob_matches=dob_matches, document=document, session=session,
+        photographed_at=now)
+    if name_matches is False or dob_matches is False:
+        notes.append('Photo ID: the %s on the ID does not match the chart' % (
+            'name and date of birth' if name_matches is False and dob_matches is False else
+            'name' if name_matches is False else 'date of birth'))
+    if expires and expires < timezone.localdate(now):
+        notes.append('Photo ID expired on %s' % _day(expires))
+
+
+def _record_addresses(session, answers, now):
+    patient = session.patient
+    for kind, prefix, present in (('home', '', True), ('home2', 'home2_', answers.get('home2') is True),
+                                  ('mailing', 'mail_', answers.get('mail_elsewhere') is True)):
+        if kind == 'home' and answers.get('address_same') == 'Yes':
+            PatientAddress.objects.filter(patient=patient, kind='home').update(source='check_in', confirmed_at=now,
+                                                                             updated_at=now)
+            continue
+        if not present or not answers.get(prefix + 'line1'):
+            continue
+        row, _ = PatientAddress.objects.get_or_create(patient=patient, kind=kind)
+        changed = _set(row, {'line1': answers.get(prefix + 'line1', ''), 'line2': answers.get(prefix + 'line2', ''),
+                             'city': answers.get(prefix + 'city', ''), 'state': answers.get(prefix + 'state', ''),
+                             'zip_code': answers.get(prefix + 'zip', '')})
+        row.source, row.confirmed_at, row.updated_at = 'check_in', now, now
+        row.save()
+        if changed:
+            enqueue(patient, 'address', _values(row, ADDRESS_FIELDS) | {'kind': kind}, changed)
+
+
+def _record_registration(session, definition, answers, now, notes):
+    patient = session.patient
+    contact, _ = ContactPreference.objects.get_or_create(patient=patient)
+    _set(contact, {
+        'detailed_voicemail': answers.get('voicemail') == 'Yes', 'texts': answers.get('texts') is True,
+        'email_ok': answers.get('email_ok') is True,
+        'emergency_name': answers.get('emergency_name', ''),
+        'emergency_relationship': answers.get('emergency_relationship', ''),
+        'emergency_phone': answers.get('emergency_phone', ''),
+        'guarantor_name': answers.get('guarantor_name', '') if answers.get('guarantor') else '',
+        'guarantor_relationship': answers.get('guarantor_relationship', '') if answers.get('guarantor') else '',
+        'guarantor_phone': answers.get('guarantor_phone', '') if answers.get('guarantor') else '',
+        'guarantor_address': answers.get('guarantor_address', '') if answers.get('guarantor') else ''})
+    contact.source, contact.confirmed_at = 'check_in', now
+    contact.save()
+    enqueue(patient, 'contact', {'detailed_voicemail': contact.detailed_voicemail, 'texts': contact.texts,
+                                 'email_ok': contact.email_ok, 'notice_received': True},
+            ['detailed_voicemail', 'texts', 'email_ok', 'notice_received'])
+    if 'advocate' in answers:
+        advocate, _ = PatientAdvocate.objects.get_or_create(patient=patient)
+        has = {'Yes': 'yes', 'No': 'no'}.get(answers['advocate'], 'unknown')
+        _set(advocate, {'has_advocate': has, 'name': answers.get('advocate_name', '') if has == 'yes' else '',
+                        'relationship': answers.get('advocate_relationship', '') if has == 'yes' else '',
+                        'phone': answers.get('advocate_phone', '') if has == 'yes' else '',
+                        'wants_information': answers.get('advocate_info') is True})
+        advocate.source, advocate.confirmed_at = 'check_in', now
+        advocate.save()
+    agreed = (answers.get('care_consent') == 'I agree' and answers.get('payment_consent') == 'I agree'
+              and str(answers.get('privacy_ack', '')).startswith('I was offered'))
+    if agreed and answers.get('signature'):
+        _consent(session, definition, answers, now, 'registration')
+        _end_parents_if_adult(session, now)
+    else:
+        notes.append('Registration not signed: the patient asked to talk to staff first')
+
+
+def _end_parents_if_adult(session, now):
+    context = _dict(session.kiosk_data).get('context') or {}
+    if context.get('minor') is False:
+        PatientParent.objects.filter(patient=session.patient, ended_at__isnull=True).update(
+            ended_at=now, ended_reason='turned_18')
+
+
+def _record_sharing(session, definition, answers, now, notes):
+    from emr.registration_forms import MAX_PEOPLE
+    patient = session.patient
+    people = []
+    for n in range(1, MAX_PEOPLE + 1):
+        name = answers.get('person%d_name' % n)
+        if not name:
+            continue
+        people.append({'name': name, 'relationship': answers.get('person%d_relationship' % n, ''),
+                       'phone': answers.get('person%d_phone' % n, ''),
+                       'hears': 'appointments_billing' if answers.get('person%d_hears' % n, '').startswith('Only')
+                       else 'everything',
+                       'voicemail': answers.get('person%d_voicemail' % n) is True,
+                       'pickup': answers.get('person%d_pickup' % n) is True})
+    parents = list(PatientParent.objects.filter(patient=patient, ended_at__isnull=True).order_by('position', 'id'))
+    for n, parent in enumerate(parents[:4], start=1):
+        if answers.get('keep_parent_%d' % n) is True:
+            people.append({'name': parent.name, 'relationship': 'Parent', 'phone': parent.phone,
+                           'hears': 'everything', 'voicemail': False, 'pickup': False})
+    replaced = _replace(SharingContact.objects.filter(patient=patient), now, 'Replaced by a newer list')
+    if people and answers.get('signature'):
+        consent = _consent(session, definition, answers, now, 'sharing_people',
+                           expires_days=definition.get('expires_days', SHARING_DAYS))
+        for person in people:
+            SharingContact.objects.create(patient=patient, consent=consent, expires_at=consent.expires_at,
+                                          **person)
+    elif replaced:
+        notes.append('The patient listed no one: the earlier list of %d ended' % replaced)
+    _end_parents_if_adult(session, now)
+
+
+def _record_minor_family(session, definition, answers, now, notes):
+    from emr.registration_forms import MAX_ADULTS, MAX_PARENTS
+    patient = session.patient
+    signed = bool(answers.get('signature'))
+    if not signed:
+        return
+    _consent(session, definition, answers, now, 'minor_parents')
+    PatientParent.objects.filter(patient=patient, ended_at__isnull=True).update(ended_at=now, ended_reason='replaced')
+    for n in range(1, MAX_PARENTS + 1):
+        name = answers.get('parent%d_name' % n)
+        if not name:
+            continue
+        PatientParent.objects.create(
+            patient=patient, position=n, name=name, relationship=answers.get('parent%d_relationship' % n, ''),
+            legal=answers.get('parent%d_legal' % n) is True,
+            lives_with={'Yes': 'yes', 'Part of the time': 'part', 'No': 'no'}.get(answers.get('parent%d_lives' % n), ''),
+            phone=answers.get('parent%d_phone' % n, ''), email=answers.get('parent%d_email' % n, ''),
+            carries_insurance=answers.get('parent%d_insurance' % n) is True,
+            pays_bills=answers.get('parent%d_bills' % n) is True, court_order=answers.get('court_order') is True,
+            source='check_in', confirmed_at=now)
+        if answers.get('parent%d_relationship' % n, '').startswith('Step') and answers.get('parent%d_legal' % n):
+            notes.append('%s is listed as a step-parent and a legal parent: check for an adoption or court order'
+                         % name)
+    enqueue(patient, 'parents', {'parents': [answers.get('parent%d_name' % n) for n in range(1, MAX_PARENTS + 1)
+                                             if answers.get('parent%d_name' % n)]}, ['parents'])
+    if answers.get('wants_adults') is True:
+        signer = answers.get('signer_minor')
+        if signer not in ('Legal parent', 'Court-appointed guardian'):
+            notes.append('Adults list not saved: only a legal parent or court-appointed guardian may sign it '
+                         '(signed by: %s)' % (signer or 'unknown'))
+            return
+        _replace(MinorCareAdult.objects.filter(patient=patient), now, 'Replaced by a newer list')
+        adults_consent = _consent(session, definition, answers, now, 'minor_adults', expires_days=ADULTS_DAYS)
+        for n in range(1, MAX_ADULTS + 1):
+            name = answers.get('adult%d_name' % n)
+            if name:
+                MinorCareAdult.objects.create(
+                    patient=patient, consent=adults_consent, name=name,
+                    relationship=answers.get('adult%d_relationship' % n, ''),
+                    phone=answers.get('adult%d_phone' % n, ''),
+                    may_agree_to=json.dumps(answers.get('adult%d_may' % n) or []),
+                    expires_at=adults_consent.expires_at)
+
+
+def _record_release(session, definition, answers, now, notes):
+    if not answers.get('signature') or answers.get('release_terms') != 'I agree':
+        notes.append('Records release not signed')
+        return
+    facts = _dict(session.kiosk_data).get('facts') or {}
+    recipient = _dict(session.kiosk_data).get('release_recipient') or {}
+    expires = now + datetime.timedelta(days=365)
+    if answers.get('release_ends') == 'On a date I choose' and answers.get('release_end_date'):
+        chosen = datetime.date.fromisoformat(answers['release_end_date'])
+        expires = timezone.make_aware(datetime.datetime.combine(chosen, datetime.time(23, 59)))
+    consent = _consent(session, definition, answers, now, 'records_release', expires_at=expires)
+    scope = {'My whole record': 'whole', 'Records from certain dates': 'dates',
+             'Only certain parts': 'only'}.get(answers.get('release_scope'), 'whole')
+    parts = list(answers.get('release_parts') or [])
+    if answers.get('release_parts_other'):
+        parts.append(answers['release_parts_other'])
+    RecordRelease.objects.create(
+        patient=session.patient, consent=consent,
+        fax_recipient=FaxRecipient.objects.filter(pk=recipient.get('fax_recipient_id')).first()
+        if recipient.get('fax_recipient_id') else None,
+        recipient_name=(recipient.get('name') or facts.get('recipient_line') or 'Recipient')[:255],
+        recipient_detail=(recipient.get('detail') or '')[:300], scope=scope,
+        date_from=datetime.date.fromisoformat(answers['release_from']) if answers.get('release_from') else None,
+        date_to=datetime.date.fromisoformat(answers['release_to']) if answers.get('release_to') else None,
+        parts=json.dumps(parts),
+        purpose=(answers.get('release_purpose_other') or answers.get('release_purpose') or '')[:100],
+        sensitive=json.dumps(answers.get('release_sensitive') or []), expires_at=expires)
+
+
+def _record_records_from_others(session, definition, answers, now, notes):
+    if answers.get('records_consent') == 'I agree' and answers.get('signature'):
+        _consent(session, definition, answers, now, 'records_from_others',
+                 expires_days=definition.get('expires_days', 365))
+
+
+# ---------------------------------------------------------------------------
+# Staff actions
+# ---------------------------------------------------------------------------
+
+REVOCABLE = {'consent': ConsentRecord, 'contact': SharingContact, 'adult': MinorCareAdult,
+             'release': RecordRelease}
+
+
+def revoke(patient, kind, row_id, user, note, now=None):
+    """Record a revocation the patient asked for. A revoked consent also
+    ends the people, adults or release it carried. Returns the row, or None
+    when there is no such row on this chart."""
+    now = now or timezone.now()
+    model = REVOCABLE.get(kind)
+    if model is None:
+        return None
+    row = model.objects.filter(patient=patient, pk=row_id).first()
+    if row is None:
+        return None
+    if row.revoked_at is None:
+        row.revoked_at, row.revoked_by, row.revoke_note = now, user, (note or '')[:300]
+        row.save(update_fields=['revoked_at', 'revoked_by', 'revoke_note'])
+        if kind == 'consent':
+            for related in (SharingContact, MinorCareAdult, RecordRelease):
+                related.objects.filter(consent=row, revoked_at__isnull=True).update(
+                    revoked_at=now, revoked_by=user, revoke_note='Its consent was revoked')
+    _log('registration_revoked', kind=kind, row_id=row.id, actor_id=user.id, patient_id=patient.id)
+    return row
+
+
+PAPER_KINDS = ('registration', 'sharing_people', 'records_release', 'minor_parents', 'minor_adults',
+               'records_from_others')
+
+
+def record_paper(patient, kind, document, signer_name, signer_relationship, user, now=None):
+    """A form signed on paper and scanned: it counts as on file."""
+    from emr import check_in_forms as forms
+    now = now or timezone.now()
+    form_key = {'sharing_people': 'sharing', 'records_release': 'release', 'minor_parents': 'minor_family',
+                'minor_adults': 'minor_family'}.get(kind, kind)
+    definition = forms.FORMS.get(form_key) or {}
+    expires = {'sharing_people': SHARING_DAYS, 'records_from_others': 365, 'records_release': 365,
+               'minor_adults': ADULTS_DAYS}.get(kind)
+    label_document(document)
+    consent = ConsentRecord.objects.create(
+        patient=patient, kind=kind, form_key=form_key, form_version=definition.get('version', 1), paper=True,
+        signer_name=(signer_name or '')[:200], signer_relationship=(signer_relationship or '')[:40],
+        document=document, signed_at=now, expires_at=now + datetime.timedelta(days=expires) if expires else None,
+        recorded_by=user)
+    _log('registration_paper', kind=kind, consent_id=consent.id, actor_id=user.id, patient_id=patient.id)
+    return consent
+
+
+def changes_since(patient_ids, since):
+    """Addresses and insurance patients or staff confirmed or changed since
+    `since`, newest first, for whoever updates Practice Fusion. Tracks
+    nothing; it is a list."""
+    rows = []
+    addresses = PatientAddress.objects.filter(source__in=('check_in', 'staff'), confirmed_at__gte=since)
+    coverages = PatientCoverage.objects.filter(source__in=('check_in', 'staff'), confirmed_at__gte=since)
+    if patient_ids is not None:
+        addresses = addresses.filter(patient_id__in=patient_ids)
+        coverages = coverages.filter(patient_id__in=patient_ids)
+    for a in addresses.select_related('patient'):
+        rows.append(dict(_address_json(a), type='address', patient_id=a.patient_id, patient_name=_display(a.patient)))
+    for c in coverages.select_related('patient'):
+        rows.append(dict(_coverage_json(c), type='coverage', patient_id=c.patient_id, patient_name=_display(c.patient)))
+    rows.sort(key=lambda r: r['confirmed_at'] or '', reverse=True)
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# OpenEMR: the import, conflicts, and the outbox (phase 5)
+# ---------------------------------------------------------------------------
+
+def _clean_snapshot_address(raw):
+    if not isinstance(raw, dict):
+        return None
+    out = {'line1': str(raw.get('line1') or '').strip()[:200], 'line2': str(raw.get('line2') or '').strip()[:200],
+           'city': str(raw.get('city') or '').strip()[:100], 'state': str(raw.get('state') or '').strip()[:2].upper(),
+           'zip_code': str(raw.get('zip') or raw.get('zip_code') or '').strip()[:10]}
+    return out if out['line1'] else None
+
+
+def _clean_snapshot_coverage(raw):
+    if not isinstance(raw, dict) or raw.get('rank') not in ('primary', 'secondary', 'third'):
+        return None
+    out = {n: str(raw.get(n) or '').strip()[:200 if n in ('payer', 'plan', 'subscriber_name') else 60]
+           for n in COVERAGE_FIELDS}
+    out['subscriber_relationship'] = out['subscriber_relationship'][:40]
+    out['rank'] = raw['rank']
+    return out if (out['plan'] or out['payer'] or out['member_id']) else None
+
+
+def apply_openemr_snapshot(patient, snapshot, user=None, now=None):
+    """Bring OpenEMR's address and coverage in, by the fingerprint rule.
+    Returns counts: created, updated, kept, conflicts."""
+    now = now or timezone.now()
+    counts = {'created': 0, 'updated': 0, 'kept': 0, 'conflicts': 0}
+    items = []
+    address = _clean_snapshot_address((snapshot or {}).get('address'))
+    if address:
+        items.append((PatientAddress, {'patient': patient, 'kind': 'home'}, address, ADDRESS_FIELDS,
+                      {'address_kind': 'home'}))
+    for raw in (snapshot or {}).get('coverages') or []:
+        coverage = _clean_snapshot_coverage(raw)
+        if coverage:
+            rank = coverage.pop('rank')
+            items.append((PatientCoverage, {'patient': patient, 'rank': rank}, coverage, COVERAGE_FIELDS,
+                          {'rank': rank}))
+    for model, lookup, values, names, where in items:
+        new_fp = fingerprint(values, names)
+        row = model.objects.filter(**lookup).first()
+        if row is None:
+            model.objects.create(**lookup, **values, source='openemr', openemr_fingerprint=new_fp,
+                                 updated_at=now, updated_by=user)
+            counts['created'] += 1
+            continue
+        current_fp = fingerprint(_values(row, names), names)
+        if row.source == 'openemr' or not row.confirmed_at:
+            if current_fp != new_fp or row.openemr_fingerprint != new_fp:
+                _set(row, values)
+                row.source, row.openemr_fingerprint, row.updated_at, row.updated_by = 'openemr', new_fp, now, user
+                row.save()
+                counts['updated'] += 1
+            else:
+                counts['kept'] += 1
+        elif row.openemr_fingerprint == new_fp:
+            counts['kept'] += 1                     # OpenEMR unchanged: the patient's value stands
+        elif current_fp == new_fp:
+            row.openemr_fingerprint = new_fp        # both say the same thing now
+            row.save(update_fields=['openemr_fingerprint'])
+            counts['kept'] += 1
+        elif not row.openemr_fingerprint or current_fp == row.openemr_fingerprint:
+            _set(row, values)                       # only OpenEMR changed: it is newer
+            row.source, row.openemr_fingerprint, row.updated_at, row.updated_by = 'openemr', new_fp, now, user
+            row.confirmed_at = None
+            row.save()
+            counts['updated'] += 1
+        else:
+            kind = 'address' if model is PatientAddress else 'coverage'
+            payload = dict(where, openemr=values, small_brain=_values(row, names), openemr_fingerprint=new_fp)
+            open_conflict = OpenEMRSyncItem.objects.filter(patient=patient, kind=kind, status='conflict')
+            if not any(_dict(x.payload).get('openemr_fingerprint') == new_fp and
+                       all(_dict(x.payload).get(k) == v for k, v in where.items()) for x in open_conflict):
+                OpenEMRSyncItem.objects.create(patient=patient, kind=kind, status='conflict',
+                                               payload=json.dumps(payload), fields=json.dumps(list(names)))
+            counts['conflicts'] += 1
+    _log('registration_openemr_import', patient_id=patient.id, **counts)
+    return counts
+
+
+def resolve_conflict(patient, item_id, keep, user, now=None):
+    """Staff pick a side of a conflict: 'small_brain' keeps the chart's value
+    (and queues it for OpenEMR); 'openemr' takes OpenEMR's."""
+    now = now or timezone.now()
+    item = OpenEMRSyncItem.objects.filter(patient=patient, pk=item_id, status='conflict').first()
+    if item is None or keep not in ('small_brain', 'openemr'):
+        return None
+    payload = _dict(item.payload)
+    if item.kind == 'address':
+        row = PatientAddress.objects.filter(patient=patient, kind=payload.get('address_kind', 'home')).first()
+        names = ADDRESS_FIELDS
+    else:
+        row = PatientCoverage.objects.filter(patient=patient, rank=payload.get('rank', 'primary')).first()
+        names = COVERAGE_FIELDS
+    if row is not None:
+        if keep == 'openemr':
+            _set(row, payload.get('openemr') or {})
+            row.source, row.confirmed_at = 'openemr', None
+        row.openemr_fingerprint = payload.get('openemr_fingerprint', row.openemr_fingerprint)
+        row.updated_at, row.updated_by = now, user
+        row.save()
+        if keep == 'small_brain':
+            enqueue(patient, item.kind, _values(row, names) | {k: payload[k] for k in ('rank', 'address_kind')
+                                                                if k in payload}, list(names))
+    item.status = 'sent' if keep == 'openemr' else 'refused'
+    item.last_error = 'resolved: kept %s' % keep
+    item.sent_at = now
+    item.save(update_fields=['status', 'last_error', 'sent_at'])
+    _log('registration_conflict_resolved', item_id=item.id, keep=keep, actor_id=user.id)
+    return item
+
+
+def enqueue(patient, kind, payload, fields):
+    """Queue a Small Brain change for OpenEMR. Nothing while sync is off or
+    the chart has no OpenEMR link (a person picks that link; never a name
+    match). The log names fields, never values."""
+    if not fields or not sync_enabled():
+        return None
+    if not OpenEMRPatientLink.objects.filter(patient=patient).exists():
+        return None
+    item = OpenEMRSyncItem.objects.create(patient=patient, kind=kind, payload=json.dumps(payload, default=str),
+                                          fields=json.dumps(list(fields)))
+    _log('registration_openemr_queued', patient_id=patient.id, kind=kind, fields=list(fields))
+    return item
+
+
+# ---------------------------------------------------------------------------
+# The paper fallback
+# ---------------------------------------------------------------------------
+
+_PAPER_SKIPPED = ('coverage_same', 'address_same', 'who_brought', 'who_brought_name', 'card_with_you',
+                  'id_kind', 'pharmacy_card')
+
+
+def blank_pdf(definition):
+    """A registration form as a blank PDF to print, the practice's details
+    filled in. Every question is printed (a paper form can't hide one), the
+    "add another?" questions become numbered slots, photographs become a
+    line for staff, and the signature gets a line and a date."""
+    from emr import check_in_forms as forms
+    facts = practice_facts()
+    facts['first_name'] = 'the patient'
+    facts['one_year_from_today'] = 'one year from the date signed'
+    facts['recipient_line'] = '______________________________'
+    definition = forms.personalize(definition, facts)
+    doc = simple_pdf.Document()
+    doc.text(definition['title'], size=18, bold=True, gap_after=4)
+    doc.text('Patient name: ______________________________   Date of birth: ____/____/________', size=10,
+             gap_after=10)
+    if definition.get('intro'):
+        doc.text(definition['intro'], size=10, gap_after=10)
+    for page in definition['pages']:
+        if page.get('show_if', {}).get('key') == 'ctx.turned_18':
+            continue
+        doc.text(page.get('title') or '', size=13, bold=True, gap_after=4)
+        if page.get('intro'):
+            for part in page['intro'].split('\n'):
+                if part.strip():
+                    doc.text(part, size=9, gap_after=3)
+        for field in page['fields']:
+            key, kind = field['key'], field['type']
+            if key in _PAPER_SKIPPED or key.startswith(('add_person', 'add_parent', 'add_adult', 'copy')):
+                continue
+            label = field.get('label') or ''
+            if kind == 'card_photo':
+                doc.text('%s: staff will copy it.' % label, size=10, gap_after=6)
+                continue
+            if kind == 'consent':
+                doc.text(label, size=11, bold=True, gap_after=2)
+                for block in (field.get('summary'), field.get('document_text') if field.get('print_text', True)
+                              else 'The full notice is given to you on its own.'):
+                    for part in (block or '').split('\n'):
+                        if part.strip():
+                            doc.text(part, size=9, gap_after=2, indent=12)
+                for option in field.get('options') or forms.CONSENT_OPTIONS:
+                    doc.text('[   ] %s' % option, size=10, gap_after=2, indent=12)
+                doc.space(6)
+                continue
+            if kind == 'signature':
+                doc.space(10)
+                doc.text('Signature: ________________________________________   Date: ____/____/________',
+                         size=11, gap_after=8)
+                continue
+            doc.text(label, size=10, bold=True, gap_after=2)
+            if kind in ('choice', 'multichoice') and field.get('options'):
+                doc.text('    '.join('[   ] %s' % o for o in field['options']), size=9, gap_after=6,
+                         indent=12)
+            elif kind in ('yesno',):
+                doc.text('[   ] Yes    [   ] No', size=9, gap_after=6, indent=12)
+            elif kind == 'agree':
+                doc.text('[   ] Yes', size=9, gap_after=6, indent=12)
+            elif kind == 'date':
+                doc.text('____/____/________', size=10, gap_after=6, indent=12)
+            else:
+                doc.text('______________________________________________', size=10, gap_after=6, indent=12)
+        doc.space(8)
+    doc.text('%s · %s v%s' % (facts.get('practice_name') or '', definition['key'], definition['version']),
+             size=7, gap_after=0)
+    return doc.render()

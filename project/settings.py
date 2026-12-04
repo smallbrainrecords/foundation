@@ -144,6 +144,24 @@ CHECK_IN_ASK_WHERE = env.bool('CHECK_IN_ASK_WHERE', default=True)
 # entry here is shown to staff, who pick where to ask.
 CHECK_IN_PLACE_RECIPIENTS = env('CHECK_IN_PLACE_RECIPIENTS', default='')
 
+# Registration on the check-in iPad (emr.registration, emr.registration_forms;
+# SBR1 PLAN_REGISTRATION_FORMS_2026-12.md, 2026-12-03). OFF unless set: the
+# registration forms are not offered, a send of one answers `unknown_form`, and
+# the /registration routes answer `enabled: false` (reads) or 503 (writes).
+REGISTRATION_FORMS_ENABLED = env.bool('REGISTRATION_FORMS_ENABLED', default=False)
+# The teen's private page (ages 14-17) is a later phase: off unless set.
+TEEN_PRIVATE_FORM_ENABLED = env.bool('TEEN_PRIVATE_FORM_ENABLED', default=False)
+# Small Brain -> OpenEMR (the outbox, phase 5). OFF until OpenEMR is the live
+# record: until then nothing is queued.
+OPENEMR_SYNC_ENABLED = env.bool('OPENEMR_SYNC_ENABLED', default=False)
+# What the forms say about the practice, as JSON. Kept on the server, never in
+# this public repository. Keys (each optional; a missing one reads blank):
+# practice_name, physician_name, office_hours, office_phone, after_hours_line,
+# privacy_officer, privacy_phone, practice_address, practice_fax,
+# npp_effective_date. Example:
+#   PRACTICE_INFO='{"practice_name": "...", "office_phone": "(231) 555-0100"}'
+PRACTICE_INFO = env.json('PRACTICE_INFO', default={})
+
 # Per-patient access check on the mobile chart endpoint (mobile_patient_full).
 # ON since 2026-11-22, after a month report-only with nobody it would have
 # refused. PATIENT_FULL_ACCESS_ENFORCED=false on the service is the emergency

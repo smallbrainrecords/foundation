@@ -66,7 +66,51 @@ from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 
 FIELD_TYPES = ('text', 'multiline', 'phone', 'email', 'choice', 'multichoice', 'yesno', 'date', 'agree',
-               'number', 'drawing', 'med_review', 'word_registration', 'word_recall')
+               'number', 'drawing', 'med_review', 'word_registration', 'word_recall',
+               # Registration (2026-12-03, SBR1 PLAN_REGISTRATION_FORMS_2026-12.md; iPad build 95):
+               #   consent     a document the patient reads (`summary`, and `document_text`
+               #               behind "Read the full text") and answers with one of `options`
+               #               (the first agrees; the last asks to talk to staff first)
+               #   signature   drawn once per hand-off, adopted with one tap on each
+               #               later signature; uploaded like a drawing, answered with its ref
+               #   card_photo  a card or ID photographed with either camera, uploaded
+               #               like a drawing; answered {"ref", "barcode"?}, where `barcode`
+               #               is what the iPad read from an ID's PDF417 (never the number)
+               'consent', 'signature', 'card_photo')
+
+# The registration forms' images go through the drawing upload route.
+IMAGE_TYPES = ('drawing', 'signature', 'card_photo')
+
+CONSENT_OPTIONS = ['I agree', "I'd like to talk to staff first"]
+
+# What the iPad may send from an ID's barcode (AAMVA fields). Never the
+# license number: Small Brain keeps no list of license numbers.
+BARCODE_KEYS = ('first_name', 'last_name', 'date_of_birth', 'street', 'city', 'state', 'zip',
+                'expires_on', 'issuing_state')
+
+US_STATES = ('AL', 'AK', 'AZ', 'AR', 'CA', 'CO', 'CT', 'DE', 'DC', 'FL', 'GA', 'HI', 'ID', 'IL', 'IN', 'IA',
+             'KS', 'KY', 'LA', 'ME', 'MD', 'MA', 'MI', 'MN', 'MS', 'MO', 'MT', 'NE', 'NV', 'NH', 'NJ', 'NM',
+             'NY', 'NC', 'ND', 'OH', 'OK', 'OR', 'PA', 'RI', 'SC', 'SD', 'TN', 'TX', 'UT', 'VT', 'VA', 'WA',
+             'WV', 'WI', 'WY', 'PR', 'VI', 'GU', 'AS', 'MP', 'AA', 'AE', 'AP')
+
+# A Medicare Beneficiary Identifier: 11 characters, never S, L, O, I, B or Z.
+_MBI_LETTER = '[AC-HJKMNP-RT-Y]'
+_MBI = re.compile('^[1-9]%s[%s0-9][0-9]%s[%s0-9][0-9]%s%s[0-9][0-9]$' % (
+    _MBI_LETTER, _MBI_LETTER[1:-1], _MBI_LETTER, _MBI_LETTER[1:-1], _MBI_LETTER, _MBI_LETTER))
+
+
+def mbi_ok(value):
+    return bool(_MBI.match(re.sub(r'[\s-]', '', str(value or '')).upper()))
+
+
+def normalize_zip(raw):
+    """"49431" or "49431-1234" from five or nine digits, else None."""
+    digits = re.sub(r'\D', '', str(raw or ''))
+    if len(digits) == 5:
+        return digits
+    if len(digits) == 9:
+        return '%s-%s' % (digits[:5], digits[5:])
+    return None
 
 _DEFAULT_MAX = {'phone': 20, 'email': 254}
 
@@ -421,7 +465,8 @@ FORMS['gad7'] = {
 }
 
 
-FORM_ORDER = ('checkin', 'annual', 'awv', 'physical', 'phq9', 'gad7', 'photo')
+FORM_ORDER = ('coverage', 'registration', 'minor_family', 'sharing', 'records_from_others', 'checkin', 'annual',
+              'awv', 'physical', 'phq9', 'gad7', 'photo', 'release', 'teen_private')
 
 # The Mini-Cog's published word lists (standardized form v. 01.19.16). A
 # repeat test uses a different list; the version is recorded with the score.
@@ -458,8 +503,63 @@ def summaries():
              'min_app_build': FORMS[k].get('min_app_build'),
              'medicare_only': bool(FORMS[k].get('medicare_only')),
              'non_medicare_only': bool(FORMS[k].get('non_medicare_only')),
-             'min_age': FORMS[k].get('min_age')}
+             'min_age': FORMS[k].get('min_age'),
+             # Registration (2026-12-03): who the form is for and what it needs.
+             'max_age': FORMS[k].get('max_age'),
+             'minor_only': bool(FORMS[k].get('minor_only')),
+             'adult_only': bool(FORMS[k].get('adult_only')),
+             'registration': bool(FORMS[k].get('registration')),
+             'needs_recipient': bool(FORMS[k].get('needs_recipient')),
+             'private': bool(FORMS[k].get('private'))}
             for k in FORM_ORDER if k in FORMS]
+
+
+class _Facts(dict):
+    """Missing facts read as empty, never as a KeyError or a "{name}" left
+    on screen."""
+    def __missing__(self, key):
+        return ''
+
+
+def _fill(text, facts):
+    if not isinstance(text, str) or '{' not in text:
+        return text
+    try:
+        return text.format_map(facts)
+    except (ValueError, IndexError, AttributeError):
+        return text
+
+
+def personalize(definition, facts):
+    """The form as this patient sees it (2026-12-03): "{first_name}",
+    "{coverage_line}", the practice's phone numbers and the like filled in
+    from `facts` (computed when the form is sent and kept with the session),
+    and a field's `options_from` list put into its `options`. Facts never
+    change a key, a rule or a type, so answers are checked the same way.
+    The practice's numbers come from a server setting, never from this
+    public repository."""
+    if definition is None:
+        return None
+    if not facts:
+        return definition
+    facts = _Facts(facts)
+    out = copy.deepcopy(definition)
+    for name in ('title', 'intro', 'done'):
+        out[name] = _fill(out.get(name), facts)
+    for page in out['pages']:
+        page['title'] = _fill(page.get('title'), facts)
+        if page.get('intro'):
+            page['intro'] = _fill(page['intro'], facts)
+        for field in page['fields']:
+            for name in ('label', 'help', 'summary', 'document_text', 'lead_in'):
+                if field.get(name):
+                    field[name] = _fill(field[name], facts)
+            if field.get('options_from'):
+                field['options'] = [str(o) for o in facts.get(field['options_from']) or []] + \
+                    list(field.get('options_tail') or [])
+            elif field.get('options'):
+                field['options'] = [_fill(o, facts) for o in field['options']]
+    return out
 
 
 def fields(definition):
@@ -606,8 +706,10 @@ def validate_form(definition):
                 problems.append('duplicate key %s' % key)
             if field['type'] not in FIELD_TYPES:
                 problems.append('%s: unknown type %s' % (key, field['type']))
-            if field['type'] in ('choice', 'multichoice') and not field.get('options'):
+            if field['type'] in ('choice', 'multichoice') and not field.get('options') and not field.get('options_from'):
                 problems.append('%s: no options' % key)
+            if field['type'] == 'consent' and not field.get('document_text'):
+                problems.append('%s: a consent needs its document_text' % key)
             if 'scores' in field and len(field['scores']) != len(field.get('options', [])):
                 problems.append('%s: scores and options differ in length' % key)
             check_rule(field.get('show_if'), key)
@@ -681,6 +783,13 @@ def clean_answers(definition, raw, context=None, prefill=None, partial=False):
         for key in shown:
             if by_key[key].get('required') and key not in kept:
                 raise AnswerError('required', key)
+    # A Medicare number is checked only when the answer before it says the
+    # card is Medicare's (`format_if`).
+    for key, value in kept.items():
+        field = by_key[key]
+        if field.get('format') == 'mbi' and rule_holds(field.get('format_if'), kept, context, definition) \
+                and not mbi_ok(value):
+            raise AnswerError('bad_value', key)
     return kept
 
 
@@ -735,6 +844,24 @@ def _med_review(field, value, prefill):
     return {'items': items, 'added': added}
 
 
+def _card_photo(field, value):
+    key = field['key']
+    if isinstance(value, str):
+        value = {'ref': value}
+    if not isinstance(value, dict):
+        raise AnswerError('bad_value', key)
+    ref = value.get('ref')
+    if not isinstance(ref, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', ref):
+        raise AnswerError('bad_value', key)
+    out = {'ref': ref}
+    barcode = value.get('barcode')
+    if barcode is not None:
+        if not isinstance(barcode, dict) or any(k not in BARCODE_KEYS for k in barcode):
+            raise AnswerError('bad_value', key)
+        out['barcode'] = {k: _short_text(v, 120, key) for k, v in barcode.items() if v not in (None, '')}
+    return out
+
+
 def _typed(field, value, prefill=None):
     kind = field['type']
     key = field['key']
@@ -763,7 +890,27 @@ def _typed(field, value, prefill=None):
                 datetime.date.fromisoformat(value)
             except ValueError:
                 raise AnswerError('bad_value', key)
+        if field.get('format') == 'zip':
+            value = normalize_zip(value)
+            if value is None:
+                raise AnswerError('bad_value', key)
+        elif field.get('format') == 'state':
+            value = value.upper()
+            if value not in US_STATES:
+                raise AnswerError('bad_value', key)
+        elif field.get('format') == 'mbi':
+            value = re.sub(r'[\s-]', '', value).upper()
         return value
+    if kind == 'consent':
+        if value not in (field.get('options') or CONSENT_OPTIONS):
+            raise AnswerError('bad_value', key)
+        return value
+    if kind == 'signature':
+        if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', value):
+            raise AnswerError('bad_value', key)
+        return value
+    if kind == 'card_photo':
+        return _card_photo(field, value)
     if kind == 'yesno':
         if not isinstance(value, bool):
             raise AnswerError('bad_value', key)
@@ -855,6 +1002,16 @@ def answer_text(field, value, prefill=None):
         return '%s %s' % (value, field['unit']) if field.get('unit') else str(value)
     if kind == 'drawing':
         return '(drawing — see the picture)'
+    if kind == 'signature':
+        return '(signed — see the signature)'
+    if kind == 'consent':
+        return str(value)
+    if kind == 'card_photo':
+        text = '(photographed — filed as its own document)'
+        barcode = value.get('barcode') or {}
+        if barcode.get('expires_on'):
+            text += '; the ID expires %s' % barcode['expires_on']
+        return text
     if kind == 'med_review':
         names = {str(m.get('id')): m for m in (prefill or {}).get('meds', [])}
         lines = []
@@ -1040,3 +1197,7 @@ FORMS['awv'] = AWV
 from emr.check_in_physical import PHYSICAL  # noqa: E402  (copies questions from the forms above)
 
 FORMS['physical'] = PHYSICAL
+
+from emr.registration_forms import REGISTRATION_FORMS  # noqa: E402  (plain data)
+
+FORMS.update(REGISTRATION_FORMS)

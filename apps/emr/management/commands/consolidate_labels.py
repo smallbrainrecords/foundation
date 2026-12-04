@@ -51,6 +51,10 @@ CANONICAL = [
     ("Medication",     "todo-label-blue",   "33633005"),
     ("Correspondence", "todo-label-orange", "263536004"),
     ("screening",      "todo-label-yellow", "360156006"),
+    # Registration papers (2026-12-03, emr.registration): signed forms,
+    # insurance cards, photo IDs. The app draws it as an outline and leaves
+    # these documents out of ⌃O. Administrative, so no SNOMED category.
+    ("Registration",   "todo-label-outline", ""),
 ]
 
 
