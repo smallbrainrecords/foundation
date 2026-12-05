@@ -24,6 +24,10 @@ from django.db.utils import IntegrityError
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 
+import copy as copy_module
+from emr import check_in_form_help as form_words
+from emr import check_in_forms as form_defs
+from emr import registration as emr_registration
 from emr.tests import icd_fixtures as icd
 from emr.tests.icd_fixtures import IcdFixtureMixin
 from emr.models import (
@@ -3703,6 +3707,7 @@ class StampCoverageSweepTests(TestCase):
         'get_snomed_to_icd10',
         'kiosk_current',
         'mobile_check_in_sessions',
+        'mobile_check_in_form_questions',
         'mobile_check_in_photo',
         'mobile_check_in_drawing',
         'mobile_portrait_file',
@@ -11266,6 +11271,142 @@ class CheckInSwitchTests(_CheckInBase):
             self.assertEqual(self._send().status_code, 503)
             self.assertEqual(self._kiosk_get('/api/checkin/kiosk/current').status_code, 503)
             self.assertEqual(self._verify(sid).status_code, 503)
+
+
+class CheckInFormQuestionsTests(_CheckInBase):
+    """GET /api/checkin/form-questions: every check-in form's questions in
+    words, for the Mac's Help window (2026-12-05, `emr.check_in_form_help`)."""
+
+    URL = '/api/checkin/form-questions'
+
+    def _forms(self, user=None):
+        self._login(user or self.team_nurse)
+        response = self.client.get(self.URL)
+        self.assertEqual(response.status_code, 200, response.content)
+        return {f['key']: f for f in response.json()['forms']}
+
+    def test_only_staff_may_read_it(self):
+        for user in (self.patient, self.no_profile):
+            self.client.logout()
+            self.client.login(username=user.username, password='x' if user is self.patient else 'top_secret')
+            self.assertEqual(self.client.get(self.URL).status_code, 404)
+        self._login(self.team_nurse)
+        self.assertEqual(self._post(self.URL, {}).status_code, 405)
+
+    def test_switched_off_it_says_so(self):
+        with override_settings(CHECK_IN_ENABLED=False):
+            self._login(self.team_nurse)
+            data = self.client.get(self.URL).json()
+        self.assertEqual((data['enabled'], data['forms']), (False, []))
+
+    def test_every_form_and_every_question_is_listed_in_order(self):
+        listed = self._forms()
+        self.assertEqual(list(listed), [k for k in form_defs.FORM_ORDER if k in form_defs.FORMS])
+        for key, definition in form_defs.FORMS.items():
+            questions = [q for s in listed[key]['sections'] for q in s['questions']]
+            self.assertEqual([q['key'] for q in questions], [f['key'] for f in form_defs.fields(definition)], key)
+            self.assertEqual([q['number'] for q in questions], list(range(1, len(questions) + 1)), key)
+            self.assertEqual(listed[key]['question_count'], len(questions))
+            self.assertEqual([s['title'] for s in listed[key]['sections']],
+                             [form_defs.personalize(definition, form_words.help_facts(definition))['pages'][i]['title']
+                              for i in range(len(definition['pages']))], key)
+            for question in questions:
+                self.assertTrue(question['label'].strip(), (key, question['key']))
+                self.assertTrue(question['answer'].strip(), (key, question['key']))
+
+    def test_switched_off_forms_are_listed_as_not_offered(self):
+        with override_settings(REGISTRATION_FORMS_ENABLED=False):
+            listed = self._forms()
+        self.assertTrue(listed['checkin']['offered'])
+        self.assertFalse(listed['registration']['offered'])
+        with override_settings(REGISTRATION_FORMS_ENABLED=True, TEEN_PRIVATE_FORM_ENABLED=False):
+            listed = self._forms()
+        self.assertTrue(listed['registration']['offered'])
+        self.assertFalse(listed['teen_private']['offered'])
+
+    def test_no_patient_data_and_no_placeholder_is_left(self):
+        text = json.dumps(self._forms())
+        for name in ('Nora', 'Vance', '2315550100', 'nora@example.com'):
+            self.assertNotIn(name, text)
+        self.assertIsNone(re.search(r'\{[a-z_0-9]+\}', text), re.search(r'.{40}\{[a-z_0-9]+\}.{20}', text))
+        self.assertIn('[first name]', text)
+
+    def test_the_practice_details_are_filled_in(self):
+        with override_settings(PRACTICE_INFO={'practice_name': 'Lakeshore Family Medicine'}):
+            listed = self._forms()
+        self.assertEqual(listed['registration']['intro'],
+                         'Welcome to Lakeshore Family Medicine. These forms take about five minutes.')
+        # An empty detail is a stand-in, never a blank.
+        self.assertIn('[office phone]', json.dumps(listed['registration']))
+
+    def test_how_each_question_is_described(self):
+        listed = self._forms()
+        by_key = {q['key']: q for f in listed.values() for s in f['sections'] for q in s['questions']
+                  if f['key'] in ('checkin', 'awv', 'coverage')}
+        self.assertEqual(by_key['meds_changes']['condition'],
+                         '“Have any of your medicines changed since your last visit?” is answered Yes')
+        self.assertEqual(by_key['meds_changed']['answer'], 'Yes or No')
+        self.assertTrue(by_key['reason']['required'])
+        self.assertEqual(by_key['phone']['notes'],
+                         ["The chart's phone number is filled in for the patient to confirm or change."])
+        item9 = by_key['phq9_9']
+        self.assertEqual(item9['condition'], 'the PHQ-2 total is 3 or more')
+        self.assertIn('Someone must act before the patient leaves', item9['urgent'])
+        self.assertIn('the answer is “Several days”', item9['urgent'])
+        self.assertEqual(by_key['drug_use']['answer'], 'A number from 0 to 365 (times)')
+        self.assertEqual(by_key['drug_use']['flags'][0][-len('the answer is 1 or more.'):], 'the answer is 1 or more.')
+        self.assertEqual(by_key['pack_years']['condition'].split(' and ')[0], 'the patient is 50 to 80')
+        # A rule that mixes "and" with "or" is bracketed.
+        card = next(s for s in listed['coverage']['sections'] if s['title'] == 'Your insurance card')
+        self.assertIn('and (“Is this still your insurance?” is answered “It changed” or ',
+                      card['condition'])
+        # A question on a topic shown only for diabetes doesn't repeat it.
+        eyes = next(s for s in listed['awv']['sections'] if s['title'] == 'Your eyes')
+        self.assertIn('diabetes', eyes['condition'])
+        self.assertNotIn('diabetes', eyes['questions'][1]['condition'])
+        self.assertIn('Mini-Cog', next(s for s in listed['awv']['sections'] if s['title'] == 'Memory')['condition'])
+        self.assertEqual(listed['awv']['who'], 'Patients on Medicare')
+        self.assertEqual(listed['physical']['who'], 'Patients 18 and over who aren’t on Medicare')
+        self.assertIn('after the “Your medicines” topic', listed['awv']['photo']['detail'])
+        self.assertTrue(listed['photo']['photo']['required'])
+        phq = {s['name']: s['detail'] for s in listed['awv']['scores']}
+        self.assertIn('flagged at 10 or more', phq['PHQ-9'])
+        consent = next(q for s in listed['registration']['sections'] for q in s['questions']
+                       if q['key'] == 'care_consent')
+        self.assertTrue(consent['full_text'])
+        self.assertIn("I'd like to talk to staff first", consent['answer'])
+
+
+class CheckInFormHelpCoverageTests(TestCase):
+    """Every form can be put into words (`emr.check_in_form_help`). A form
+    that starts using a new field type, rule, `ctx.*` key, placeholder,
+    prefill kind, format or attribute fails here until the Help has words
+    for it, so the Help window never quietly drops or mangles a question."""
+
+    def test_every_form_is_fully_described(self):
+        problems = [p for key in form_defs.FORM_ORDER if key in form_defs.FORMS
+                    for p in form_words.undescribed(form_defs.FORMS[key])]
+        self.assertEqual(problems, [], 'Give these words in apps/emr/check_in_form_help.py '
+                                       '(or list them as not shown there, with a reason): %s' % problems)
+
+    def test_every_field_type_and_practice_detail_has_words(self):
+        self.assertEqual(set(form_words.ANSWER_WORDS), set(form_defs.FIELD_TYPES))
+        self.assertEqual(set(form_words.PRACTICE_STAND_INS), set(emr_registration.PRACTICE_DEFAULTS))
+
+    def test_the_check_catches_what_has_no_words(self):
+        form = copy_module.deepcopy(form_defs.FORMS['checkin'])
+        form['brand_new_setting'] = True
+        page = form['pages'][0]
+        page['fields'].append({'key': 'x1', 'type': 'slider', 'required': False, 'label': 'Hi {nickname}',
+                               'show_if': {'key': 'ctx.weather', 'equals': True}, 'prefill': 'shoe_size',
+                               'tooltip': 'new'})
+        page['fields'].append({'key': 'x2', 'type': 'text', 'required': False, 'label': 'x',
+                               'show_if': {'key': 'x1', 'matches': 'a.*'}, 'format': 'postcode'})
+        problems = ' | '.join(form_words.undescribed(form))
+        for expected in ("form attribute 'brand_new_setting'", "field type 'slider'", "placeholder {nickname}",
+                         "context 'weather'", "prefill 'shoe_size'", "field attribute 'tooltip'",
+                         "format 'postcode'", "'matches'"):
+            self.assertIn(expected, problems)
 
 
 class CheckInFormEngineTests(TestCase):

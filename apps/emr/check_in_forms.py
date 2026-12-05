@@ -57,6 +57,13 @@ asks, so they aren't sent with it.
 
 Owner decisions still open (PLAN_IPAD_CHECK_IN_2026-11.md): which questions
 the clinic wants. These two forms are the starting point.
+
+**The Mac's Help window lists every question of every form from here**
+(2026-12-05, `emr.check_in_form_help`, route `GET /api/checkin/form-questions`),
+read each time Help opens, so changing a question needs nothing else. A form
+that starts using a new field type, rule, `ctx.*` key, placeholder, prefill
+kind, format or attribute needs words in `check_in_form_help` first:
+`CheckInFormHelpCoverageTests` fails, naming it, until it has them.
 """
 import copy
 import datetime

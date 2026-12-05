@@ -47,6 +47,7 @@ urlpatterns = [
     url(r'^checkin/kiosk/session/(?P<session_id>\d+)/draft$', check_in.kiosk_draft),
     url(r'^checkin/kiosk/session/(?P<session_id>\d+)/drawing/(?P<field_key>[a-z0-9_]+)$', check_in.kiosk_drawing),
     url(r'^checkin/devices$', check_in.mobile_check_in_devices),
+    url(r'^checkin/form-questions$', check_in.mobile_check_in_form_questions),
     url(r'^checkin/device/(?P<device_id>\d+)/pairing-code$', check_in.mobile_check_in_device_pairing_code),
     url(r'^checkin/device/(?P<device_id>\d+)/remove$', check_in.mobile_check_in_device_remove),
     url(r'^patient/(?P<patient_id>\d+)/checkin$', check_in.mobile_check_in_send),

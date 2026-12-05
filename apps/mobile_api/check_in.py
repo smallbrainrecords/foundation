@@ -68,6 +68,7 @@ from django.http import FileResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
+from emr import check_in_form_help as form_help
 from emr import check_in_forms as forms
 from emr import registration
 from emr import screening_check_in
@@ -1583,6 +1584,26 @@ def _new_pairing_code(device):
     device.pairing_code_hash = _hash(code)
     device.pairing_expires_at = timezone.now() + datetime.timedelta(minutes=PAIRING_MINUTES)
     return code
+
+
+@csrf_exempt
+@login_required
+def mobile_check_in_form_questions(request):
+    """GET -> {enabled, forms}: every check-in form's questions in words, for
+    the Mac's Help window (2026-12-05; `emr.check_in_form_help`). Read from
+    the forms on every call, so the Help changes the moment a form does, with
+    no app build. Switched-off forms are listed too, marked `offered: false`.
+    Staff only. No patient data: what a chart would fill in ("{first_name}",
+    the insurance on file) is shown as a stand-in; the practice's own
+    details come from PRACTICE_INFO, as on the iPad."""
+    if not _is_staff(request.user):
+        return _not_found()
+    if request.method != 'GET':
+        return _refuse('method_not_allowed', 405)
+    if not enabled():
+        return JsonResponse({'success': True, 'enabled': False, 'forms': []})
+    return JsonResponse({'success': True, 'enabled': True,
+                         'forms': form_help.describe_all(registration.practice_facts(), _offered)})
 
 
 @csrf_exempt
