@@ -2381,6 +2381,28 @@ class OfficeDocument(models.Model):
     source_patient = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
 
 
+class DeletedDocument(models.Model):
+    """A deleted PDF that can still be brought back (owner ask 2026-12-05;
+    `emr.document_trash`). The document row and its files are kept, in
+    limbo: no patient, no team, no Office row, so no list shows it.
+    `snapshot` (JSON) says where it was and what it was linked to. Each
+    person holds at most one; it is purged when they delete another, or
+    after `document_trash.HOLD_HOURS`."""
+    CHART = 'chart'
+    POOL = 'pool'
+    OFFICE = 'office'
+
+    document = models.OneToOneField(Document, related_name='trash', on_delete=models.CASCADE)
+    deleted_by = models.ForeignKey(User, related_name='+', on_delete=models.CASCADE)
+    deleted_at = models.DateTimeField()
+    origin = models.CharField(max_length=16)
+    snapshot = models.TextField(default='{}')
+
+    class Meta:
+        app_label = 'emr'
+        indexes = [models.Index(fields=['deleted_by', 'deleted_at'], name='emr_deleteddoc_by_at')]
+
+
 class OfficeHandoff(models.Model):
     """One person an Office document was handed to (2026-11-18).
 

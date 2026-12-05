@@ -62,7 +62,7 @@ from django.views.decorators.csrf import csrf_exempt
 
 from emr.models import (
     Document, DocumentEdit, DocumentProblem, DocumentReview, DocumentTodo, Label, OfficeDocument,
-    OfficeHandoff, Problem, TaggedToDoOrder, ToDo,
+    OfficeHandoff, Problem, TaggedToDoOrder, ToDo, ToDoComment,
 )
 from emr.mutation_stamp import touch_patient_stamp
 from emr.problem_authentication import apply_problem_authentication
@@ -513,9 +513,11 @@ def _tag(request, todo, member):
         tag.save(update_fields=['status'])
 
 
-def _create_todo(request, patient, problem, title, tagged=None, due=None, label_name=None, doc=None):
-    """`mobile_create_todo`, plus the tag, the label and the link to the fax
-    that the approval asks for."""
+def _create_todo(request, patient, problem, title, tagged=None, due=None, label_name=None, doc=None,
+                 comment=None):
+    """`mobile_create_todo`, plus the tags, the label, the first comment and
+    the link to the fax that the approval asks for. `tagged` is one user or a
+    list of them."""
     todo = ToDo(todo=title, patient=patient, user=request.user, problem=problem, due_date=due)
     todo.save()
     add_todo_activity(todo, request.user, f"Added todo: {title}")
@@ -525,7 +527,18 @@ def _create_todo(request, patient, problem, title, tagged=None, due=None, label_
         label = Label.objects.filter(name__iexact=label_name).order_by('-is_all', 'id').first()
         if label is not None:
             todo.labels.add(label)
-    _tag(request, todo, tagged)
+    members = tagged if isinstance(tagged, (list, tuple)) else [tagged]
+    seen = set()
+    for member in members:
+        if member is not None and member.id not in seen:
+            seen.add(member.id)
+            _tag(request, todo, member)
+    if comment:
+        # `mobile_create_todo_comment`: the physician's words are the todo's
+        # first comment, never its title (owner decision 2026-12-05).
+        row = ToDoComment(todo=todo, user=request.user, comment=storable_text(comment))
+        row.save()
+        add_todo_activity(todo, request.user, "Added comment", comment=row)
     if doc is not None:
         _link_todo(request, doc, todo)
     return todo
@@ -889,20 +902,55 @@ def mobile_fax_review_send_back(request, document_id):
     return JsonResponse({'success': True})
 
 
-def _call_title(step, patient_name, doc_name, message):
+def _step_todo(step, patient_name, doc_name, message, follow_title):
+    """(title, comment) of the one todo an older app's step asks for, or None
+    when the step makes none.
+
+    The message is the todo's comment, never its title (owner decision
+    2026-12-05). With a follow-up order typed there is one todo, named after
+    the order, and what to tell the patient is its comment; with none the
+    todo says whom to call and about what."""
     if step in (DocumentReview.STAFF_CALL, DocumentReview.PHYSICIAN_CALL):
-        return f"Call {patient_name}: {message}" if message else f"Call {patient_name} about {doc_name}"
+        about = f"Call {patient_name} about {doc_name}"
+        if follow_title:
+            return follow_title, (f"Call {patient_name}: {message}" if message else about)
+        return about, (message or None)
     if step == DocumentReview.TELL_PATIENT:
-        return f"Tell {patient_name} the {doc_name} is fine" + (f": {message}" if message else '')
+        fine = f"Tell {patient_name} the {doc_name} is fine"
+        if follow_title:
+            return follow_title, (f"{fine}: {message}" if message else fine)
+        return fine, (message or None)
     return None
+
+
+def _todo_recipient(raw):
+    """The active staff member a review todo is for, or None. A tag writes
+    the person's name into the chart, so it must be staff (the tag route's
+    rule)."""
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        return None
+    member = User.objects.filter(id=raw, is_active=True).first()
+    if member is None or api._role_of(member) not in api._SEARCH_STAFF_ROLES:
+        return None
+    return member
 
 
 @csrf_exempt
 @login_required
 def mobile_fax_review_approve(request, document_id):
-    """POST {next_step, message?, mark_order_done?, problem_id?,
-    follow_up_title?, follow_up_days?, edits?: {document_name?, label?,
-    problem_ids?, order_todo_id?}} -> reviewed. Approver only.
+    """POST {next_step, todo?: {title, comment?, for_user_id, days?},
+    message?, mark_order_done?, problem_id?, follow_up_title?,
+    follow_up_days?, edits?: {document_name?, label?, problem_ids?,
+    order_todo_id?}} -> reviewed. Approver only.
+
+    Since 2026-12-05 the app offers two outcomes: reviewed with nothing to do
+    (`next_step` nothing_to_tell, no `todo`), or reviewed with ONE todo, sent
+    as `todo`: its title, an optional first comment, the staff member it is
+    tagged to, and optionally in how many days it is due. With `todo` present
+    `message` and the follow-up fields are ignored.
+
+    Older apps still send the fields below; they get one todo too, with the
+    message as its comment (`_step_todo`).
 
     `next_step` is one of staff_call, physician_call, tell_patient,
     nothing_to_tell (the physician's keys 1–4; there is no letter step). Every
@@ -929,7 +977,22 @@ def mobile_fax_review_approve(request, document_id):
     message = ' '.join(str(body.get('message') or '').split())[:500]
     follow_title = ' '.join(str(body.get('follow_up_title') or '').split())[:255]
     follow_days = body.get('follow_up_days')
-    if follow_title:
+    asked = body.get('todo') if isinstance(body.get('todo'), dict) else None
+    recipient = None
+    if asked is not None:
+        asked_title = ' '.join(str(asked.get('title') or '').split())[:255]
+        asked_comment = str(asked.get('comment') or '').strip()[:MAX_NOTE]
+        asked_days = asked.get('days')
+        if not asked_title:
+            return _refuse('todo_title_required', 400)
+        if asked_days is not None and (not isinstance(asked_days, int) or isinstance(asked_days, bool)
+                                       or not 1 <= asked_days <= FOLLOW_UP_MAX_DAYS):
+            return _refuse('todo_days_invalid', 400)
+        recipient = _todo_recipient(asked.get('for_user_id'))
+        if recipient is None:
+            return _refuse('todo_user_not_found', 404)
+        message, follow_title = asked_comment, ''
+    elif follow_title:
         if not isinstance(follow_days, int) or isinstance(follow_days, bool) \
                 or not 1 <= follow_days <= FOLLOW_UP_MAX_DAYS:
             return _refuse('follow_up_days_required', 400)
@@ -976,9 +1039,11 @@ def mobile_fax_review_approve(request, document_id):
             order = None
 
         # Every todo has a problem.
-        call_title = _call_title(step, _display(patient), doc.document_name or 'document', message)
+        step_todo = None if asked is not None else _step_todo(
+            step, _display(patient), doc.document_name or 'document', message, follow_title)
+        makes_todo = asked is not None or step_todo is not None or bool(follow_title)
         problem = None
-        if call_title or follow_title:
+        if makes_todo:
             if body.get('problem_id'):
                 problem = Problem.objects.filter(id=body.get('problem_id'), patient_id=patient.id).first() \
                     if isinstance(body.get('problem_id'), int) else None
@@ -995,20 +1060,31 @@ def mobile_fax_review_approve(request, document_id):
                 return _refuse('problem_required', 400)
 
         preparer = review.prepared_by if review.prepared_by_id else request.user
+        names = {(l.name or '').lower() for l in doc.labels.all()}
+        order_label = 'Imaging' if 'imaging' in names else ('Laboratory' if 'laboratory' in names else None)
         todo_ids = []
         if order is not None:
             _link_todo(request, doc, order)
             if bool(body.get('mark_order_done')):
                 review.order_marked_done = _check_off(request, order)
-        if call_title:
-            tagged = request.user if step == DocumentReview.PHYSICIAN_CALL else preparer
-            todo_ids.append(_create_todo(request, patient, problem, call_title, tagged=tagged, doc=doc).id)
-        if follow_title:
-            names = {(l.name or '').lower() for l in doc.labels.all()}
-            label = 'Imaging' if 'imaging' in names else ('Laboratory' if 'laboratory' in names else None)
+        if asked is not None:
+            # One todo, for the person the physician chose.
+            due = timezone.now() + datetime.timedelta(days=asked_days) if asked_days else None
+            todo_ids.append(_create_todo(
+                request, patient, problem, asked_title, tagged=recipient, due=due,
+                label_name=order_label if asked_days else None, doc=doc, comment=asked_comment or None).id)
+        elif step_todo is not None:
+            title, comment = step_todo
+            callee = request.user if step == DocumentReview.PHYSICIAN_CALL else preparer
+            due = timezone.now() + datetime.timedelta(days=follow_days) if follow_title else None
+            todo_ids.append(_create_todo(
+                request, patient, problem, title, tagged=[callee, preparer] if follow_title else callee,
+                due=due, label_name=order_label if follow_title else None, doc=doc, comment=comment).id)
+        elif follow_title:
             due = timezone.now() + datetime.timedelta(days=follow_days)
             todo_ids.append(_create_todo(
-                request, patient, problem, follow_title, tagged=preparer, due=due, label_name=label).id)
+                request, patient, problem, follow_title, tagged=preparer, due=due, label_name=order_label,
+                comment=message or None).id)
 
         review.state = DocumentReview.APPROVED
         review.approved_by = request.user

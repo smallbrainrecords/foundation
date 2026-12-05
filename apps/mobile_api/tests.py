@@ -1974,8 +1974,8 @@ class MobileDeleteDocumentTests(_RBACTestBase):
         before = ProblemActivity.objects.filter(problem=self.problem).count()
         resp = self.client.delete(self.url)
         self.assertEqual(resp.status_code, 200)
-        self.assertFalse(Document.objects.filter(id=self.doc.id).exists())
-        # CASCADE wiped the link too.
+        # Off the chart, link and all; the row is held for Undo Delete.
+        self.assertFalse(Document.objects.filter(id=self.doc.id, patient__isnull=False).exists())
         self.assertFalse(DocumentProblem.objects.filter(document_id=self.doc.id).exists())
         after = ProblemActivity.objects.filter(problem=self.problem).count()
         self.assertEqual(after, before + 1)
@@ -3598,6 +3598,7 @@ class StampCoverageSweepTests(TestCase):
         'mobile_fax_review_file': 'FaxReviewStampTests',
         'mobile_fax_review_send_back': 'FaxReviewStampTests',
         'mobile_fax_review_approve': 'FaxReviewStampTests',
+        'mobile_document_undo_delete': 'DocumentUndoDeleteTests',
         'mobile_fax_review_set_aside': 'FaxReviewStampTests',
         'mobile_fax_review_pages': 'FaxReviewStampTests',
         'kiosk_submit': 'CheckInStampTests',
@@ -9379,7 +9380,8 @@ class MobileUnassignedDocumentRenameTests(_RBACTestBase):
 
     def test_delete_still_deletes(self):
         self.assertEqual(self.client.delete(self.url).status_code, 200)
-        self.assertFalse(Document.objects.filter(id=self.doc.id).exists())
+        # Out of the pool; the row is held for Undo Delete (2026-12-05).
+        self.assertFalse(Document.objects.filter(id=self.doc.id, team__isnull=False).exists())
 
 
 class UnassignedListInboundFaxFieldsTests(_RBACTestBase):
@@ -10099,17 +10101,21 @@ class FaxReviewApproveTests(_FaxReviewBase):
         body = self._post('approve', {'next_step': 'staff_call', 'message': 'Stop the K supplement',
                                       'mark_order_done': True}).json()
         todo = self._todo(body['todo_ids'][0])
+        # The message is the todo's comment, never its title (2026-12-05).
         self.assertEqual((todo.todo, todo.problem_id, todo.patient_id, todo.user_id),
-                         ('Call Nora Vance: Stop the K supplement', self.problem.id, self.patient.id,
+                         ('Call Nora Vance about CMP', self.problem.id, self.patient.id,
                           self.attending.id))
+        self.assertEqual(list(ToDoComment.objects.filter(todo=todo).values_list('comment', 'user_id')),
+                         [('Stop the K supplement', self.attending.id)])
         tag = TaggedToDoOrder.objects.get(todo=todo)
         self.assertEqual((tag.user_id, tag.status), (self.team_nurse.id, 0))
         self.assertTrue(DocumentTodo.objects.filter(document=self.doc, todo=todo).exists())
         activities = list(TodoActivity.objects.filter(todo=todo).values_list('activity', flat=True))
-        self.assertIn('Added todo: Call Nora Vance: Stop the K supplement', activities)
+        self.assertIn('Added todo: Call Nora Vance about CMP', activities)
+        self.assertIn('Added comment', activities)
         self.assertIn('Tagged Amy Stone', activities)
         self.assertTrue(ProblemActivity.objects.filter(
-            problem=self.problem, activity='Added todo: Call Nora Vance: Stop the K supplement').exists())
+            problem=self.problem, activity='Added todo: Call Nora Vance about CMP').exists())
         # The order is checked off, with the rows a check-off writes.
         self.order.refresh_from_db()
         self.assertTrue(self.order.accomplished and self.order.accomplished_at is not None)
@@ -10119,6 +10125,74 @@ class FaxReviewApproveTests(_FaxReviewBase):
         # A physician's todo write attests the problem.
         self.problem.refresh_from_db()
         self.assertTrue(self.problem.authenticated)
+
+    def test_a_call_with_a_follow_up_order_is_one_todo_named_after_the_order(self):
+        self._prepared()
+        before = ToDo.objects.count()
+        body = self._post('approve', {'next_step': 'staff_call', 'message': 'creatinine a little high',
+                                      'follow_up_title': 'CMP', 'follow_up_days': 30}).json()
+        self.assertEqual((len(body['todo_ids']), ToDo.objects.count()), (1, before + 1))
+        todo = self._todo(body['todo_ids'][0])
+        self.assertEqual(todo.todo, 'CMP')
+        self.assertAlmostEqual((todo.due_date - timezone.now()).days, 29, delta=1)
+        self.assertEqual(list(ToDoComment.objects.filter(todo=todo).values_list('comment', flat=True)),
+                         ['Call Nora Vance: creatinine a little high'])
+        self.assertEqual([l.name for l in todo.labels.all()], ['Laboratory'])
+        self.assertTrue(DocumentTodo.objects.filter(document=self.doc, todo=todo).exists())
+        self.assertEqual(TaggedToDoOrder.objects.get(todo=todo).user_id, self.team_nurse.id)
+
+    def test_i_will_call_with_a_follow_up_tags_the_physician_and_the_preparer(self):
+        self._prepared()
+        body = self._post('approve', {'next_step': 'physician_call', 'follow_up_title': 'BMP',
+                                      'follow_up_days': 7}).json()
+        todo = self._todo(body['todo_ids'][0])
+        self.assertEqual(todo.todo, 'BMP')
+        self.assertEqual(set(TaggedToDoOrder.objects.filter(todo=todo).values_list('user_id', flat=True)),
+                         {self.attending.id, self.team_nurse.id})
+        self.assertEqual(ToDoComment.objects.get(todo=todo).comment, 'Call Nora Vance about CMP')
+
+    def test_the_new_todo_goes_to_the_staff_member_chosen_with_its_comment(self):
+        self._prepared()
+        before = ToDo.objects.count()
+        body = self._post('approve', {
+            'next_step': 'staff_call', 'problem_id': self.other_problem.id,
+            'message': 'ignored', 'follow_up_title': 'ignored', 'follow_up_days': 3,
+            'todo': {'title': 'CMP', 'comment': 'Call Nora: recheck in a month, well hydrated.',
+                     'for_user_id': self.stranger_nurse.id, 'days': 30}}).json()
+        self.assertEqual((len(body['todo_ids']), ToDo.objects.count()), (1, before + 1))
+        todo = self._todo(body['todo_ids'][0])
+        self.assertEqual((todo.todo, todo.problem_id, todo.user_id),
+                         ('CMP', self.other_problem.id, self.attending.id))
+        self.assertAlmostEqual((todo.due_date - timezone.now()).days, 29, delta=1)
+        self.assertEqual(ToDoComment.objects.get(todo=todo).comment,
+                         'Call Nora: recheck in a month, well hydrated.')
+        tag = TaggedToDoOrder.objects.get(todo=todo)
+        self.assertEqual((tag.user_id, tag.status), (self.stranger_nurse.id, 0))
+        self.assertTrue(DocumentTodo.objects.filter(document=self.doc, todo=todo).exists())
+        self.assertEqual(self._review().state, 'approved')
+
+    def test_the_new_todo_needs_no_comment_and_no_due_date(self):
+        self._prepared()
+        body = self._post('approve', {'next_step': 'staff_call',
+                                      'todo': {'title': 'Schedule a visit', 'for_user_id': self.team_nurse.id}}).json()
+        todo = self._todo(body['todo_ids'][0])
+        self.assertEqual((todo.todo, todo.due_date), ('Schedule a visit', None))
+        self.assertFalse(ToDoComment.objects.filter(todo=todo).exists())
+        self.assertEqual(list(todo.labels.all()), [])
+
+    def test_the_new_todo_is_refused_whole_without_a_title_or_a_staff_member(self):
+        self._prepared()
+        before = ToDo.objects.count()
+        cases = [
+            ({'title': '  ', 'for_user_id': self.team_nurse.id}, 400, 'todo_title_required'),
+            ({'title': 'CMP', 'for_user_id': self.patient.id}, 404, 'todo_user_not_found'),
+            ({'title': 'CMP'}, 404, 'todo_user_not_found'),
+            ({'title': 'CMP', 'for_user_id': self.team_nurse.id, 'days': 0}, 400, 'todo_days_invalid'),
+        ]
+        for todo, status, error in cases:
+            response = self._post('approve', {'next_step': 'staff_call', 'todo': todo})
+            self.assertEqual((response.status_code, response.json()['error']), (status, error), todo)
+        self.assertEqual((ToDo.objects.count(), self._review().state), (before, 'ready'))
 
     def test_i_will_call_is_tagged_to_the_physician(self):
         self._prepared()
@@ -10300,6 +10374,14 @@ class ChartDocumentDeleteFilesTests(_FaxReviewBase):
         self._login(self.attending)
         response = self.client.delete(f'/api/patient/{self.patient.id}/document/{self.doc.id}')
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(self._list_queue(), [], 'it leaves the queue at once')
+        self.assertTrue(self._stored(kept) and self._stored(original), 'kept while it can be undone')
+        # Held for Undo Delete (2026-12-05), then purged for good.
+        from emr import document_trash
+        from emr.models import DeletedDocument
+        self.assertTrue(Document.objects.filter(id=self.doc.id, patient__isnull=True, team__isnull=True).exists())
+        with self.captureOnCommitCallbacks(execute=True):
+            document_trash.purge(DeletedDocument.objects.get(document_id=self.doc.id))
         self.assertFalse(Document.objects.filter(id=self.doc.id).exists())
         self.assertFalse(DocumentReview.objects.filter(document_id=self.doc.id).exists())
         self.assertFalse(self._stored(kept), 'the current file is deleted')
@@ -12863,6 +12945,177 @@ class _OfficeBase(_FaxReviewBase):
         return rows[0] if rows else None
 
 
+
+class DocumentUndoDeleteTests(_OfficeBase):
+    """Undo for the last deleted PDF (owner ask 2026-12-05): every delete
+    holds the document instead of destroying it, and
+    POST /api/document/undo-delete brings the caller's last one back."""
+
+    def _undo(self, body=None):
+        return self.client.post('/api/document/undo-delete', data=json.dumps(body or {}),
+                                content_type='application/json')
+
+    def _delete_from_chart(self, doc=None):
+        return self.client.delete(f'/api/patient/{self.patient.id}/document/{(doc or self.doc).id}')
+
+    def _stored(self, doc=None):
+        from django.core.files.storage import default_storage
+        (doc or self.doc).refresh_from_db()
+        return default_storage.exists((doc or self.doc).document.name)
+
+    def _second_pool_document(self):
+        from django.core.files.base import ContentFile
+        return Document.objects.create(document=ContentFile(b'%PDF-1.4 second', name='b.pdf'),
+                                       document_name='Second', author=self.attending, team=self.attending)
+
+    def test_a_chart_document_comes_back_with_its_links_and_its_review(self):
+        from emr.models import DeletedDocument, DocumentReview
+        self._prepared()
+        before = self._stamp()
+        self.assertEqual(self._delete_from_chart().status_code, 200)
+        # Gone from the chart, the queue and its problem; the row and file kept.
+        self.doc.refresh_from_db()
+        self.assertEqual((self.doc.patient_id, self.doc.team_id), (None, None))
+        self.assertFalse(DocumentProblem.objects.filter(document=self.doc).exists())
+        self.assertEqual(DocumentReview.objects.get(document=self.doc).state, 'deleted')
+        self.assertEqual(self.client.get('/api/fax/reviews').json()['queue'], [])
+        self.assertFalse(self.client.get(f'/api/patient/{self.patient.id}/document-reviews').json().get('reviews'))
+        self.assertTrue(self._stored())
+        self.assertTrue(ProblemActivity.objects.filter(problem=self.problem, activity='Removed document: CMP').exists())
+        held = self.client.get('/api/document/undo-delete').json()['held']
+        self.assertEqual((held['document_id'], held['origin'], held['patient_id']),
+                         (self.doc.id, 'chart', self.patient.id))
+
+        response = self._undo({'document_id': self.doc.id})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((response.json()['origin'], response.json()['patient_id']), ('chart', self.patient.id))
+        self.doc.refresh_from_db()
+        self.assertEqual(self.doc.patient_id, self.patient.id)
+        self.assertTrue(DocumentProblem.objects.filter(document=self.doc, problem=self.problem).exists())
+        self.assertEqual(DocumentReview.objects.get(document=self.doc).state, 'ready')
+        self.assertEqual([r['document_id'] for r in self.client.get('/api/fax/reviews').json()['queue']], [self.doc.id])
+        self.assertTrue(ProblemActivity.objects.filter(problem=self.problem, activity='Restored document: CMP').exists())
+        self.assertFalse(DeletedDocument.objects.exists())
+        self.assertGreater(self._stamp(), before)
+        # Nothing left to undo.
+        self.assertEqual(self._undo().status_code, 404)
+
+    def test_a_todo_link_comes_back(self):
+        self._prepared()
+        self._post('approve', {'next_step': 'nothing_to_tell'})
+        self.assertTrue(DocumentTodo.objects.filter(document=self.doc, todo=self.order).exists())
+        self._delete_from_chart()
+        self.assertFalse(DocumentTodo.objects.filter(document=self.doc).exists())
+        self.assertEqual(self._undo().status_code, 200)
+        self.assertTrue(DocumentTodo.objects.filter(document=self.doc, todo=self.order).exists())
+        self.assertTrue(TodoActivity.objects.filter(todo=self.order, activity='Restored document: CMP').exists())
+        self.assertEqual(self._review().state, 'approved')
+
+    def test_a_pool_document_goes_back_to_its_pool(self):
+        self._login(self.team_nurse)
+        self.assertEqual(self.client.delete(f'/api/team/unassigned-document/{self.doc.id}').status_code, 200)
+        listed = [d['id'] for d in self.client.get('/api/team/unassigned-documents/list').json().get('documents', [])]
+        self.assertNotIn(self.doc.id, listed)
+        self.assertTrue(self._stored())
+        response = self._undo()
+        self.assertEqual((response.status_code, response.json()['origin'], response.json()['team_id']),
+                         (200, 'pool', self.attending.id))
+        listed = [d['id'] for d in self.client.get('/api/team/unassigned-documents/list').json().get('documents', [])]
+        self.assertIn(self.doc.id, listed)
+
+    def test_an_office_document_comes_back_with_its_hand_offs(self):
+        from emr.models import OfficeDocument, OfficeHandoff
+        self._login(self.team_nurse)
+        self._move_in(note='Audit', hand_to=[self.secretary.id], hand_note='Fill page 2')
+        self.assertEqual(self._office('', method='delete').status_code, 200)
+        self.assertIsNone(self._row())
+        self.assertFalse(OfficeDocument.objects.filter(document=self.doc).exists())
+        self.assertTrue(self._stored())
+        self.assertEqual(self._undo().status_code, 200)
+        row = self._row()
+        self.assertEqual((row['note'], [h['name'] for h in row['handoffs']]), ('Audit', ['Kelly Moss']))
+        self.assertEqual(OfficeHandoff.objects.get(document=self.doc).note, 'Fill page 2')
+
+    def test_only_the_last_deleted_document_can_come_back(self):
+        from emr.models import DeletedDocument
+        second = self._second_pool_document()
+        self._login(self.team_nurse)
+        first_file = self.doc.document.name
+        self.client.delete(f'/api/team/unassigned-document/{self.doc.id}')
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.delete(f'/api/team/unassigned-document/{second.id}')
+        # The first is gone for good, file and all.
+        from django.core.files.storage import default_storage
+        self.assertFalse(Document.objects.filter(id=self.doc.id).exists())
+        self.assertFalse(default_storage.exists(first_file))
+        self.assertEqual(list(DeletedDocument.objects.values_list('document_id', flat=True)), [second.id])
+        # Asking for the first by id brings back nothing, never the second.
+        self.assertEqual(self._undo({'document_id': self.doc.id}).status_code, 404)
+        self.assertEqual(self._undo().json()['document_id'], second.id)
+
+    def test_nobody_else_can_undo_it(self):
+        self._login(self.team_nurse)
+        self.client.delete(f'/api/team/unassigned-document/{self.doc.id}')
+        self.client.logout()
+        for user in (self.attending, self.secretary, self.stranger_nurse):
+            self._login(user)
+            self.assertIsNone(self.client.get('/api/document/undo-delete').json()['held'])
+            response = self._undo({'document_id': self.doc.id})
+            self.assertEqual((response.status_code, response.json()['error']), (404, 'nothing_to_restore'))
+            self.client.logout()
+        self.doc.refresh_from_db()
+        self.assertIsNone(self.doc.team_id)
+
+    def test_one_persons_delete_never_purges_anothers(self):
+        second = self._second_pool_document()
+        self._login(self.team_nurse)
+        self.client.delete(f'/api/team/unassigned-document/{self.doc.id}')
+        self.client.logout()
+        self._login(self.attending)
+        self.client.delete(f'/api/team/unassigned-document/{second.id}')
+        self.assertTrue(Document.objects.filter(id=self.doc.id).exists())
+        self.assertEqual(self._undo().json()['document_id'], second.id)
+
+    def test_the_undo_time_runs_out(self):
+        from emr import document_trash
+        from emr.models import DeletedDocument
+        self._login(self.team_nurse)
+        self.client.delete(f'/api/team/unassigned-document/{self.doc.id}')
+        name = self.doc.document.name
+        DeletedDocument.objects.update(
+            deleted_at=timezone.now() - datetime.timedelta(hours=document_trash.HOLD_HOURS + 1))
+        self.assertIsNone(self.client.get('/api/document/undo-delete').json()['held'])
+        self.assertEqual(self._undo().status_code, 404)
+        from django.core.management import call_command
+        from io import StringIO
+        out = StringIO()
+        call_command('purge_deleted_documents', stdout=out)
+        self.assertIn('past their time: 1, purged: 0 (dry run)', out.getvalue())
+        self.assertTrue(Document.objects.filter(id=self.doc.id).exists())
+        with self.captureOnCommitCallbacks(execute=True):
+            call_command('purge_deleted_documents', '--apply', stdout=out)
+        from django.core.files.storage import default_storage
+        self.assertFalse(Document.objects.filter(id=self.doc.id).exists())
+        self.assertFalse(default_storage.exists(name))
+
+    def test_a_repeated_delete_is_still_a_success_and_holds_nothing_new(self):
+        from emr.models import DeletedDocument
+        self._prepared()
+        self.assertEqual(self._delete_from_chart().status_code, 200)
+        self.assertEqual(self._delete_from_chart().status_code, 200)
+        self.assertEqual(DeletedDocument.objects.count(), 1)
+
+    def test_a_held_fax_is_never_imported_again(self):
+        # The importer skips a fax whose row has imported_on; a held
+        # document keeps its InboundFax row pointing at it either way.
+        self._login(self.team_nurse)
+        self.client.delete(f'/api/team/unassigned-document/{self.doc.id}')
+        self.assertTrue(Document.objects.filter(id=self.doc.id, patient__isnull=True, team__isnull=True).exists())
+
+    def test_signed_out_is_not_served(self):
+        self.assertIn(self._undo().status_code, (302, 401))
+
+
 class OfficeListTests(_OfficeBase):
     """GET /api/office/documents."""
 
@@ -13082,8 +13335,16 @@ class OfficeDocumentTests(_OfficeBase):
         self.client.logout()
         self._login(self.secretary)
         self.assertEqual(self._office('', method='delete').status_code, 200)
-        self.assertFalse(Document.objects.filter(id=self.doc.id).exists())
+        self.assertIsNone(self._row(), 'it leaves Office at once')
         self.assertFalse(OfficeHandoff.objects.exists())
+        self.assertTrue(all(default_storage.exists(f) for f in files), 'kept while it can be undone')
+        # Held for Undo Delete (2026-12-05), then purged for good.
+        from emr import document_trash
+        from emr.models import DeletedDocument
+        self.assertTrue(Document.objects.filter(id=self.doc.id, patient__isnull=True, team__isnull=True).exists())
+        with self.captureOnCommitCallbacks(execute=True):
+            document_trash.purge(DeletedDocument.objects.get(document_id=self.doc.id))
+        self.assertFalse(Document.objects.filter(id=self.doc.id).exists())
         self.assertFalse(any(default_storage.exists(f) for f in files))
         self.assertEqual(self._office('', method='delete').json().get('already'), True)
 
@@ -14363,6 +14624,7 @@ class CommandStampSweepTests(TestCase):
         'backfill_document_sizes': 'a file size the list serializer would fill by itself',
         'build_todo_suggestion_stats': 'the suggestion table, not a chart',
         'check_offline_files': 'the missing-file list the offline copy leaves out, not a chart',
+        'purge_deleted_documents': 'deleted PDFs past their undo time; a held document is on no chart',
         'check_ringcentral_fax': 'read-only report',
         'check_ringcentral_inbound': 'read-only report',
         'debug_encounter_events': 'read-only report',

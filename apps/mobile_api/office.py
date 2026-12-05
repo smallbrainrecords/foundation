@@ -542,9 +542,10 @@ def mobile_office_document(request, document_id):
 
 
 def _delete(request, document_id):
-    """Permanent: the file, every earlier version and the fax as received
-    are removed with the row. Hand-offs go with it; fax records stay, no
-    longer naming a document."""
+    """The document leaves Office with its hand-offs. Since 2026-12-05 it is
+    held for a while so the person who deleted it can undo that; then the
+    file, every earlier version and the fax as received are removed with
+    the row. Fax records stay, no longer naming a document."""
     refusal = _gate(request, 'DELETE')
     if refusal:
         return refusal
@@ -553,13 +554,14 @@ def _delete(request, document_id):
         if doc is None:
             # Already gone: the same answer as a delete that worked.
             return JsonResponse({'success': True, 'already': True})
-        files = document_files(doc)
-        snapshot = {'document_id': doc.id, 'source': doc.office.source, 'file_count': len(files)}
-        doc.delete()
-    missing = delete_stored_files(files)
-    if missing:
-        LOGGER.warning('%d Office file(s) could not be deleted', missing)
-    _log('office_deleted', request, files_not_deleted=missing, **snapshot)
+        snapshot = {'document_id': doc.id, 'source': doc.office.source}
+        # Held, not destroyed (2026-12-05): it leaves Office with its
+        # hand-offs, and the person who deleted it can undo that
+        # (`emr.document_trash`). It is purged for good later.
+        from emr import document_trash
+        from emr.models import DeletedDocument
+        document_trash.trash(doc, request.user, DeletedDocument.OFFICE)
+    _log('office_deleted', request, **snapshot)
     return JsonResponse({'success': True})
 
 

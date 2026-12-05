@@ -9,6 +9,7 @@ from . import chart_fax
 from . import offline_copy
 from . import screening
 from . import registration
+from . import document_undo
 
 urlpatterns = [
     url(r'^healthz/?$', views.mobile_healthz),
@@ -216,6 +217,8 @@ urlpatterns = [
     url(r'^fax/review/(?P<document_id>\d+)/later$', fax_review.mobile_fax_review_later),
     url(r'^fax/review/(?P<document_id>\d+)/send-back$', fax_review.mobile_fax_review_send_back),
     url(r'^fax/review/(?P<document_id>\d+)/approve$', fax_review.mobile_fax_review_approve),
+    # Undo for the caller's last deleted PDF (2026-12-05).
+    url(r'^document/undo-delete$', document_undo.mobile_document_undo_delete),
     url(r'^fax/review/(?P<document_id>\d+)/set-aside$', fax_review.mobile_fax_review_set_aside),
     url(r'^fax/review/(?P<document_id>\d+)/restore$', fax_review.mobile_fax_review_restore),
     url(r'^fax/review/(?P<document_id>\d+)/pages$', fax_review.mobile_fax_review_pages),

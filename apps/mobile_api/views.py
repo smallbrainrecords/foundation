@@ -2513,14 +2513,15 @@ def mobile_delete_document(request, patient_id, document_id):
         DocumentTodo.objects.filter(document=doc).select_related('todo')
     )
 
-    # Every stored copy goes with the row (2026-11-18): the current file,
-    # earlier versions from PDF editing, and the fax as received that page
-    # removal keeps. Before, only the current file was removed and the rest
-    # stayed in the bucket with nothing pointing at them. Collected before
-    # the delete, which cascades the edit and review rows.
-    files = document_files(doc)
-    doc.delete()  # CASCADE wipes DocumentProblem + DocumentTodo rows.
-    delete_stored_files(files)
+    # The document is HELD, not destroyed (2026-12-05, emr.document_trash):
+    # it leaves the chart with its links exactly as a delete always did, but
+    # the row and every stored copy are kept so the person who deleted it
+    # can undo it (`mobile_document_undo_delete`). It is purged for good
+    # when they delete another document, or after the hold time.
+    from emr import document_trash
+    from emr.models import DeletedDocument
+    with transaction.atomic():
+        document_trash.trash(doc, request.user, DeletedDocument.CHART)
 
     audit_msg = f"Removed document: {document_name}"
     if linked_problems:
@@ -3003,7 +3004,9 @@ def mobile_unassigned_document_assign(request, document_id):
 @csrf_exempt
 @login_required
 def mobile_unassigned_document_delete(request, document_id):
-    """DELETE -> hard-delete an unassigned-pool row + its GCS object.
+    """DELETE -> delete an unassigned-pool document. It leaves the pool at
+    once and is held so the person who deleted it can undo it
+    (`emr.document_trash`, 2026-12-05); it is purged for good later.
     Allowed only when the doc is unclaimed or claimed by the caller. No
     patient timeline to audit to — operational log only.
 
@@ -3042,9 +3045,10 @@ def mobile_unassigned_document_delete(request, document_id):
 
         snapshot_id = doc.id
         snapshot_team_id = doc.team_id
-        if doc.document:
-            doc.document.delete(save=False)
-        doc.delete()
+        # Held, not destroyed (2026-12-05): see `emr.document_trash`.
+        from emr import document_trash
+        from emr.models import DeletedDocument
+        document_trash.trash(doc, request.user, DeletedDocument.POOL)
 
     _UNASSIGNED_DOCS_LOGGER.info(json.dumps({
         'severity': 'INFO',
