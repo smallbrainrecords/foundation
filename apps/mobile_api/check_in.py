@@ -1170,6 +1170,9 @@ def kiosk_submit(request, session_id):
         _record_screening_history(session, answers, now)
         if definition.get('registration'):
             _record_registration(session, definition, answers, now)
+        elif definition.get('visit_pages') and (context or {}).get('registration') is True:
+            # Check-in's own insurance, ID and address pages (2026-12-05).
+            _record_registration(session, definition, answers, now, visit=True)
         opened = _open_next(session, now)
         touch_patient_stamp(session.patient_id)
     _log('checkin_submitted', session_id=session.id, form=session.form_key, next_session=opened,
@@ -1348,17 +1351,20 @@ def _record_screening_history(session, answers, now):
         LOGGER.exception('screening history from check-in session %s failed (non-fatal)', session.id)
 
 
-def _record_registration(session, definition, answers, now):
+def _record_registration(session, definition, answers, now, visit=False):
     """Address, insurance, consents and the lists a registration form
     carries (emr.registration). In its own savepoint: a failure never costs
     the patient the form, which is filed either way, and staff see a note
     on review saying what to check. Care is never blocked on paperwork."""
     # The label first, on its own: a registration paper never reaches ⌃O,
     # whatever happens below.
-    registration.label_document(session.document)
+    # (Check-in's own visit pages are not a registration paper: no label.)
+    if not visit:
+        registration.label_document(session.document)
     try:
         with transaction.atomic():
-            notes = registration.record(session, definition, answers, now)
+            notes = (registration.record_visit if visit else registration.record)(
+                session, definition, answers, now)
     except Exception:
         LOGGER.exception('registration from check-in session %s failed (non-fatal)', session.id)
         notes = ['Registration details could not be saved: check the filed form and enter them by hand']
@@ -1843,10 +1849,12 @@ def mobile_check_in_send(request, patient_id):
         'ask_where': screening_check_in.asks_where(),
     }
     facts, prefill = None, {}
-    if any(d.get('registration') for d in definitions):
+    if any(d.get('registration') for d in definitions) or (
+            registration.enabled() and any(d.get('visit_pages') for d in definitions)):
         facts, extra, prefill = registration.send_extras(patient, profile, keys, now, recipient)
         context.update(extra)
     needed = max([d.get('min_app_build') or 0 for d in definitions]
+                 + [d.get('visit_min_app_build') or 0 for d in definitions if context.get('registration') is True]
                  + ([MULTI_FORM_MIN_APP_BUILD] if len(keys) > 1 else []))
     try:
         with transaction.atomic():
@@ -1875,7 +1883,7 @@ def mobile_check_in_send(request, patient_id):
                 if facts:
                     kiosk['facts'] = facts
                     definition = forms.personalize(definition, facts)
-                if definition.get('registration'):
+                if definition.get('registration') or definition.get('visit_pages'):
                     kiosk['prefill'] = prefill
                 if definition.get('needs_recipient'):
                     kiosk['release_recipient'] = {'name': recipient[0], 'detail': recipient[1],

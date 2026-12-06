@@ -10670,7 +10670,7 @@ class _CheckInBase(_RBACTestBase):
 
     GOOD = {'reason': 'Cough for a week', 'phone': '(231) 555-0199', 'email': 'Nora.V@Example.com',
             'meds_changed': True, 'meds_changes': 'Stopped lisinopril', 'new_allergies': False,
-            'allergies_detail': 'should be dropped', 'other': ''}
+            'allergies_detail': 'should be dropped', 'other': '', 'hospital_er': False}
 
     def _submit(self, session_id, answers=None, client_uuid='sub-1', token=None):
         return self._kiosk_post('/api/checkin/kiosk/session/%d/submit' % session_id,
@@ -11358,8 +11358,8 @@ class CheckInFormQuestionsTests(_CheckInBase):
         self.assertEqual(by_key['pack_years']['condition'].split(' and ')[0], 'the patient is 50 to 80')
         # A rule that mixes "and" with "or" is bracketed.
         card = next(s for s in listed['coverage']['sections'] if s['title'] == 'Your insurance card')
-        self.assertIn('and (“Is this still your insurance?” is answered “It changed” or ',
-                      card['condition'])
+        self.assertIn('or (insurance is on file and “Any changes to your insurance since your last visit?” '
+                      'is answered No and ', card['condition'])
         # A question on a topic shown only for diabetes doesn't repeat it.
         eyes = next(s for s in listed['awv']['sections'] if s['title'] == 'Your eyes')
         self.assertIn('diabetes', eyes['condition'])

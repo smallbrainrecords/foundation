@@ -30,6 +30,7 @@ PATIENT_STAND_INS = {
     'first_name': '[first name]',
     'coverage_line': '[the insurance on file]',
     'address_line': '[the address on file]',
+    'emergency_line': '[the emergency contacts on file]',
     'parent_1': '[first parent on file]',
     'parent_2': '[second parent on file]',
     'parent_3': '[third parent on file]',
@@ -117,8 +118,20 @@ CONTEXT_WORDS = {
     'has_coverage': ('insurance is on file', 'no insurance is on file'),
     'has_address': ('an address is on file', 'no address is on file'),
     'has_email': ('an email address is on file', 'no email address is on file'),
-    'card_due': ('the insurance card photo on file is missing or over a year old',
-                 'a current insurance card photo is on file'),
+    'has_emergency': ('an emergency contact is on file', 'no emergency contact is on file'),
+    'registration': ('the registration forms are switched on', 'the registration forms are switched off'),
+    'photo_due_medicare': ("the picture of the red, white and blue card is missing or over a year old",
+                           'a current picture of the red, white and blue card is on file'),
+    'photo_due_advantage': ('the picture of the Medicare Advantage card is missing or over a year old',
+                            'a current picture of the Medicare Advantage card is on file'),
+    'photo_due_supplement': ('the picture of the Medicare supplement card is missing or over a year old',
+                             'a current picture of the Medicare supplement card is on file'),
+    'photo_due_rx': ('the picture of the prescription card is missing or over a year old',
+                     'a current picture of the prescription card is on file'),
+    'photo_due_medicaid': ('the picture of the Medicaid card is missing or over a year old',
+                           'a current picture of the Medicaid card is on file'),
+    'photo_due_other': ('the picture of the insurance card is missing or over a year old',
+                        'a current picture of the insurance card is on file'),
     'id_due': ('no current photo ID is on file', 'a current photo ID is on file'),
 }
 
@@ -147,6 +160,9 @@ NOT_SHOWN_FORM = {
     'min_app_build',          # which iPad build can show it
     'resign_from_version',    # when a signed form must be signed again
     'consent_kind',           # which consent record it files
+    'once',                   # signed once; the Mac greys it afterwards
+    'visit_pages',            # Check-in carries the insurance and address pages
+    'visit_min_app_build',    # which iPad build can show those pages
 }
 NOT_SHOWN_PAGE = {'title', 'fields', 'intro', 'show_if', 'patient_only'}   # all shown
 NOT_SHOWN_FIELD = {
@@ -156,6 +172,7 @@ NOT_SHOWN_FIELD = {
     'barcode', 'summary', 'document_text', 'time_limit_seconds', 'options_from',
     'options_tail',                       # all shown
     'max_length',    # how long a typed answer may be
+    'mask',          # the filed form shows only the number's ending
     'scores',        # shown with the form's scores
     'code',          # the LOINC code a result is filed under
     'lead_in',       # repeats the topic's intro on a one-question screen

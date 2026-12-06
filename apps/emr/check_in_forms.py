@@ -143,7 +143,9 @@ DEPRESSION_SCREEN = {
 FORMS = {
     'checkin': {
         'key': 'checkin',
-        'version': 1,
+        'version': 2,
+        'visit_pages': True,
+        'visit_min_app_build': 95,  # card pictures; only while registration is on
         'title': 'Check-in',
         'intro': 'A few questions before your visit. It takes about two minutes.',
         'photo': {
@@ -472,7 +474,8 @@ FORMS['gad7'] = {
 }
 
 
-FORM_ORDER = ('coverage', 'registration', 'minor_family', 'sharing', 'records_from_others', 'checkin', 'annual',
+FORM_ORDER = ('coverage', 'registration', 'emergency_contacts', 'advocate', 'minor_family', 'sharing',
+              'records_from_others', 'checkin', 'annual',
               'awv', 'physical', 'phq9', 'gad7', 'photo', 'release', 'teen_private')
 
 # The Mini-Cog's published word lists (standardized form v. 01.19.16). A
@@ -1003,6 +1006,11 @@ def answer_text(field, value, prefill=None):
     kind = field['type']
     if kind in ('yesno', 'agree'):
         return 'Yes' if value else 'No'
+    if field.get('mask'):
+        # An insurance number: the filed form shows only its ending. The whole
+        # number is kept with the insurance (emr.PatientCoverage).
+        digits = ''.join(ch for ch in str(value) if ch.isalnum())
+        return 'ending in %s' % digits[-4:] if len(digits) > 4 else '(given)'
     if kind == 'multichoice':
         return ', '.join(value)
     if kind == 'number':
@@ -1205,6 +1213,9 @@ from emr.check_in_physical import PHYSICAL  # noqa: E402  (copies questions from
 
 FORMS['physical'] = PHYSICAL
 
-from emr.registration_forms import REGISTRATION_FORMS  # noqa: E402  (plain data)
+from emr.registration_forms import REGISTRATION_FORMS, checkin_pages  # noqa: E402  (plain data)
 
 FORMS.update(REGISTRATION_FORMS)
+# Check-in asks the every-visit insurance and address questions itself
+# (owner 2026-12-05); `visit_pages: True` tells the send and the submit.
+FORMS['checkin']['pages'] = checkin_pages(FORMS['checkin']['pages'])

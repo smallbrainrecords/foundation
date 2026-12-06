@@ -2759,12 +2759,20 @@ class PatientAddress(models.Model):
 
 
 class PatientCoverage(models.Model):
-    """One insurance coverage of a patient: rank 'primary', 'secondary' or
-    'third'. `active` false = the patient said they no longer have it. The
-    card's photos are a chart document (`card_document`, Registration label).
-    Fingerprint rule as `PatientAddress`."""
+    """One insurance card of a patient. `kind` says which card it is
+    (2026-12-05): 'medicare' (the red, white and blue card), 'advantage',
+    'rx', 'supplement', 'medicaid', 'other', or '' for a row from before
+    cards were told apart (OpenEMR imports, older forms). `rank` is the
+    billing order worked out from the kinds (`emr.registration.rerank`):
+    'primary', 'secondary', 'third', 'fourth'; 'reference' for a Medicare
+    card kept beside the Advantage plan that is billed instead; 'rx' for a
+    prescription card; 'x:…' for a card the patient no longer has. `active`
+    false = the patient said they no longer have it. The card's photos are a
+    chart document (`card_document`, Registration label). Fingerprint rule as
+    `PatientAddress`."""
     patient = models.ForeignKey(User, related_name='registration_coverages', on_delete=models.CASCADE)
     rank = models.CharField(max_length=10, default='primary')
+    kind = models.CharField(max_length=12, blank=True, default='')
     active = models.BooleanField(default=True)
     payer = models.CharField(max_length=200, blank=True, default='')
     plan = models.CharField(max_length=200, blank=True, default='')
@@ -2830,6 +2838,9 @@ class PatientAdvocate(models.Model):
     document = models.ForeignKey('Document', null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
     source = models.CharField(max_length=10, default='check_in')
     confirmed_at = models.DateTimeField(null=True, blank=True)
+    # The successor advocate (2026-12-05), JSON {name, relationship, phone};
+    # empty when none was named.
+    successor = models.TextField(blank=True, default='')
 
 
 class ContactPreference(models.Model):
@@ -2849,6 +2860,10 @@ class ContactPreference(models.Model):
     guarantor_address = models.CharField(max_length=300, blank=True, default='')
     source = models.CharField(max_length=10, default='check_in')
     confirmed_at = models.DateTimeField(null=True, blank=True)
+    # The emergency contacts list (2026-12-05), JSON {contacts: [{name,
+    # relationship, phone}], confirmed_at, source}. The first contact is
+    # also kept in the three emergency_* columns, which older Mac builds read.
+    emergency_list = models.TextField(blank=True, default='')
 
 
 class ConsentRecord(models.Model):

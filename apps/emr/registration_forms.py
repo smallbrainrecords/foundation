@@ -22,8 +22,11 @@ REGISTRATION_MIN_APP_BUILD = 95
 AGREE = ['I agree', "I'd like to talk to staff first"]
 TALK = "I'd like to talk to staff first"
 
-RELATIONSHIPS = ['Spouse or partner', 'Parent', 'Step-parent', 'Child', 'Brother or sister', 'Grandparent',
-                 'Friend', 'Caregiver', 'Other']
+# Owner 2026-12-05 (a patient objected to "Child"): every pair is its own word.
+RELATIONSHIPS = ['Husband', 'Wife', 'Partner', 'Son', 'Daughter', 'Mother', 'Father', 'Brother', 'Sister',
+                 'Grandparent', 'Friend', 'Caregiver', 'Other']
+SUBSCRIBER_RELATIONSHIPS = ['Husband', 'Wife', 'Partner', 'Mother', 'Father', 'Step-parent', 'Legal guardian',
+                            'Other']
 PARENT_RELATIONSHIPS = ['Mother', 'Father', 'Step-mother', 'Step-father', 'Adoptive parent', 'Legal guardian',
                         'Foster parent', 'Other']
 ADULT_RELATIONSHIPS = ['Grandparent', 'Step-parent', 'Aunt or uncle', 'Sitter', 'Other']
@@ -218,10 +221,143 @@ We can change the terms of this notice, and the changes will apply to all inform
 # changed). No signature.
 # ---------------------------------------------------------------------------
 
-_CHANGED_OR_NEW = {'any': [{'key': 'coverage_same', 'equals': 'It changed'},
-                           {'key': 'has_insurance', 'equals': True}]}
-_HAS_ANY = {'all': [{'not': {'key': 'coverage_same', 'equals': "I don't have insurance now"}},
-                    {'not': {'key': 'has_insurance', 'equals': False}}]}
+# The cards a patient can carry (owner 2026-12-05). The kind is what
+# `emr.PatientCoverage.kind` stores; the words are the option the patient
+# taps. A Medicare patient with an Advantage plan carries BOTH the red, white
+# and blue card and the plan's card, and we keep both numbers and pictures.
+CARD_MEDICARE = 'Medicare: the red, white and blue card'
+CARD_ADVANTAGE = 'A Medicare Advantage plan card'
+CARD_RX = 'A separate prescription (Rx) card'
+CARD_SUPPLEMENT = 'A Medicare supplement card'
+CARD_MEDICAID = 'Medicaid'
+CARD_OTHER = 'Insurance from work or another plan'
+CARD_OPTIONS = {'medicare': CARD_MEDICARE, 'advantage': CARD_ADVANTAGE, 'rx': CARD_RX,
+                'supplement': CARD_SUPPLEMENT, 'medicaid': CARD_MEDICAID, 'other': CARD_OTHER}
+CARD_KINDS = ('medicare', 'advantage', 'rx', 'supplement', 'medicaid', 'other')
+TAKE_PICTURE = 'Take a picture'
+NOT_WITH_ME = "I don't have it with me"
+
+_INSURED = {'key': 'has_insurance', 'equals': True}
+_UNCHANGED = {'all': [{'key': 'ctx.has_coverage', 'equals': True}, {'key': 'insurance_changed', 'equals': False}]}
+_HAS_ANY = {'any': [_INSURED, _UNCHANGED]}
+
+
+def _carries(kind):
+    """The patient just told us they carry this card."""
+    rule = {'key': 'cards', 'any_of': [CARD_OPTIONS[kind]]}
+    if kind == 'supplement':
+        return {'any': [rule, {'key': 'supplement_ask', 'equals': 'Yes'}]}
+    return rule
+
+
+def _card_page(kind, title, plan_label=None, plan_help=None, id_label='Member ID', group=False, back=True,
+               subscriber=False, read_rx=False):
+    """One card: its plan name and number (asked only when the patient just
+    said they carry it) and its picture (asked then, and also when nothing
+    changed but the picture on file is missing or over a year old:
+    `ctx.photo_due_<kind>`)."""
+    has = _carries(kind)
+    fields = []
+    if plan_label:
+        fields.append({'key': kind + '_plan', 'type': 'text', 'required': True, 'max_length': 200, 'show_if': has,
+                       'prefill': 'reg', 'label': plan_label})
+        if plan_help:
+            fields[-1]['help'] = plan_help
+    number = {'key': kind + '_member_id', 'type': 'text', 'required': True, 'max_length': 60, 'show_if': has,
+              'mask': True, 'label': id_label, 'help': 'Exactly as it is on the card.'}
+    if kind == 'medicare':
+        number['format'] = 'mbi'
+        number['help'] = 'The 11 letters and numbers on the red, white and blue card.'
+    fields.append(number)
+    if group:
+        fields.append({'key': kind + '_group', 'type': 'text', 'required': False, 'max_length': 60, 'show_if': has,
+                       'prefill': 'reg', 'label': 'Group number (if there is one)'})
+    if subscriber:
+        mine = kind + '_in_your_name'
+        other = {'all': [has, {'key': mine, 'equals': False}]}
+        fields += [
+            {'key': mine, 'type': 'yesno', 'required': True, 'show_if': has,
+             'label': 'Is the insurance in your name?',
+             'help': "For a child, choose No: it is in a parent's name."},
+            {'key': kind + '_subscriber_name', 'type': 'text', 'required': True, 'max_length': 200,
+             'show_if': other, 'label': 'Whose name is it in?'},
+            {'key': kind + '_subscriber_dob', 'type': 'date', 'required': False, 'show_if': other,
+             'label': 'Their date of birth'},
+            {'key': kind + '_subscriber_relationship', 'type': 'choice', 'required': True, 'show_if': other,
+             'label': 'They are your…', 'options': SUBSCRIBER_RELATIONSHIPS},
+        ]
+    with_you = 'card_%s_with_you' % kind
+    front = {'key': 'card_%s_front' % kind, 'type': 'card_photo', 'required': True, 'side': 'front',
+             'show_if': {'key': with_you, 'equals': TAKE_PICTURE},
+             'label': 'The front of the card', 'help': 'Hold the front of the card up to the camera.'}
+    if read_rx:
+        front['read_rx'] = True
+    fields += [{'key': with_you, 'type': 'choice', 'required': True,
+                'label': "Let's take a picture of this card.", 'options': [TAKE_PICTURE, NOT_WITH_ME]}, front]
+    if back:
+        fields.append({'key': 'card_%s_back' % kind, 'type': 'card_photo', 'required': False, 'side': 'back',
+                       'show_if': _answered('card_%s_front' % kind), 'label': 'Now the back',
+                       'help': 'Turn the card over.'})
+    return {'title': title, 'fields': fields,
+            'show_if': {'any': [has, {'all': [_UNCHANGED, {'key': 'ctx.photo_due_' + kind, 'equals': True}]}]}}
+
+
+def insurance_pages():
+    """The insurance questions, shared by Check-in (every visit) and the
+    Insurance and address form (sent by hand): any changes; if so, every card
+    the patient carries, then each card's number and pictures."""
+    return [
+        {
+            'title': 'Your insurance',
+            'fields': [
+                {'key': 'insurance_changed', 'type': 'yesno', 'required': True,
+                 'show_if': {'key': 'ctx.has_coverage', 'equals': True},
+                 'label': 'Any changes to your insurance since your last visit?', 'help': '{coverage_line}'},
+                {'key': 'has_insurance', 'type': 'yesno', 'required': True,
+                 'show_if': {'any': [{'key': 'ctx.has_coverage', 'not_equals': True},
+                                     {'key': 'insurance_changed', 'equals': True}]},
+                 'label': 'Do you have health insurance now?',
+                 'flag_if': {'equals': False}, 'flag_label': 'No insurance now: offer a Good Faith Estimate'},
+                {'key': 'cards', 'type': 'multichoice', 'required': True, 'show_if': _INSURED,
+                 'label': 'Which cards do you have?', 'help': 'Tap every card you carry.',
+                 'options': [CARD_OPTIONS[k] for k in CARD_KINDS]},
+                {'key': 'supplement_ask', 'type': 'choice', 'required': True,
+                 'show_if': {'all': [{'key': 'cards', 'any_of': [CARD_MEDICARE]},
+                                     {'not': {'key': 'cards', 'any_of': [CARD_ADVANTAGE, CARD_SUPPLEMENT]}}]},
+                 'label': 'Do you have a Medicare supplement?',
+                 'help': "A second card that pays what Medicare doesn't. Sometimes called Medigap.",
+                 'options': ['Yes', 'No', 'Not sure']},
+            ],
+        },
+        _card_page('medicare', 'Your red, white and blue card', id_label='Medicare number', back=False),
+        _card_page('advantage', 'Your Medicare Advantage card', plan_label='Plan name',
+                   plan_help='The company on the card, for example Priority Health Medicare.', group=True),
+        _card_page('supplement', 'Your Medicare supplement card', plan_label='Company name'),
+        _card_page('rx', 'Your prescription card', plan_label='Plan name', back=False, read_rx=True),
+        _card_page('medicaid', 'Your Medicaid card', plan_label='Health plan name',
+                   plan_help='The plan on the card, or "Medicaid".', id_label='Medicaid ID'),
+        _card_page('other', 'Your insurance card', plan_label='Insurance company or plan name', group=True,
+                   subscriber=True),
+    ]
+
+
+INJURY = {'key': 'injury', 'type': 'choice', 'required': True,
+          'label': 'Is today’s visit because of…',
+          'options': ['A car accident', 'A work injury', 'Another injury someone else may be responsible for',
+                      'None of these'],
+          'flag_if': {'any_of': ['A car accident', 'A work injury',
+                                 'Another injury someone else may be responsible for']},
+          'flag_label': 'Injury: check who pays (no-fault auto, workers’ compensation)'}
+WHO_BROUGHT = [
+    {'key': 'who_brought', 'type': 'choice', 'required': True, 'show_if': MINOR,
+     'label': 'Who brought {first_name} today?', 'options_from': 'who_brought_options',
+     'options_tail': ['Someone else'],
+     'flag_if': {'equals': 'Someone else'},
+     'flag_label': 'Brought by an adult who is not on the parents or adults list'},
+    {'key': 'who_brought_name', 'type': 'text', 'required': True, 'max_length': 200,
+     'show_if': {'key': 'who_brought', 'equals': 'Someone else'}, 'label': 'Their name'},
+]
+
 _ADDRESS_NEW = {'any': [{'key': 'ctx.has_address', 'not_equals': True},
                         {'key': 'address_same', 'equals': 'No, it changed'}]}
 
@@ -242,98 +378,9 @@ def _address_fields(prefix, show_if, label_suffix=''):
     ]
 
 
-COVERAGE = {
-    'key': 'coverage',
-    'version': 1,
-    'title': 'Insurance and address',
-    'intro': 'A quick check of your insurance and address. If nothing changed, it takes a few taps.',
-    'minutes': 2,
-    'registration': True,
-    'min_app_build': REGISTRATION_MIN_APP_BUILD,
-    'photo': None,
-    'pages': [
-        {
-            'title': 'Your insurance',
-            'fields': [
-                {'key': 'coverage_same', 'type': 'choice', 'required': True,
-                 'show_if': {'key': 'ctx.has_coverage', 'equals': True},
-                 'label': 'Is this still your insurance?', 'help': '{coverage_line}',
-                 'options': ['Still the same', 'It changed', "I don't have insurance now"],
-                 'flag_if': {'equals': "I don't have insurance now"},
-                 'flag_label': 'No insurance now: offer a Good Faith Estimate'},
-                {'key': 'has_insurance', 'type': 'yesno', 'required': True,
-                 'show_if': {'key': 'ctx.has_coverage', 'not_equals': True},
-                 'label': 'Do you have health insurance?',
-                 'flag_if': {'equals': False}, 'flag_label': 'No insurance: offer a Good Faith Estimate'},
-                {'key': 'is_medicare', 'type': 'yesno', 'required': True, 'show_if': _CHANGED_OR_NEW,
-                 'label': 'Is it Medicare (the red, white and blue card)?'},
-                {'key': 'plan', 'type': 'text', 'required': True, 'max_length': 200, 'show_if': _CHANGED_OR_NEW,
-                 'prefill': 'reg', 'label': 'Insurance company or plan name'},
-                {'key': 'member_id', 'type': 'text', 'required': True, 'max_length': 60,
-                 'show_if': _CHANGED_OR_NEW, 'format': 'mbi', 'format_if': {'key': 'is_medicare', 'equals': True},
-                 'label': 'Member ID', 'help': 'Exactly as it is on the card.'},
-                {'key': 'group_number', 'type': 'text', 'required': False, 'max_length': 60,
-                 'show_if': _CHANGED_OR_NEW, 'prefill': 'reg', 'label': 'Group number (if there is one)'},
-                {'key': 'in_your_name', 'type': 'yesno', 'required': True, 'show_if': _CHANGED_OR_NEW,
-                 'label': 'Is the insurance in your name?',
-                 'help': "For a child, choose No: it is in a parent's name."},
-                {'key': 'subscriber_name', 'type': 'text', 'required': True, 'max_length': 200,
-                 'show_if': {'key': 'in_your_name', 'equals': False}, 'label': 'Whose name is it in?'},
-                {'key': 'subscriber_dob', 'type': 'date', 'required': False,
-                 'show_if': {'key': 'in_your_name', 'equals': False}, 'label': 'Their date of birth'},
-                {'key': 'subscriber_relationship', 'type': 'choice', 'required': True,
-                 'show_if': {'key': 'in_your_name', 'equals': False}, 'label': 'They are your…',
-                 'options': ['Spouse or partner', 'Mother', 'Father', 'Step-parent', 'Legal guardian', 'Other']},
-                {'key': 'other_insurance', 'type': 'yesno', 'required': True, 'show_if': _HAS_ANY,
-                 'label': 'Do you have any other insurance?',
-                 'help': 'For example, a Medicare supplement, or a Medicaid health plan card.'},
-                {'key': 'plan2', 'type': 'text', 'required': True, 'max_length': 200,
-                 'show_if': {'key': 'other_insurance', 'equals': True}, 'prefill': 'reg',
-                 'label': 'Other insurance company or plan name'},
-                {'key': 'member_id2', 'type': 'text', 'required': True, 'max_length': 60,
-                 'show_if': {'key': 'other_insurance', 'equals': True}, 'label': 'Its member ID'},
-            ],
-        },
-        {
-            'title': "Today's visit",
-            'fields': [
-                {'key': 'injury', 'type': 'choice', 'required': True,
-                 'label': 'Is today’s visit because of…',
-                 'options': ['A car accident', 'A work injury', 'Another injury someone else may be responsible for',
-                             'None of these'],
-                 'flag_if': {'any_of': ['A car accident', 'A work injury',
-                                        'Another injury someone else may be responsible for']},
-                 'flag_label': 'Injury: check who pays (no-fault auto, workers’ compensation)'},
-                {'key': 'who_brought', 'type': 'choice', 'required': True, 'show_if': MINOR,
-                 'label': 'Who brought {first_name} today?', 'options_from': 'who_brought_options',
-                 'options_tail': ['Someone else'],
-                 'flag_if': {'equals': 'Someone else'},
-                 'flag_label': 'Brought by an adult who is not on the parents or adults list'},
-                {'key': 'who_brought_name', 'type': 'text', 'required': True, 'max_length': 200,
-                 'show_if': {'key': 'who_brought', 'equals': 'Someone else'}, 'label': 'Their name'},
-            ],
-        },
-        {
-            'title': 'Your insurance card',
-            'show_if': {'all': [_HAS_ANY, {'any': [_CHANGED_OR_NEW, {'key': 'ctx.card_due', 'equals': True}]}]},
-            'fields': [
-                {'key': 'card_with_you', 'type': 'choice', 'required': True,
-                 'label': "Let's take a picture of your insurance card.",
-                 'options': ['Take a picture', "I don't have it with me"]},
-                {'key': 'insurance_card_front', 'type': 'card_photo', 'required': True, 'side': 'front',
-                 'show_if': {'key': 'card_with_you', 'equals': 'Take a picture'},
-                 'label': 'The front of your card', 'help': 'Hold the front of your card up to the camera.'},
-                {'key': 'insurance_card_back', 'type': 'card_photo', 'required': False, 'side': 'back',
-                 'show_if': _answered('insurance_card_front'),
-                 'label': 'Now the back', 'help': 'Turn the card over.'},
-                {'key': 'pharmacy_card', 'type': 'yesno', 'required': True,
-                 'label': 'Do you have a separate pharmacy card?',
-                 'help': 'Some plans give you a second card for prescriptions.'},
-                {'key': 'pharmacy_card_front', 'type': 'card_photo', 'required': True, 'side': 'front',
-                 'show_if': {'key': 'pharmacy_card', 'equals': True},
-                 'label': 'The front of your pharmacy card', 'read_rx': True},
-            ],
-        },
+def visit_pages():
+    """The photo ID (when one is due) and the address check."""
+    return [
         {
             'title': 'Your photo ID',
             'show_if': {'key': 'ctx.id_due', 'equals': True},
@@ -368,13 +415,29 @@ COVERAGE = {
                  'label': 'Do you get mail somewhere else?'},
             ] + _address_fields('mail_', {'key': 'mail_elsewhere', 'equals': True}, ' for mail'),
         },
-    ],
+    ]
+
+
+COVERAGE = {
+    'key': 'coverage',
+    'version': 2,
+    'title': 'Insurance and address',
+    'intro': 'A quick check of your insurance and address. If nothing changed, it takes a few taps.',
+    'minutes': 2,
+    'registration': True,
+    'min_app_build': REGISTRATION_MIN_APP_BUILD,
+    'photo': None,
+    'pages': insurance_pages() + [
+        {'title': "Today's visit", 'fields': [INJURY] + WHO_BROUGHT},
+    ] + visit_pages(),
     'done': 'Thank you.',
 }
 
 
 # ---------------------------------------------------------------------------
-# The registration bundle: welcome, contact, patient advocate, who pays,
+# The registration bundle: welcome, contact, who pays (the emergency contacts
+# and the patient advocate are forms of their own since 2026-12-05, sent with
+# it),
 # care, payment, privacy notice — one signature.
 # ---------------------------------------------------------------------------
 
@@ -442,7 +505,7 @@ PAYMENT_TEXT = (
 
 REGISTRATION = {
     'key': 'registration',
-    'version': 1,
+    'version': 2,
     'resign_from_version': 1,
     'consent_kind': 'registration',
     'title': 'Registration',
@@ -471,37 +534,12 @@ REGISTRATION = {
                  'help': 'Message and data rates may apply. Reply STOP to stop.'},
                 {'key': 'email_ok', 'type': 'yesno', 'required': True, 'label': 'May we email you?',
                  'help': 'Email may not be private.'},
-                {'key': 'emergency_name', 'type': 'text', 'required': False, 'max_length': 200, 'prefill': 'reg',
-                 'label': 'Emergency contact: name',
-                 'help': 'Being an emergency contact does not by itself let someone hear about your care.'},
-                {'key': 'emergency_relationship', 'type': 'choice', 'required': True,
-                 'show_if': _answered('emergency_name'), 'prefill': 'reg',
-                 'label': 'Their relationship to you', 'options': RELATIONSHIPS},
-                {'key': 'emergency_phone', 'type': 'phone', 'required': True, 'prefill': 'reg',
-                 'show_if': _answered('emergency_name'), 'label': 'Their phone number'},
             ],
         },
         {
-            'title': 'Planning ahead',
+            'title': 'Paying for care',
             'show_if': NOT_MINOR,
             'fields': [
-                {'key': 'advocate', 'type': 'choice', 'required': True, 'prefill': 'reg',
-                 'label': 'Do you have a patient advocate?',
-                 'help': 'A patient advocate (sometimes called a health care power of attorney) is someone '
-                         'you have named in writing to make medical decisions for you if you can’t.',
-                 'options': ['Yes', 'No', "I'm not sure"]},
-                {'key': 'advocate_name', 'type': 'text', 'required': True, 'max_length': 200, 'prefill': 'reg',
-                 'show_if': {'key': 'advocate', 'equals': 'Yes'}, 'label': 'Their name',
-                 'help': 'Please bring a copy of the paper next time, and we’ll add it to your record.'},
-                {'key': 'advocate_relationship', 'type': 'choice', 'required': True, 'prefill': 'reg',
-                 'show_if': {'key': 'advocate', 'equals': 'Yes'}, 'label': 'Their relationship to you',
-                 'options': RELATIONSHIPS},
-                {'key': 'advocate_phone', 'type': 'phone', 'required': False, 'prefill': 'reg',
-                 'show_if': {'key': 'advocate', 'equals': 'Yes'}, 'label': 'Their phone number'},
-                {'key': 'advocate_info', 'type': 'yesno', 'required': True,
-                 'show_if': {'key': 'advocate', 'any_of': ['No', "I'm not sure"]},
-                 'label': 'Would you like information about naming one?',
-                 'flag_if': {'equals': True}, 'flag_label': 'Wants information about naming a patient advocate'},
                 {'key': 'guarantor', 'type': 'yesno', 'required': True,
                  'label': 'Does someone else pay your medical bills?'},
                 {'key': 'guarantor_name', 'type': 'text', 'required': True, 'max_length': 200,
@@ -603,7 +641,7 @@ _SOMEONE_LISTED = {'any': [_answered('person1_name')] +
 
 SHARING = {
     'key': 'sharing',
-    'version': 1,
+    'version': 2,
     'resign_from_version': 1,
     'consent_kind': 'sharing_people',
     'expires_days': 365,
@@ -849,7 +887,7 @@ RECORDS_FROM_OTHERS_TEXT = (
     "Not included: records of substance use disorder treatment from a federally assisted program, "
     "psychotherapy notes, and HIV or sexually transmitted infection test results.\n\n"
     "Why: so my primary care doctor has my records for my care.\n\n"
-    "How long: until {one_year_from_today}.\n\n"
+    "How long: until I am no longer a patient of {practice_name}, or until I cancel it in writing.\n\n"
     "I can cancel this at any time by telling {practice_name} in writing. Canceling does not undo records "
     "already sent. Questions: our Privacy Officer, {privacy_officer}, {privacy_phone}.\n\n"
     "Signing is my choice. My care at {practice_name} does not depend on it.\n\n"
@@ -860,10 +898,12 @@ RECORDS_FROM_OTHERS_TEXT = (
 
 RECORDS_FROM_OTHERS = {
     'key': 'records_from_others',
-    'version': 1,
+    'version': 2,
     'resign_from_version': 1,
     'consent_kind': 'records_from_others',
-    'expires_days': 365,
+    # Signed once (owner 2026-12-05): no end date; it ends when the patient cancels it
+    # or leaves the practice. Staff send it again only when needed.
+    'once': True,
     'title': 'Get my records from my other doctors',
     'intro': 'So your other doctors can send us your records. It takes a minute.',
     'minutes': 1,
@@ -877,7 +917,7 @@ RECORDS_FROM_OTHERS = {
                 {'key': 'records_consent', 'type': 'consent', 'required': True,
                  'options': ['I agree', 'No thanks', TALK],
                  'label': 'Send my health records to my primary care doctor',
-                 'summary': 'Lets every provider who has cared for you send us your records, for one year. '
+                 'summary': 'Lets every provider who has cared for you send us your records, until you cancel it. '
                             'Signing is your choice; your care never depends on it.',
                  'document_text': RECORDS_FROM_OTHERS_TEXT,
                  'flag_if': {'equals': TALK},
@@ -923,5 +963,158 @@ TEEN_PRIVATE = {
     'done': 'Thank you. Please hand the iPad back.',
 }
 
-REGISTRATION_FORMS = {f['key']: f for f in (COVERAGE, REGISTRATION, MINOR_FAMILY, SHARING, RECORDS_FROM_OTHERS,
-                                            RELEASE, TEEN_PRIVATE)}
+# ---------------------------------------------------------------------------
+# Emergency contacts and the patient advocate: forms of their own (owner
+# 2026-12-05), sent with Registration and by themselves whenever something
+# changes. Neither is signed.
+# ---------------------------------------------------------------------------
+
+MAX_EMERGENCY = 2
+_EMERGENCY_ASK = {'any': [{'key': 'ctx.has_emergency', 'not_equals': True},
+                          {'key': 'emergency_same', 'equals': 'Something changed'}]}
+
+
+def _emergency_fields():
+    out = [{'key': 'emergency_same', 'type': 'choice', 'required': True,
+            'show_if': {'key': 'ctx.has_emergency', 'equals': True},
+            'label': 'Are these still your emergency contacts?', 'help': '{emergency_line}',
+            'options': ['Still the same', 'Something changed']}]
+    for n in range(1, MAX_EMERGENCY + 1):
+        name = 'emergency%d_name' % n
+        rule = _answered(name)
+        if n == 1:
+            out.append({'key': name, 'type': 'text', 'required': False, 'max_length': 200, 'prefill': 'reg',
+                        'show_if': _EMERGENCY_ASK, 'label': 'Emergency contact: name',
+                        'help': 'Leave this blank if there is no one.'})
+        else:
+            out.append({'key': 'emergency%d_add' % n, 'type': 'yesno', 'required': True,
+                        'show_if': _answered('emergency%d_name' % (n - 1)),
+                        'label': 'Add a second emergency contact?'})
+            out.append({'key': name, 'type': 'text', 'required': True, 'max_length': 200, 'prefill': 'reg',
+                        'show_if': {'key': 'emergency%d_add' % n, 'equals': True}, 'label': 'Their name'})
+        out += [
+            {'key': 'emergency%d_relationship' % n, 'type': 'choice', 'required': True, 'show_if': rule,
+             'prefill': 'reg', 'label': 'They are your…', 'options': RELATIONSHIPS},
+            {'key': 'emergency%d_phone' % n, 'type': 'phone', 'required': True, 'show_if': rule, 'prefill': 'reg',
+             'label': 'Their phone number'},
+        ]
+    return out
+
+
+EMERGENCY_CONTACTS = {
+    'key': 'emergency_contacts',
+    'version': 1,
+    'title': 'Emergency contacts',
+    'intro': 'Who we should call in an emergency. It takes a minute.',
+    'minutes': 1,
+    'registration': True,
+    'min_app_build': REGISTRATION_MIN_APP_BUILD,
+    'photo': None,
+    'pages': [
+        {
+            'title': 'Emergency contacts',
+            'intro': 'Being an emergency contact does not by itself let someone hear about your care.',
+            'fields': _emergency_fields(),
+        },
+    ],
+    'done': 'Thank you.',
+}
+
+_HAS_ADVOCATE = {'key': 'advocate', 'equals': 'Yes'}
+
+ADVOCATE = {
+    'key': 'advocate',
+    'version': 1,
+    'title': 'Patient advocate',
+    'intro': 'Who makes medical decisions for you if you can’t. It takes a minute.',
+    'minutes': 1,
+    'registration': True,
+    'adult_only': True,
+    'min_app_build': REGISTRATION_MIN_APP_BUILD,
+    'photo': None,
+    'pages': [
+        {
+            'title': 'Patient advocate',
+            'fields': [
+                {'key': 'advocate', 'type': 'choice', 'required': True, 'prefill': 'reg',
+                 'label': 'Do you have a patient advocate?',
+                 'help': 'A patient advocate (sometimes called a health care power of attorney) is someone '
+                         'you have named in writing to make medical decisions for you if you can’t.',
+                 'options': ['Yes', 'No', "I'm not sure"]},
+                {'key': 'advocate_name', 'type': 'text', 'required': True, 'max_length': 200, 'prefill': 'reg',
+                 'show_if': _HAS_ADVOCATE, 'label': 'Their name',
+                 'help': 'Please bring a copy of the paper next time, and we’ll add it to your record.'},
+                {'key': 'advocate_relationship', 'type': 'choice', 'required': True, 'prefill': 'reg',
+                 'show_if': _HAS_ADVOCATE, 'label': 'They are your…', 'options': RELATIONSHIPS},
+                {'key': 'advocate_phone', 'type': 'phone', 'required': False, 'prefill': 'reg',
+                 'show_if': _HAS_ADVOCATE, 'label': 'Their phone number'},
+                {'key': 'successor', 'type': 'yesno', 'required': True, 'show_if': _HAS_ADVOCATE,
+                 'label': 'Did you also name a second person, in case the first can’t do it?',
+                 'help': 'Sometimes called a successor advocate.'},
+                {'key': 'successor_name', 'type': 'text', 'required': True, 'max_length': 200, 'prefill': 'reg',
+                 'show_if': {'key': 'successor', 'equals': True}, 'label': 'The second person’s name'},
+                {'key': 'successor_relationship', 'type': 'choice', 'required': True, 'prefill': 'reg',
+                 'show_if': {'key': 'successor', 'equals': True}, 'label': 'They are your…',
+                 'options': RELATIONSHIPS},
+                {'key': 'successor_phone', 'type': 'phone', 'required': False, 'prefill': 'reg',
+                 'show_if': {'key': 'successor', 'equals': True}, 'label': 'Their phone number'},
+                {'key': 'advocate_info', 'type': 'yesno', 'required': True,
+                 'show_if': {'key': 'advocate', 'any_of': ['No', "I'm not sure"]},
+                 'label': 'Would you like information about naming one?',
+                 'flag_if': {'equals': True}, 'flag_label': 'Wants information about naming a patient advocate'},
+            ],
+        },
+    ],
+    'done': 'Thank you.',
+}
+
+
+# ---------------------------------------------------------------------------
+# Check-in, every visit (owner 2026-12-05): the hospital question PCMH asks
+# for, then the insurance and address check that used to be a form of its
+# own. The insurance, ID and address pages show only while registration is
+# switched on (`ctx.registration`).
+# ---------------------------------------------------------------------------
+
+_REG_ON = {'key': 'ctx.registration', 'equals': True}
+
+SINCE_LAST_VISIT = {
+    'title': 'Since your last visit',
+    'fields': [
+        {'key': 'hospital_er', 'type': 'yesno', 'required': True,
+         'label': 'Any hospital stays or emergency room visits since your last appointment?',
+         'flag_if': {'equals': True},
+         'flag_label': 'Hospital stay or ER visit since the last appointment: get the records'},
+        {'key': 'hospital_er_kind', 'type': 'choice', 'required': True,
+         'show_if': {'key': 'hospital_er', 'equals': True}, 'label': 'Which was it?',
+         'options': ['A hospital stay', 'An emergency room visit', 'Both']},
+        {'key': 'hospital_er_where', 'type': 'text', 'required': True, 'max_length': 200,
+         'show_if': {'key': 'hospital_er', 'equals': True}, 'label': 'Where?',
+         'help': 'The name of the hospital.'},
+        {'key': 'hospital_er_when', 'type': 'text', 'required': False, 'max_length': 100,
+         'show_if': {'key': 'hospital_er', 'equals': True}, 'label': 'About when?',
+         'help': 'For example, "two weeks ago" or "in October".'},
+    ],
+}
+
+
+def _gated(page, rule):
+    page = dict(page)
+    page['show_if'] = {'all': [rule, page['show_if']]} if page.get('show_if') else rule
+    return page
+
+
+def checkin_pages(pages):
+    """Check-in's own pages with the every-visit questions added: the injury
+    question on "Today's visit", "Since your last visit" after it, and the
+    insurance, photo ID and address pages before "Anything else"."""
+    pages = [dict(p) for p in pages]
+    first, last = pages[0], pages[-1]
+    first['fields'] = list(first['fields']) + [dict(INJURY, show_if=_REG_ON)] + [
+        dict(f, show_if={'all': [_REG_ON, f['show_if']]}) for f in WHO_BROUGHT]
+    middle = [_gated(p, _REG_ON) for p in insurance_pages() + visit_pages()]
+    return [first, SINCE_LAST_VISIT] + pages[1:-1] + middle + [last]
+
+
+REGISTRATION_FORMS = {f['key']: f for f in (COVERAGE, REGISTRATION, EMERGENCY_CONTACTS, ADVOCATE, MINOR_FAMILY,
+                                            SHARING, RECORDS_FROM_OTHERS, RELEASE, TEEN_PRIVATE)}

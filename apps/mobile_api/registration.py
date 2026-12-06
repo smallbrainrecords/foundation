@@ -78,14 +78,22 @@ def mobile_registration(request, patient_id):
     """GET -> everything on file and what is due (emr.registration.status)."""
     if request.method != 'GET':
         return _refuse('GET required', 405)
-    if not _staff(request):
+    # A patient may read their own (the My Data tab, 2026-12-05): what is on
+    # file, never what is due or how it differs from OpenEMR.
+    own = not _staff(request) and str(request.user.id) == str(patient_id)
+    if not _staff(request) and not own:
         return _refuse('not_found', 404)
     if not rules.enabled():
         return JsonResponse({'success': True, 'enabled': False})
     patient = _patient(patient_id)
     if patient is None:
         return _refuse('not_found', 404)
-    return JsonResponse(dict({'success': True}, **rules.status(patient)))
+    status = rules.status(patient)
+    if own:
+        status.update(due=[], conflicts=[], read_only=True)
+        for row in status['addresses'] + status['coverages']:
+            row['differs_from_openemr'] = False
+    return JsonResponse(dict({'success': True}, **status))
 
 
 @csrf_exempt
@@ -190,7 +198,15 @@ def mobile_registration_conflict(request, patient_id, item_id):
 @touches_patient_stamp
 def mobile_registration_edit(request, patient_id):
     """POST {type: 'address', kind: home|home2|mailing, line1, line2, city,
-    state, zip, remove?} or {type: 'coverage', rank: primary|secondary|third,
+    state, zip, remove?}; {type: 'coverage', kind: medicare|advantage|rx|
+    supplement|medicaid|other, plan, member_id, group_number?, subscriber_*?,
+    rx_bin?, rx_pcn?, rx_group?, active?, id?} (one card; the billing order
+    is worked out from the kinds); {type: 'emergency', contacts: [{name,
+    relationship, phone}]} (the whole list, at most two); {type: 'advocate',
+    has_advocate: yes|no|unknown, name, relationship, phone, successor?:
+    {name, relationship, phone}}; {type: 'contact', detailed_voicemail?,
+    texts?, email_ok?}; or, for a card from before kinds were recorded,
+    {type: 'coverage', rank: primary|secondary|third,
     plan, payer?, member_id, group_number?, subscriber_name?,
     subscriber_relationship?, subscriber_dob?, is_medicare?, active?} ->
     the new status and which fields changed. Any staff role (owner,

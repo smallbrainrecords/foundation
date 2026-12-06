@@ -11,7 +11,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from emr import check_in_forms as forms
-from emr import registration
+from emr import registration, registration_forms
 from emr.models import (CheckInDevice, CheckInSession, ConsentRecord, ContactPreference, Document, FaxRecipient,
                         MinorCareAdult, OpenEMRPatientLink, OpenEMRSyncItem, PatientAddress, PatientAdvocate,
                         PatientCoverage, PatientParent, PhotoIdRecord, RecordRelease, SharingContact)
@@ -24,7 +24,9 @@ PRACTICE = {'practice_name': 'Test Family Practice', 'office_phone': '(555) 010-
             'practice_address': '1 Main St, Testville, MI 49000', 'practice_fax': '(555) 010-0101',
             'physician_name': 'Dr. Test'}
 ON = override_settings(REGISTRATION_FORMS_ENABLED=True, PRACTICE_INFO=PRACTICE)
-KEYS = ('coverage', 'registration', 'minor_family', 'sharing', 'records_from_others', 'release', 'teen_private')
+KEYS = ('coverage', 'registration', 'emergency_contacts', 'advocate', 'minor_family', 'sharing',
+        'records_from_others', 'release', 'teen_private')
+CARDS = registration_forms.CARD_OPTIONS
 
 
 class RegistrationFormDefinitionTests(SimpleTestCase):
@@ -57,26 +59,102 @@ class RegistrationFormDefinitionTests(SimpleTestCase):
     def test_personalize_fills_facts_and_builds_options(self):
         definition = forms.personalize(forms.FORMS['coverage'],
                                        {'first_name': 'Sam', 'who_brought_options': ['Ann Lee', 'Bob Lee'],
-                                        'coverage_line': 'Priority · Member ID ending in 1234'})
+                                        'coverage_line': 'We have: Priority · ID ending in 1234'})
         by_key = {f['key']: f for f in forms.fields(definition)}
         self.assertEqual(by_key['who_brought']['label'], 'Who brought Sam today?')
         self.assertEqual(by_key['who_brought']['options'], ['Ann Lee', 'Bob Lee', 'Someone else'])
-        self.assertEqual(by_key['coverage_same']['help'], 'Priority · Member ID ending in 1234')
+        self.assertEqual(by_key['insurance_changed']['help'], 'We have: Priority · ID ending in 1234')
         blank = forms.personalize(forms.FORMS['registration'], {'practice_name': 'X'})
         self.assertNotIn('{', json.dumps(blank['pages'][0]['intro']))
 
-    def test_a_medicare_number_must_have_the_medicare_shape(self):
+    BASE = {'has_insurance': True, 'injury': 'None of these', 'mail_elsewhere': False, 'address_same': 'Yes'}
+    CONTEXT = {'has_coverage': False, 'has_address': True, 'minor': False}
+
+    def _clean(self, **answers):
         definition = forms.personalize(forms.FORMS['coverage'], {'x': 1})
-        base = {'coverage_same': 'It changed', 'is_medicare': True, 'plan': 'Medicare', 'in_your_name': True,
-                'other_insurance': False, 'injury': 'None of these', 'pharmacy_card': False,
-                'card_with_you': "I don't have it with me", 'mail_elsewhere': False, 'address_same': 'Yes'}
-        context = {'has_coverage': True, 'has_address': True, 'minor': False}
-        with self.assertRaises(forms.AnswerError):
-            forms.clean_answers(definition, dict(base, member_id='1SB0-AB1-CD23'), context)  # S and B never used
-        good = forms.clean_answers(definition, dict(base, member_id='1eg4-te5-mk73'), context)
-        self.assertEqual(good['member_id'], '1EG4TE5MK73')
-        other = forms.clean_answers(definition, dict(base, is_medicare=False, member_id='ZZZ999'), context)
-        self.assertEqual(other['member_id'], 'ZZZ999')
+        return forms.clean_answers(definition, dict(self.BASE, **answers), self.CONTEXT)
+
+    def test_a_medicare_number_must_have_the_medicare_shape(self):
+        base = {'cards': [CARDS['medicare'], CARDS['advantage']], 'advantage_plan': 'Priority Health Medicare',
+                'card_medicare_with_you': "I don't have it with me",
+                'card_advantage_with_you': "I don't have it with me"}
+        with self.assertRaises(forms.AnswerError):                       # S and B are never used
+            self._clean(medicare_member_id='1SB0-AB1-CD23', advantage_member_id='PH 900 412', **base)
+        good = self._clean(medicare_member_id='1eg4-te5-mk73', advantage_member_id='PH 900 412', **base)
+        self.assertEqual(good['medicare_member_id'], '1EG4TE5MK73')
+        # The Advantage card's own ID is whatever the card says (owner 2026-12-05).
+        self.assertEqual(good['advantage_member_id'], 'PH 900 412')
+
+    def test_the_supplement_is_asked_only_with_medicare_and_no_advantage(self):
+        """Owner 2026-12-05: red, white and blue ticked, Advantage not ->
+        "Do you have a Medicare supplement?"; Yes asks for that card too."""
+        definition = forms.FORMS['coverage']
+
+        def shown(cards, **more):
+            return forms.visible(definition, dict(self.BASE, cards=cards, **more), self.CONTEXT)[0]
+        self.assertIn('supplement_ask', shown([CARDS['medicare']]))
+        self.assertNotIn('supplement_ask', shown([CARDS['medicare'], CARDS['advantage']]))
+        self.assertNotIn('supplement_ask', shown([CARDS['medicare'], CARDS['supplement']]))
+        self.assertNotIn('supplement_ask', shown([CARDS['other']]))
+        self.assertIn('supplement_member_id', shown([CARDS['medicare']], supplement_ask='Yes'))
+        self.assertNotIn('supplement_member_id', shown([CARDS['medicare']], supplement_ask='No'))
+        self.assertIn('card_supplement_with_you', shown([CARDS['medicare']], supplement_ask='Yes'))
+
+    def test_every_card_asks_for_its_own_number_and_picture(self):
+        definition = forms.FORMS['coverage']
+        shown = forms.visible(definition, dict(self.BASE, cards=[CARDS[k] for k in registration.CARD_KINDS]),
+                              self.CONTEXT)[0]
+        for kind in registration.CARD_KINDS:
+            self.assertIn(kind + '_member_id', shown)
+            self.assertIn('card_%s_with_you' % kind, shown)
+
+    def test_check_in_asks_the_every_visit_questions(self):
+        """Owner 2026-12-05: hospital or ER since the last appointment
+        (PCMH), and any changes to insurance; the insurance pages are the
+        Insurance and address form's own, shown only while registration is on."""
+        checkin = forms.FORMS['checkin']
+        keys = [f['key'] for f in forms.fields(checkin)]
+        for key in ('hospital_er', 'hospital_er_where', 'insurance_changed', 'cards', 'address_same', 'injury'):
+            self.assertIn(key, keys)
+        coverage = {f['key'] for f in forms.fields(forms.FORMS['coverage'])}
+        self.assertTrue(coverage <= set(keys))
+        off = forms.visible(checkin, {'reason': 'Cough', 'hospital_er': True}, {'has_coverage': True})[0]
+        self.assertIn('hospital_er_where', off)
+        self.assertFalse({'insurance_changed', 'address_same', 'injury', 'id_kind'} & set(off))
+        on = forms.visible(checkin, {'reason': 'Cough', 'insurance_changed': False},
+                           {'registration': True, 'has_coverage': True, 'has_address': True})[0]
+        self.assertIn('insurance_changed', on)
+        self.assertNotIn('cards', on)
+        self.assertIn('address_same', on)
+        self.assertNotIn('hospital_er_where', on)
+
+    def test_relationships_name_each_person(self):
+        """A patient objected to "Child" (owner 2026-12-05)."""
+        for word in ('Child', 'Spouse or partner', 'Parent', 'Brother or sister'):
+            self.assertNotIn(word, registration_forms.RELATIONSHIPS)
+        for word in ('Son', 'Daughter', 'Husband', 'Wife', 'Mother', 'Father', 'Brother', 'Sister'):
+            self.assertIn(word, registration_forms.RELATIONSHIPS)
+
+    def test_registration_no_longer_asks_the_contacts_or_the_advocate(self):
+        keys = {f['key'] for f in forms.fields(forms.FORMS['registration'])}
+        self.assertFalse({k for k in keys if k.startswith(('emergency', 'advocate', 'successor'))})
+        self.assertIn('emergency2_name', {f['key'] for f in forms.fields(forms.FORMS['emergency_contacts'])})
+        self.assertIn('successor_name', {f['key'] for f in forms.fields(forms.FORMS['advocate'])})
+
+    def test_the_records_form_has_no_end_date(self):
+        """Signed once, until the patient cancels (owner 2026-12-05). HIPAA
+        wants an end date or event: the text names the event."""
+        form = forms.FORMS['records_from_others']
+        self.assertNotIn('expires_days', form)
+        text = json.dumps(form)
+        self.assertIn('until I am no longer a patient of', text)
+        self.assertNotIn('one_year_from_today', text)
+        self.assertNotIn('for one year', text)
+
+    def test_an_insurance_number_is_filed_by_its_ending_only(self):
+        field = {'key': 'x', 'type': 'text', 'mask': True}
+        self.assertEqual(forms.answer_text(field, '1EG4TE5MK73'), 'ending in MK73')
+        self.assertEqual(forms.answer_text(field, '123'), '(given)')
 
     def test_zip_and_state_are_tidied(self):
         self.assertEqual(forms.normalize_zip('49431 1234'), '49431-1234')
@@ -134,8 +212,6 @@ class _RegistrationBase(_HandOffBase):
         self.dob = '%d-01-02' % (today.year - years)
 
     REGISTRATION = {'welcome_read': True, 'voicemail': 'Yes', 'texts': True, 'email_ok': False,
-                    'emergency_name': 'Ann Vance', 'emergency_relationship': 'Spouse or partner',
-                    'emergency_phone': '2315550111', 'advocate': 'No', 'advocate_info': True,
                     'guarantor': False, 'care_consent': 'I agree', 'payment_consent': 'I agree',
                     'privacy_ack': 'I was offered a copy of the notice'}
 
@@ -168,7 +244,49 @@ class RegistrationDueTests(_RegistrationBase):
         return [d['form'] for d in registration.status(self.patient)['due']]
 
     def test_a_new_adult_is_due_everything_but_the_childs_forms(self):
-        self.assertEqual(self._due(), ['coverage', 'registration', 'sharing', 'records_from_others'])
+        self.assertEqual(self._due(), ['registration', 'emergency_contacts', 'advocate', 'sharing',
+                                       'records_from_others'])
+
+    def test_the_insurance_form_is_never_due_by_itself(self):
+        """Check-in asks about insurance and address every visit."""
+        self.assertNotIn('coverage', self._due())
+
+    def _registered(self, days_ago):
+        when = timezone.now() - datetime.timedelta(days=days_ago)
+        ConsentRecord.objects.create(patient=self.patient, kind='registration', form_key='registration',
+                                     form_version=2, signed_at=when)
+        for key in ('emergency_contacts', 'advocate', 'sharing'):
+            CheckInSession.objects.create(device_id=self.device_id, patient=self.patient, form_key=key,
+                                          status='submitted', submitted_at=when, client_uuid='old-%s' % key)
+        return when
+
+    def test_registration_comes_due_again_after_300_days(self):
+        when = self._registered(299)
+        status = registration.status(self.patient)
+        self.assertEqual([d['form'] for d in status['due']], ['records_from_others'])
+        row = next(f for f in status['forms'] if f['form'] == 'registration')
+        self.assertFalse(row['due'])
+        self.assertTrue(row['guard'])
+        self.assertEqual(row['next_due'], (when + datetime.timedelta(days=300)).isoformat())
+        ConsentRecord.objects.filter(patient=self.patient).update(signed_at=when - datetime.timedelta(days=2))
+        CheckInSession.objects.filter(patient=self.patient).update(submitted_at=when - datetime.timedelta(days=2))
+        status = registration.status(self.patient)
+        self.assertEqual([d['form'] for d in status['due']],
+                         ['registration', 'emergency_contacts', 'advocate', 'sharing', 'records_from_others'])
+        reason = next(d for d in status['due'] if d['form'] == 'registration')['reason']
+        self.assertIn('asked again every 300 days', reason)
+
+    def test_the_records_form_is_asked_once(self):
+        self._registered(10)
+        now = timezone.now()
+        ConsentRecord.objects.create(patient=self.patient, kind='records_from_others',
+                                     form_key='records_from_others', form_version=1,
+                                     signed_at=now - datetime.timedelta(days=500),
+                                     expires_at=now - datetime.timedelta(days=135))
+        status = registration.status(self.patient)
+        self.assertEqual(status['due'], [])
+        row = next(f for f in status['forms'] if f['form'] == 'records_from_others')
+        self.assertTrue(row['once'] and row['guard'] and not row['due'])
 
     def test_a_child_also_needs_the_parents(self):
         self._make_minor()
@@ -192,7 +310,7 @@ class RegistrationDueTests(_RegistrationBase):
     def test_the_sharing_list_comes_due_when_it_expires(self):
         now = timezone.now()
         ConsentRecord.objects.create(patient=self.patient, kind='registration', form_key='registration',
-                                     form_version=1, signed_at=now)
+                                     form_version=1, signed_at=now - datetime.timedelta(days=5))
         ConsentRecord.objects.create(patient=self.patient, kind='sharing_people', form_key='sharing',
                                      form_version=1, signed_at=now - datetime.timedelta(days=400),
                                      expires_at=now - datetime.timedelta(days=35))
@@ -214,8 +332,6 @@ class RegistrationSubmitTests(_RegistrationBase):
         self.assertTrue(session.document.labels.filter(name='Registration', css_class='todo-label-outline').exists())
         contact = ContactPreference.objects.get(patient=self.patient)
         self.assertTrue(contact.detailed_voicemail and contact.texts and not contact.email_ok)
-        self.assertEqual(contact.emergency_phone, '231-555-0111')
-        self.assertEqual(PatientAdvocate.objects.get(patient=self.patient).has_advocate, 'no')
         self.assertNotIn('registration', [d['form'] for d in registration.status(self.patient)['due']])
 
     def test_talk_to_staff_records_no_consent_and_says_so(self):
@@ -226,22 +342,31 @@ class RegistrationSubmitTests(_RegistrationBase):
         row = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]
         self.assertIn('Registration not signed: the patient asked to talk to staff first', row['flags'])
 
+    def _card(self, sid, kind, back=False):
+        out = {'card_%s_with_you' % kind: 'Take a picture',
+               'card_%s_front' % kind: {'ref': self._upload(sid, 'card_%s_front' % kind)}}
+        if back:
+            out['card_%s_back' % kind] = {'ref': self._upload(sid, 'card_%s_back' % kind)}
+        return out
+
+    ADDRESS = {'line1': '12 Oak St', 'city': 'Ludington', 'state': 'mi', 'zip': '49431', 'mail_elsewhere': False}
+
     def test_insurance_address_and_card_photos(self):
         ids, opened = self._open(['coverage'])
         sid = ids[0]
-        answers = {
-            'has_insurance': True, 'is_medicare': False, 'plan': 'Priority Health', 'member_id': 'PH123456',
-            'group_number': 'G1', 'in_your_name': True, 'other_insurance': False, 'injury': 'None of these',
-            'card_with_you': 'Take a picture', 'insurance_card_front': {'ref': self._upload(sid, 'insurance_card_front')},
-            'pharmacy_card': False, 'id_kind': "Driver's license or state ID",
+        answers = dict(self.ADDRESS, **{
+            'has_insurance': True, 'cards': [CARDS['other']], 'other_plan': 'Priority Health',
+            'other_member_id': 'PH123456', 'other_group': 'G1', 'other_in_your_name': True,
+            'injury': 'None of these', 'id_kind': "Driver's license or state ID",
             'id_front': {'ref': self._upload(sid, 'id_front')},
             'id_back': {'ref': self._upload(sid, 'id_back'),
                         'barcode': {'last_name': 'Smith', 'date_of_birth': '1961-04-09', 'issuing_state': 'MI',
-                                    'expires_on': '2030-04-09'}},
-            'line1': '12 Oak St', 'city': 'Ludington', 'state': 'mi', 'zip': '49431', 'mail_elsewhere': False}
+                                    'expires_on': '2030-04-09'}}})
+        answers.update(self._card(sid, 'other'))
         session = self._submit_ok(sid, answers)
         coverage = PatientCoverage.objects.get(patient=self.patient, rank='primary')
-        self.assertEqual((coverage.plan, coverage.member_id, coverage.source), ('Priority Health', 'PH123456', 'check_in'))
+        self.assertEqual((coverage.kind, coverage.plan, coverage.member_id, coverage.source),
+                         ('other', 'Priority Health', 'PH123456', 'check_in'))
         self.assertIsNotNone(coverage.card_document_id)
         self.assertTrue(coverage.card_document.labels.filter(name='Registration').exists())
         address = PatientAddress.objects.get(patient=self.patient, kind='home')
@@ -249,9 +374,133 @@ class RegistrationSubmitTests(_RegistrationBase):
         photo_id = PhotoIdRecord.objects.get(patient=self.patient)
         self.assertEqual((photo_id.issuing_state, photo_id.name_matches, photo_id.dob_matches), ('MI', False, True))
         self.assertNotIn('V123', json.dumps(json.loads(session.answers)))
+        # The filed form shows the member ID by its ending only.
+        self.assertNotIn('PH123456', session.document.extracted_text)
+        self.assertIn('ending in 3456', session.document.extracted_text)
         self._login(self.team_nurse)
         row = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]
         self.assertIn('Photo ID: the name on the ID does not match the chart', row['flags'])
+
+    def test_medicare_with_an_advantage_plan_keeps_both_cards(self):
+        """Owner 2026-12-05: BOTH the red, white and blue card AND the
+        Advantage card, each with its number and its pictures. The Advantage
+        plan is billed; the Medicare number is kept beside it."""
+        ids, _ = self._open(['coverage'])
+        sid = ids[0]
+        answers = dict(self.ADDRESS, **{
+            'has_insurance': True, 'cards': [CARDS['medicare'], CARDS['advantage'], CARDS['rx']],
+            'medicare_member_id': '1EG4-TE5-MK73', 'advantage_plan': 'Priority Health Medicare',
+            'advantage_member_id': 'PH 900 412 887 01', 'advantage_group': 'MA-20417',
+            'rx_plan': 'SilverScript', 'rx_member_id': 'SS 4471 9920',
+            'card_rx_with_you': "I don't have it with me", 'injury': 'None of these',
+            'id_kind': "I don't have it with me"})
+        answers.update(self._card(sid, 'medicare'))
+        answers.update(self._card(sid, 'advantage', back=True))
+        self._submit_ok(sid, answers)
+        rows = {c.kind: c for c in PatientCoverage.objects.filter(patient=self.patient)}
+        self.assertEqual({k: r.rank for k, r in rows.items()},
+                         {'medicare': 'reference', 'advantage': 'primary', 'rx': 'rx'})
+        self.assertEqual(rows['medicare'].member_id, '1EG4TE5MK73')
+        self.assertEqual(rows['advantage'].member_id, 'PH 900 412 887 01')
+        self.assertIsNotNone(rows['medicare'].card_document_id)
+        self.assertIsNotNone(rows['advantage'].card_document_id)
+        self.assertNotEqual(rows['medicare'].card_document_id, rows['advantage'].card_document_id)
+        self.assertIsNone(rows['rx'].card_document_id)
+        status = registration.status(self.patient)
+        self.assertEqual([(c['kind'], c['billed']) for c in status['coverages']],
+                         [('advantage', True), ('medicare', False), ('rx', False)])
+        self._login(self.team_nurse)
+        row = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]
+        self.assertIn('Prescription card: not with them today, no picture', row['flags'])
+
+    def test_a_supplement_follows_medicare_and_a_dropped_card_is_kept_as_past(self):
+        ids, _ = self._open(['coverage'])
+        base = dict(self.ADDRESS, injury='None of these', id_kind="I don't have it with me",
+                    card_medicare_with_you="I don't have it with me",
+                    card_supplement_with_you="I don't have it with me")
+        self._submit_ok(ids[0], dict(base, has_insurance=True, cards=[CARDS['medicare']], supplement_ask='Yes',
+                                     medicare_member_id='1EG4TE5MK73', supplement_plan='Blue Cross',
+                                     supplement_member_id='XYL884'))
+        ranks = dict(PatientCoverage.objects.filter(patient=self.patient).values_list('kind', 'rank'))
+        self.assertEqual(ranks, {'medicare': 'primary', 'supplement': 'secondary'})
+        # Next visit: an Advantage plan now, no supplement.
+        ids = self._sent_ids(['coverage'], client_uuid='cov-2')
+        opened = self._verify(ids[0], dob=self.dob).json()['session']
+        self.assertTrue(opened['context']['has_coverage'])
+        self.assertTrue(opened['context']['photo_due_medicare'])
+        del base['card_supplement_with_you']
+        self._submit_ok(ids[0], dict(base, address_same='Yes', insurance_changed=True, has_insurance=True,
+                                     cards=[CARDS['medicare'], CARDS['advantage']],
+                                     medicare_member_id='1EG4TE5MK73', advantage_plan='Humana Gold',
+                                     advantage_member_id='H123', card_advantage_with_you="I don't have it with me",
+                                     line1=None, city=None, state=None, zip=None), client_uuid='cov-sub-2')
+        rows = {c.kind: c for c in PatientCoverage.objects.filter(patient=self.patient)}
+        self.assertEqual((rows['advantage'].rank, rows['medicare'].rank), ('primary', 'reference'))
+        self.assertFalse(rows['supplement'].active)
+        self.assertTrue(rows['supplement'].rank.startswith('x:'))
+
+    def test_nothing_changed_confirms_what_is_on_file(self):
+        row = PatientCoverage.objects.create(patient=self.patient, rank='primary', kind='other',
+                                             plan='Priority Health', member_id='PH123456', source='staff',
+                                             card_photographed_at=timezone.now())
+        PatientAddress.objects.create(patient=self.patient, kind='home', line1='12 Oak St', city='Ludington',
+                                      state='MI', zip_code='49431')
+        ids, opened = self._open(['coverage'])
+        self.assertTrue(opened['context']['photo_due_other'])       # no picture on file
+        self._submit_ok(ids[0], {'insurance_changed': False, 'card_other_with_you': "I don't have it with me",
+                                 'injury': 'None of these', 'id_kind': "I don't have it with me",
+                                 'address_same': 'Yes', 'mail_elsewhere': False})
+        row.refresh_from_db()
+        self.assertEqual((row.source, row.active, row.rank), ('check_in', True, 'primary'))
+        self.assertIsNotNone(row.confirmed_at)
+
+    def test_check_in_records_the_insurance_and_files_no_registration_label(self):
+        ids, opened = self._open(['checkin'])
+        self.assertTrue(opened['context']['registration'])
+        sid = ids[0]
+        answers = dict(self.ADDRESS, **{
+            'reason': 'Cough', 'meds_changed': False, 'new_allergies': False, 'hospital_er': True,
+            'hospital_er_kind': 'An emergency room visit', 'hospital_er_where': 'Corewell Ludington',
+            'injury': 'None of these', 'has_insurance': True, 'cards': [CARDS['medicaid']],
+            'medicaid_plan': 'Meridian', 'medicaid_member_id': '0012345678',
+            'card_medicaid_with_you': "I don't have it with me", 'id_kind': "I don't have it with me"})
+        session = self._submit_ok(sid, answers)
+        row = PatientCoverage.objects.get(patient=self.patient)
+        self.assertEqual((row.kind, row.rank, row.plan), ('medicaid', 'primary', 'Meridian'))
+        self.assertTrue(PatientAddress.objects.filter(patient=self.patient, kind='home').exists())
+        self.assertFalse(session.document.labels.filter(name='Registration').exists())
+        self._login(self.team_nurse)
+        flags = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]['flags']
+        self.assertTrue(any(f.startswith('Hospital stay or ER visit since the last appointment') for f in flags))
+
+    def test_emergency_contacts_and_the_advocate_have_forms_of_their_own(self):
+        ids, opened = self._open(['emergency_contacts', 'advocate'])
+        self.assertFalse(opened['context']['has_emergency'])
+        self._submit_ok(ids[0], {'emergency1_name': 'Dan Vance', 'emergency1_relationship': 'Son',
+                                 'emergency1_phone': '2315550142', 'emergency2_add': True,
+                                 'emergency2_name': 'Ruth Ames', 'emergency2_relationship': 'Sister',
+                                 'emergency2_phone': '2315550177'})
+        self._submit_ok(ids[1], {'advocate': 'Yes', 'advocate_name': 'Dan Vance', 'advocate_relationship': 'Son',
+                                 'successor': True, 'successor_name': 'Ruth Ames',
+                                 'successor_relationship': 'Sister'}, client_uuid='reg-sub-adv')
+        status = registration.status(self.patient)
+        self.assertEqual([c['name'] for c in status['emergency_contacts']['contacts']], ['Dan Vance', 'Ruth Ames'])
+        self.assertEqual(status['contact']['emergency_name'], 'Dan Vance')          # older Mac builds read this
+        self.assertEqual(status['advocate']['successor']['name'], 'Ruth Ames')
+        # Next time they are offered back to confirm.
+        ids = self._sent_ids(['emergency_contacts'], client_uuid='em-2')
+        opened = self._verify(ids[0], dob=self.dob).json()['session']
+        self.assertTrue(opened['context']['has_emergency'])
+        self.assertEqual(opened['prefill']['emergency2_name'], 'Ruth Ames')
+        self._submit_ok(ids[0], {'emergency_same': 'Still the same'}, client_uuid='em-sub-2')
+        self.assertEqual(len(registration.status(self.patient)['emergency_contacts']['contacts']), 2)
+
+    def test_an_old_relationship_word_is_asked_again(self):
+        contact = ContactPreference.objects.create(patient=self.patient, emergency_name='Dan Vance',
+                                                   emergency_relationship='Child', emergency_phone='231-555-0142')
+        _, opened = self._open(['emergency_contacts'])
+        self.assertEqual(opened['prefill']['emergency1_name'], contact.emergency_name)
+        self.assertNotIn('emergency1_relationship', opened['prefill'])
 
     def test_what_small_brain_holds_is_offered_to_confirm(self):
         PatientAddress.objects.create(patient=self.patient, kind='home', line1='12 Oak St', city='Ludington',
@@ -259,24 +508,33 @@ class RegistrationSubmitTests(_RegistrationBase):
         PatientCoverage.objects.create(patient=self.patient, rank='primary', plan='Priority Health',
                                        member_id='PH123456', source='openemr')
         _, opened = self._open(['coverage'])
-        self.assertTrue(opened['context']['has_address'] and opened['context']['has_coverage'])
+        # A card from before kinds were recorded: the patient is asked which
+        # cards they carry, once, with the plan offered.
+        self.assertTrue(opened['context']['has_address'])
+        self.assertFalse(opened['context']['has_coverage'])
+        self.assertEqual(opened['prefill']['other_plan'], 'Priority Health')
         self.assertEqual(opened['prefill']['line1'], '12 Oak St')
         help_text = {f['key']: f.get('help') for p in opened['form']['pages'] for f in p['fields']}
-        self.assertEqual(help_text['coverage_same'], 'Priority Health · Member ID ending in 3456')
         self.assertEqual(help_text['address_same'], '12 Oak St, Ludington, MI 49431')
+        PatientCoverage.objects.filter(patient=self.patient).update(kind='other')
+        ids = self._sent_ids(['coverage'], client_uuid='cov-known')
+        opened = self._verify(ids[0], dob=self.dob).json()['session']
+        help_text = {f['key']: f.get('help') for p in opened['form']['pages'] for f in p['fields']}
+        self.assertEqual(help_text['insurance_changed'], 'We have: Priority Health · ID ending in 3456')
 
     def test_the_sharing_list_replaces_the_last_one(self):
         ids, _ = self._open(['sharing'])
         self._submit_ok(ids[0], self._signed(ids[0], {
-            'person1_name': 'Ann Vance', 'person1_relationship': 'Spouse or partner', 'person1_hears': 'Everything',
+            'person1_name': 'Ann Vance', 'person1_relationship': 'Wife', 'person1_hears': 'Everything',
             'person1_voicemail': True, 'person1_pickup': True, 'add_person2': False}))
         first = SharingContact.objects.get(patient=self.patient)
         self.assertEqual(first.consent.expires_at.date(), (timezone.now() + datetime.timedelta(days=365)).date())
         ids, _ = self._open(['records_from_others'])
         self._submit_ok(ids[0], self._signed(ids[0], {'records_consent': 'I agree', 'copy_email': 'No thanks'}),
                         client_uuid='reg-sub-2')
+        # Signed once, until the patient cancels it: no end date.
         self.assertTrue(ConsentRecord.objects.filter(patient=self.patient, kind='records_from_others',
-                                                     expires_at__isnull=False).exists())
+                                                     expires_at__isnull=True, form_version=2).exists())
         ids = self._sent_ids(['sharing'], client_uuid='reg-sharing-2')
         self._verify(ids[0], dob=self.dob)
         self._submit_ok(ids[0], {'person1_name': ''}, client_uuid='reg-sub-3')
@@ -470,6 +728,66 @@ class RegistrationStaffEditTests(_RegistrationBase):
         self._login(self.patient, password='x')
         self.assertEqual(self._edit(self.HOME).status_code, 404)
         self.assertFalse(PatientAddress.objects.exists())
+
+    # --- My Data (2026-12-05): one card at a time, contacts, the advocate
+
+    def test_staff_enter_each_card_and_the_billing_order_follows(self):
+        self._login(self.team_nurse)
+        bad = self._edit({'type': 'coverage', 'kind': 'medicare', 'member_id': '123'})
+        self.assertEqual(bad.json(), {'error': 'bad_value', 'field': 'member_id'})
+        self.assertEqual(self._edit({'type': 'coverage', 'kind': 'medicare',
+                                     'member_id': '1eg4-te5-mk73'}).status_code, 200)
+        body = self._edit({'type': 'coverage', 'kind': 'advantage', 'plan': 'Priority Health Medicare',
+                           'member_id': 'PH 900'}).json()
+        self.assertEqual([(c['kind'], c['rank'], c['billed']) for c in body['coverages']],
+                         [('advantage', 'primary', True), ('medicare', 'reference', False)])
+        body = self._edit({'type': 'coverage', 'kind': 'rx', 'plan': 'SilverScript', 'member_id': 'SS1',
+                           'rx_bin': '004336', 'rx_pcn': 'MEDDADV', 'rx_group': 'RX8125'}).json()
+        self.assertEqual(body['coverages'][-1]['rx_bin'], '004336')
+        # Ending the Advantage plan makes Medicare the one that is billed.
+        body = self._edit({'type': 'coverage', 'kind': 'advantage', 'active': False}).json()
+        active = [(c['kind'], c['rank']) for c in body['coverages'] if c['active']]
+        self.assertEqual(active, [('medicare', 'primary'), ('rx', 'rx')])
+        self.assertEqual(self._edit({'type': 'coverage', 'kind': 'vision', 'member_id': '1'}).json()['field'], 'kind')
+
+    def test_a_card_from_before_kinds_is_told_which_card_it_is(self):
+        old = PatientCoverage.objects.create(patient=self.patient, rank='primary', plan='Priority Health',
+                                             member_id='PH123', source='openemr')
+        self._login(self.team_nurse)
+        body = self._edit({'type': 'coverage', 'kind': 'other', 'id': old.id, 'plan': 'Priority Health',
+                           'member_id': 'PH123'}).json()
+        self.assertEqual([(c['id'], c['kind'], c['rank']) for c in body['coverages']], [(old.id, 'other', 'primary')])
+
+    def test_staff_edit_the_emergency_contacts_the_advocate_and_how_we_contact(self):
+        self._login(self.team_nurse)
+        body = self._edit({'type': 'emergency', 'contacts': [
+            {'name': 'Dan Vance', 'relationship': 'Son', 'phone': '2315550142'},
+            {'name': 'Ruth Ames', 'relationship': 'Sister', 'phone': ''}]}).json()
+        self.assertEqual(body['changed'], ['contacts'])
+        self.assertEqual(body['emergency_contacts']['contacts'][0],
+                         {'name': 'Dan Vance', 'relationship': 'Son', 'phone': '231-555-0142'})
+        three = [{'name': 'A'}, {'name': 'B'}, {'name': 'C'}]
+        self.assertEqual(self._edit({'type': 'emergency', 'contacts': three}).json()['field'], 'contacts')
+        body = self._edit({'type': 'advocate', 'has_advocate': 'yes', 'name': 'Dan Vance', 'relationship': 'Son',
+                           'successor': {'name': 'Ruth Ames', 'relationship': 'Sister'}}).json()
+        self.assertEqual((body['advocate']['name'], body['advocate']['successor']['name']),
+                         ('Dan Vance', 'Ruth Ames'))
+        self.assertEqual(self._edit({'type': 'advocate', 'has_advocate': 'yes'}).json()['field'], 'name')
+        body = self._edit({'type': 'advocate', 'has_advocate': 'no'}).json()
+        self.assertEqual((body['advocate']['name'], body['advocate']['successor']), ('', None))
+        body = self._edit({'type': 'contact', 'texts': True}).json()
+        self.assertEqual((body['changed'], body['contact']['texts']), (['texts'], True))
+        self.assertEqual(body['contact']['emergency_name'], 'Dan Vance')
+
+    def test_a_patient_reads_their_own_data_and_nothing_about_what_is_due(self):
+        PatientCoverage.objects.create(patient=self.patient, rank='primary', kind='other', plan='Priority Health',
+                                       member_id='PH123')
+        self._login(self.patient, password='x')
+        body = self.client.get('/api/patient/%d/registration' % self.patient.id).json()
+        self.assertTrue(body['read_only'])
+        self.assertEqual(body['due'], [])
+        self.assertEqual(body['coverages'][0]['plan'], 'Priority Health')
+        self.assertEqual(self.client.get('/api/patient/%d/registration' % self.stranger_doc.id).status_code, 404)
 
     @override_settings(REGISTRATION_FORMS_ENABLED=False)
     def test_switched_off_writes_nothing(self):

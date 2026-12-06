@@ -53,7 +53,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from emr import simple_pdf
-from emr.models import (ConsentRecord, ContactPreference, Document, FaxRecipient, Label, MinorCareAdult,
+from emr.models import (CheckInSession, ConsentRecord, ContactPreference, Document, FaxRecipient, Label, MinorCareAdult,
                         OpenEMRPatientLink, OpenEMRSyncItem, PatientAddress, PatientAdvocate, PatientCoverage,
                         PatientParent, PhotoIdRecord, RecordRelease, SharingContact)
 
@@ -65,8 +65,20 @@ SHARING_DAYS = 365
 ADULTS_DAYS = 180          # MCL 700.5103
 PARENTS_CONFIRM_DAYS = 365
 CARD_PHOTO_DAYS = 365
-REGISTRATION_KEYS = ('coverage', 'registration', 'minor_family', 'sharing', 'records_from_others', 'release',
-                     'teen_private')
+# Registration is asked again every 300 days (owner 2026-12-05), and the
+# emergency contacts, patient advocate and "people we may talk with" forms
+# come due with it.
+REGISTRATION_DAYS = 300
+REGISTRATION_KEYS = ('coverage', 'registration', 'emergency_contacts', 'advocate', 'minor_family', 'sharing',
+                     'records_from_others', 'release', 'teen_private')
+# The cards a patient can carry (PatientCoverage.kind) and the order they
+# are billed in. With an Advantage plan the red, white and blue card is kept
+# for reference and never billed.
+CARD_KINDS = ('medicare', 'advantage', 'rx', 'supplement', 'medicaid', 'other')
+KIND_NAMES = {'medicare': 'Medicare', 'advantage': 'Medicare Advantage', 'rx': 'Prescription card',
+              'supplement': 'Medicare supplement', 'medicaid': 'Medicaid', 'other': 'Insurance', '': 'Insurance'}
+BILLED_RANKS = ('primary', 'secondary', 'third', 'fourth')
+MAX_EMERGENCY = 2
 
 PRACTICE_DEFAULTS = {
     'practice_name': 'our practice',
@@ -192,9 +204,111 @@ def _values(row, names):
 def coverage_line(coverage):
     if coverage is None:
         return ''
-    name = coverage.plan or coverage.payer or 'Insurance on file'
+    name = coverage.plan or coverage.payer or KIND_NAMES.get(coverage.kind) or 'Insurance on file'
     digits = ''.join(ch for ch in coverage.member_id if ch.isalnum())
-    return '%s · Member ID ending in %s' % (name, digits[-4:]) if digits else name
+    return '%s · ID ending in %s' % (name, digits[-4:]) if digits else name
+
+
+def card_title(kind):
+    name = KIND_NAMES.get(kind, 'Insurance')
+    return name if name.endswith('card') else name + ' card'
+
+
+def active_coverages(patient):
+    """The cards the patient has now, in billing order, then the reference
+    Medicare card and the prescription card."""
+    order = {rank: n for n, rank in enumerate(BILLED_RANKS + ('reference', 'rx'))}
+    rows = list(PatientCoverage.objects.filter(patient=patient, active=True))
+    return sorted(rows, key=lambda r: (order.get(r.rank, 99), r.id))
+
+
+def coverage_lines(rows):
+    return 'We have: ' + '; '.join(coverage_line(r) for r in rows) if rows else ''
+
+
+def rerank(patient):
+    """Work out every card's `rank` from the kinds the patient has
+    (PatientCoverage's docstring). (patient, rank) is unique, so rows that
+    move are parked on a throwaway rank first."""
+    rows = list(PatientCoverage.objects.filter(patient=patient).order_by('id'))
+    active = {}
+    for row in rows:
+        if row.active and row.kind:
+            active.setdefault(row.kind, row)
+    billed = ['advantage'] if 'advantage' in active else (['medicare'] if 'medicare' in active else [])
+    billed += [k for k in ('other', 'supplement', 'medicaid') if k in active]
+    want = {active[kind].id: rank for kind, rank in zip(billed, BILLED_RANKS)}
+    if 'advantage' in active and 'medicare' in active:
+        want[active['medicare'].id] = 'reference'
+    if 'rx' in active:
+        want[active['rx'].id] = 'rx'
+    taken = set(want.values())
+    rest = [r for r in rows if r.id not in want]
+    for row in rest:                       # a row whose own rank is free keeps it
+        special = row.rank in ('reference', 'rx') or (row.kind and row.rank in BILLED_RANKS)
+        if row.rank not in taken and not special and not row.rank.startswith('~'):
+            want[row.id] = row.rank
+            taken.add(row.rank)
+    for row in rest:
+        if row.id in want:
+            continue
+        n = 1
+        while 'x:%d' % n in taken:
+            n += 1
+        want[row.id] = 'x:%d' % n
+        taken.add(want[row.id])
+    moving = [r for r in rows if r.rank != want[r.id]]
+    for row in moving:
+        PatientCoverage.objects.filter(pk=row.pk).update(rank='~%d' % row.id)
+    for row in moving:
+        PatientCoverage.objects.filter(pk=row.pk).update(rank=want[row.id])
+        row.rank = want[row.id]
+    return bool(moving)
+
+
+def emergency_contacts(contact):
+    """([{name, relationship, phone}], confirmed_at iso or None). A chart
+    from before the list existed has the one contact Registration asked for."""
+    if contact is None:
+        return [], None
+    data = _dict(contact.emergency_list)
+    if isinstance(data.get('contacts'), list):
+        people = [{'name': str(c.get('name') or ''), 'relationship': str(c.get('relationship') or ''),
+                   'phone': str(c.get('phone') or '')}
+                  for c in data['contacts'] if isinstance(c, dict) and c.get('name')]
+        return people[:MAX_EMERGENCY], data.get('confirmed_at')
+    if contact.emergency_name:
+        return [{'name': contact.emergency_name, 'relationship': contact.emergency_relationship,
+                 'phone': contact.emergency_phone}], _iso(contact.confirmed_at)
+    return [], None
+
+
+def write_emergency(patient, people, now, source):
+    contact, _ = ContactPreference.objects.get_or_create(patient=patient)
+    before, _ = emergency_contacts(contact)
+    people = people[:MAX_EMERGENCY]
+    first = people[0] if people else {}
+    contact.emergency_name = first.get('name', '')[:200]
+    contact.emergency_relationship = first.get('relationship', '')[:40]
+    contact.emergency_phone = first.get('phone', '')[:20]
+    contact.emergency_list = json.dumps({'contacts': people, 'confirmed_at': now.isoformat(), 'source': source})
+    contact.save()
+    return before != people
+
+
+def successor_of(advocate):
+    data = _dict(advocate.successor) if advocate is not None else {}
+    if not data.get('name'):
+        return None
+    return {'name': str(data.get('name')), 'relationship': str(data.get('relationship') or ''),
+            'phone': str(data.get('phone') or '')}
+
+
+def _relationship(value):
+    """A relationship worth offering back: the words changed on 2026-12-05
+    ("Child" became Son or Daughter), and an old word is asked again."""
+    from emr.registration_forms import RELATIONSHIPS
+    return value if value in RELATIONSHIPS else ''
 
 
 def address_line(address):
@@ -252,37 +366,71 @@ def status(patient, now=None):
     age = age_on(dob, today)
     minor = age is not None and age < 18
 
-    due = [{'form': 'coverage', 'reason': 'Every visit: confirm insurance and address', 'tick': True}]
+    # Insurance and address are asked by Check-in itself at every visit
+    # (owner 2026-12-05); the Insurance and address form is sent by hand.
+    due = []
     reg = latest_consent(patient, 'registration', now)
     eighteen = eighteenth_birthday(dob)
     turned_18 = bool(reg and not minor and eighteen and
                      timezone.localtime(reg.signed_at).date() < eighteen)
     resign = forms.FORMS['registration'].get('resign_from_version', 1)
-    registration_ok = bool(reg) and not turned_18 and reg.form_version >= resign
+    cutoff = now - datetime.timedelta(days=REGISTRATION_DAYS)
+    stale = bool(reg) and reg.signed_at <= cutoff
+    registration_ok = bool(reg) and not turned_18 and reg.form_version >= resign and not stale
     if not registration_ok:
         if turned_18:
             reason = 'Turned 18 on %s: adult forms are due' % _day(eighteen)
-        elif reg is not None:
-            reason = 'The wording changed: a new signature is needed'
-        else:
+        elif reg is None:
             reason = 'New: no registration on file'
+        elif stale:
+            reason = 'Last signed %s: asked again every %d days' % (
+                _day(timezone.localtime(reg.signed_at).date()), REGISTRATION_DAYS)
+        else:
+            reason = 'The wording changed: a new signature is needed'
         due.append({'form': 'registration', 'reason': reason, 'tick': True})
 
-    def _yearly(kind, form_key, nothing):
-        current = latest_consent(patient, kind, now)
-        if current is not None and not (turned_18 and timezone.localtime(current.signed_at).date() < eighteen):
-            return
-        last = ConsentRecord.objects.filter(patient=patient, kind=kind).order_by('-signed_at').first()
-        if not registration_ok:
-            reason = 'Asked with registration'
-        elif last is not None and last.revoked_at is None and last.expires_at and last.expires_at <= now:
-            reason = 'The list expired on %s' % _day(timezone.localtime(last.expires_at).date())
-        else:
-            reason = nothing
-        due.append({'form': form_key, 'reason': reason, 'tick': True})
+    def _last(form_key):
+        return (CheckInSession.objects.filter(patient=patient, form_key=form_key,
+                                              status__in=('submitted', 'reviewed'))
+                .order_by('-submitted_at').first())
 
-    _yearly('sharing_people', 'sharing', 'No list on file')
-    _yearly('records_from_others', 'records_from_others', 'Not on file')
+    def _with_registration(form_key, never):
+        """Due with Registration; otherwise only when it was never filled in."""
+        last = _last(form_key)
+        if not registration_ok:
+            if last is None or last.submitted_at is None or last.submitted_at <= cutoff or turned_18 \
+                    or reg is None or last.submitted_at < reg.signed_at:
+                due.append({'form': form_key, 'reason': 'Asked with registration', 'tick': True})
+        elif last is None and never:
+            due.append({'form': form_key, 'reason': never, 'tick': True})
+
+    contact_row = ContactPreference.objects.filter(patient=patient).first()
+    advocate_row = PatientAdvocate.objects.filter(patient=patient).first()
+    _with_registration('emergency_contacts', None if emergency_contacts(contact_row)[0] else 'None on file')
+    if not minor:
+        _with_registration('advocate', None if advocate_row is not None else 'Never asked')
+
+    sharing = latest_consent(patient, 'sharing_people', now)
+    last_list = ConsentRecord.objects.filter(patient=patient, kind='sharing_people').order_by('-signed_at').first()
+    asked = _last('sharing')
+    if not registration_ok:
+        if asked is None or asked.submitted_at is None or asked.submitted_at <= cutoff or turned_18 \
+                or reg is None or asked.submitted_at < reg.signed_at:
+            due.append({'form': 'sharing', 'reason': 'Asked with registration', 'tick': True})
+    elif sharing is None and last_list is not None and last_list.revoked_at is None and last_list.expires_at \
+            and last_list.expires_at <= now:
+        due.append({'form': 'sharing', 'tick': True, 'reason': 'The list expired on %s' % _day(
+            timezone.localtime(last_list.expires_at).date())})
+    elif sharing is None and asked is None:
+        due.append({'form': 'sharing', 'reason': 'No list on file', 'tick': True})
+
+    # "Get my records from my other doctors" is filled in once (owner
+    # 2026-12-05) and sent again only when staff choose to.
+    records_ever = ConsentRecord.objects.filter(patient=patient, kind='records_from_others').order_by(
+        '-signed_at').first()
+    if records_ever is None and _last('records_from_others') is None:
+        due.append({'form': 'records_from_others', 'tick': True,
+                    'reason': 'Not on file' if registration_ok else 'Asked with registration'})
     if minor:
         parents = latest_consent(patient, 'minor_parents', now)
         if parents is None or parents.signed_at < now - datetime.timedelta(days=PARENTS_CONFIRM_DAYS):
@@ -301,9 +449,34 @@ def status(patient, now=None):
         due.append({'form': 'teen_private', 'reason': 'Ages 14–17: a private page for the teen', 'tick': False})
 
     addresses = list(PatientAddress.objects.filter(patient=patient).exclude(line1='').order_by('kind'))
-    coverages = list(PatientCoverage.objects.filter(patient=patient).order_by('rank'))
-    advocate = PatientAdvocate.objects.filter(patient=patient).first()
-    contact = ContactPreference.objects.filter(patient=patient).first()
+    current = active_coverages(patient)
+    coverages = current + list(PatientCoverage.objects.filter(patient=patient, active=False).order_by('-updated_at'))
+    advocate, contact = advocate_row, contact_row
+    people, people_at = emergency_contacts(contact)
+
+    # One line per form for the Mac's "Forms and consents" and its Check-In
+    # sheet: when it was last done, when it is next due, and `guard` when it
+    # is greyed until then (Registration) or after one use (the records form).
+    due_keys = {item['form'] for item in due}
+    form_rows = []
+    for key in ('registration', 'emergency_contacts', 'advocate', 'sharing', 'records_from_others'):
+        if key == 'advocate' and minor:
+            continue
+        last = _last(key)
+        last_at = last.submitted_at if last else None
+        next_due = None
+        if key == 'registration':
+            last_at = reg.signed_at if reg else last_at
+            next_due = reg.signed_at + datetime.timedelta(days=REGISTRATION_DAYS) if reg else None
+        elif key == 'records_from_others' and records_ever is not None:
+            last_at = records_ever.signed_at
+        elif key == 'sharing' and reg is not None:
+            next_due = reg.signed_at + datetime.timedelta(days=REGISTRATION_DAYS)
+        form_rows.append({'form': key, 'title': forms.FORMS[key]['title'], 'last_at': _iso(last_at),
+                          'next_due': _iso(next_due), 'due': key in due_keys,
+                          'guard': key in ('registration', 'records_from_others'),
+                          'once': key == 'records_from_others',
+                          'document_id': last.document_id if last else None})
     photo_id = PhotoIdRecord.objects.filter(patient=patient).order_by('-photographed_at').first()
     consents = {}
     for row in ConsentRecord.objects.filter(patient=patient).select_related('recorded_by', 'revoked_by') \
@@ -323,6 +496,9 @@ def status(patient, now=None):
         'parents_history': PatientParent.objects.filter(patient=patient, ended_at__isnull=False).count(),
         'advocate': _advocate_json(advocate),
         'contact': _contact_json(contact),
+        'emergency_contacts': {'contacts': people, 'confirmed_at': people_at},
+        'forms': form_rows,
+        'registration_days': REGISTRATION_DAYS,
         'consents': [_consent_json(c, now) for c in consents.values()],
         'sharing': [_contact_person_json(c) for c in _active(SharingContact.objects.filter(patient=patient), now)
                     .order_by('id')],
@@ -354,7 +530,10 @@ def _address_json(a):
 
 
 def _coverage_json(c):
-    return {'id': c.id, 'rank': c.rank, 'active': c.active, 'payer': c.payer, 'plan': c.plan,
+    return {'id': c.id, 'rank': c.rank, 'kind': c.kind, 'kind_name': KIND_NAMES.get(c.kind, 'Insurance'),
+            'billed': c.active and c.rank in BILLED_RANKS,
+            'rx_bin': c.rx_bin, 'rx_pcn': c.rx_pcn, 'rx_group': c.rx_group,
+            'active': c.active, 'payer': c.payer, 'plan': c.plan,
             'member_id': c.member_id, 'group_number': c.group_number, 'subscriber_name': c.subscriber_name,
             'subscriber_relationship': c.subscriber_relationship,
             'subscriber_dob': c.subscriber_dob.isoformat() if c.subscriber_dob else None,
@@ -376,7 +555,7 @@ def _advocate_json(a):
         return None
     return {'has_advocate': a.has_advocate, 'name': a.name, 'relationship': a.relationship, 'phone': a.phone,
             'wants_information': a.wants_information, 'document_id': a.document_id,
-            'confirmed_at': _iso(a.confirmed_at)}
+            'successor': successor_of(a), 'confirmed_at': _iso(a.confirmed_at)}
 
 
 def _contact_json(c):
@@ -464,10 +643,16 @@ def send_extras(patient, profile, keys, now, recipient=None):
     minor = age is not None and age < 18
     facts = practice_facts()
     facts['first_name'] = patient.first_name or 'your child' if minor else (patient.first_name or '')
-    primary = PatientCoverage.objects.filter(patient=patient, rank='primary', active=True).first()
-    secondary = PatientCoverage.objects.filter(patient=patient, rank='secondary', active=True).first()
+    cards = active_coverages(patient)
+    # Until every card on file says which card it is, the patient is asked
+    # which cards they carry (once), not "any changes?".
+    known = bool(cards) and all(c.kind for c in cards)
     home = PatientAddress.objects.filter(patient=patient, kind='home').exclude(line1='').first()
-    facts['coverage_line'] = coverage_line(primary)
+    facts['coverage_line'] = coverage_lines(cards) if known else ''
+    contact = ContactPreference.objects.filter(patient=patient).first()
+    emergency, _ = emergency_contacts(contact)
+    facts['emergency_line'] = '; '.join(
+        ' · '.join(x for x in (p['name'], p['relationship'], p['phone']) if x) for p in emergency)
     facts['address_line'] = address_line(home)
     parents = list(PatientParent.objects.filter(patient=patient, ended_at__isnull=True).order_by('position', 'id'))
     for n, parent in enumerate(parents[:4], start=1):
@@ -484,9 +669,9 @@ def send_extras(patient, profile, keys, now, recipient=None):
     context = {
         'minor': minor,
         'turned_18': bool(not minor and eighteen and reg and timezone.localtime(reg.signed_at).date() < eighteen),
-        'has_coverage': primary is not None,
-        'card_due': primary is None or primary.card_document_id is None or primary.card_photographed_at is None or
-        primary.card_photographed_at < now - datetime.timedelta(days=CARD_PHOTO_DAYS),
+        'registration': True,
+        'has_coverage': known,
+        'has_emergency': bool(emergency),
         'id_due': photo_id is None or (photo_id.expires_on is not None and photo_id.expires_on < today) or
         photo_id.document_id is None,
         'has_address': home is not None,
@@ -494,11 +679,22 @@ def send_extras(patient, profile, keys, now, recipient=None):
         'has_email': bool(patient.email),
     }
 
+    photo_cutoff = now - datetime.timedelta(days=CARD_PHOTO_DAYS)
+    for kind in CARD_KINDS:
+        row = next((c for c in cards if c.kind == kind), None)
+        context['photo_due_' + kind] = bool(known and row is not None and (
+            row.card_document_id is None or row.card_photographed_at is None
+            or row.card_photographed_at < photo_cutoff))
+
     prefill = {}
-    if primary:
-        prefill.update(plan=primary.plan or primary.payer, group_number=primary.group_number)
-    if secondary:
-        prefill['plan2'] = secondary.plan or secondary.payer
+    for row in cards:
+        if row.kind and row.kind != 'medicare':
+            prefill.update({row.kind + '_plan': row.plan or row.payer, row.kind + '_group': row.group_number})
+    if cards and not known:
+        legacy = next((c for c in cards if not c.kind), None)
+        if legacy is not None:
+            prefill.setdefault('other_plan', legacy.plan or legacy.payer)
+            prefill.setdefault('other_group', legacy.group_number)
     for kind, prefix in (('home', ''), ('home2', 'home2_'), ('mailing', 'mail_')):
         row = PatientAddress.objects.filter(patient=patient, kind=kind).first()
         if row:
@@ -506,17 +702,22 @@ def send_extras(patient, profile, keys, now, recipient=None):
                             prefix + 'state': row.state, prefix + 'zip': row.zip_code})
     for prefix in ('', 'home2_', 'mail_'):
         prefill.setdefault(prefix + 'state', 'MI')
-    contact = ContactPreference.objects.filter(patient=patient).first()
-    if contact:
-        prefill.update(emergency_name=contact.emergency_name, emergency_relationship=contact.emergency_relationship,
-                       emergency_phone=contact.emergency_phone)
+    for n, person in enumerate(emergency, start=1):
+        prefill.update({'emergency%d_name' % n: person['name'],
+                        'emergency%d_relationship' % n: _relationship(person['relationship']),
+                        'emergency%d_phone' % n: person['phone']})
     advocate = PatientAdvocate.objects.filter(patient=patient).first()
     if advocate:
         prefill.update(advocate=ADVOCATE.get(advocate.has_advocate, ''), advocate_name=advocate.name,
-                       advocate_relationship=advocate.relationship, advocate_phone=advocate.phone)
+                       advocate_relationship=_relationship(advocate.relationship), advocate_phone=advocate.phone)
+        successor = successor_of(advocate)
+        if successor:
+            prefill.update(successor_name=successor['name'], successor_phone=successor['phone'],
+                           successor_relationship=_relationship(successor['relationship']))
     people = list(_active(SharingContact.objects.filter(patient=patient), now).order_by('id'))[:4]
     for n, person in enumerate(people, start=1):
-        prefill.update({'person%d_name' % n: person.name, 'person%d_relationship' % n: person.relationship,
+        prefill.update({'person%d_name' % n: person.name,
+                        'person%d_relationship' % n: _relationship(person.relationship),
                         'person%d_phone' % n: person.phone, 'person%d_hears' % n: HEARS.get(person.hears, '')})
     for n, parent in enumerate(parents[:4], start=1):
         prefill.update({'parent%d_name' % n: parent.name, 'parent%d_relationship' % n: parent.relationship,
@@ -571,11 +772,22 @@ def record(session, definition, answers, now):
     key = definition['key']
     label_document(session.document)
     handler = {'coverage': _record_coverage, 'registration': _record_registration,
+               'emergency_contacts': _record_emergency, 'advocate': _record_advocate,
                'sharing': _record_sharing, 'minor_family': _record_minor_family,
                'release': _record_release, 'records_from_others': _record_records_from_others}.get(key)
     if handler:
         handler(session, definition, answers, now, notes)
     _log('registration_recorded', session_id=session.id, form=key, notes=len(notes))
+    return notes
+
+
+def record_visit(session, definition, answers, now):
+    """Check-in's own insurance, photo ID and address pages (owner
+    2026-12-05). The check-in document is not a registration paper, so it
+    gets no Registration label; the card and ID pictures it files do."""
+    notes = []
+    _record_coverage(session, definition, answers, now, notes)
+    _log('registration_visit_recorded', session_id=session.id, notes=len(notes))
     return notes
 
 
@@ -639,7 +851,113 @@ def _set(row, values):
     return changed
 
 
+def write_cards(patient, carried, values, now, source, user=None):
+    """The cards a patient carries, as just told (the iPad's "Which cards do
+    you have?", or staff). `carried` is the set of kinds; `values[kind]` the
+    fields to write on that card. A kind not carried, and a card from before
+    kinds were recorded, is marked as no longer held. Returns the rows by
+    kind."""
+    rows = list(PatientCoverage.objects.filter(patient=patient))
+    by_kind = {r.kind: r for r in rows if r.kind}
+    for row in rows:
+        if row.active and (not row.kind or row.kind not in carried):
+            row.active, row.source, row.confirmed_at, row.updated_at, row.updated_by = False, source, now, now, user
+            row.save()
+    parked = 0
+    changes = []
+    for kind in CARD_KINDS:
+        if kind not in carried:
+            continue
+        row = by_kind.get(kind)
+        if row is None:
+            parked += 1
+            row = PatientCoverage(patient=patient, kind=kind, rank='~n%d' % parked)
+        fields = dict(values.get(kind) or {})
+        dob = fields.pop('subscriber_dob', None)
+        changed = _set(row, dict(fields, active=True))
+        if 'subscriber_name' in fields and row.subscriber_dob != dob:
+            row.subscriber_dob = dob
+            changed.append('subscriber_dob')
+        row.source, row.confirmed_at, row.updated_at, row.updated_by = source, now, now, user
+        row.save()
+        by_kind[kind] = row
+        changes.append((row, changed))
+    rerank(patient)
+    for row, changed in changes:
+        row.refresh_from_db(fields=['rank'])
+        if changed and row.rank in BILLED_RANKS:
+            enqueue(patient, 'coverage', _values(row, COVERAGE_FIELDS) | {'rank': row.rank}, changed)
+    return by_kind
+
+
+def _card_values(kind, answers):
+    if kind == 'medicare':
+        return {'plan': 'Medicare', 'payer': 'Medicare', 'member_id': answers.get('medicare_member_id', ''),
+                'group_number': '', 'subscriber_name': '', 'subscriber_relationship': ''}
+    plan = answers.get(kind + '_plan', '')
+    mine = answers.get(kind + '_in_your_name') is not False
+    dob = None
+    if not mine and answers.get(kind + '_subscriber_dob'):
+        dob = datetime.date.fromisoformat(answers[kind + '_subscriber_dob'])
+    return {'plan': plan, 'payer': plan, 'member_id': answers.get(kind + '_member_id', ''),
+            'group_number': answers.get(kind + '_group', ''),
+            'subscriber_name': '' if mine else answers.get(kind + '_subscriber_name', ''),
+            'subscriber_relationship': '' if mine else answers.get(kind + '_subscriber_relationship', ''),
+            'subscriber_dob': dob}
+
+
 def _record_coverage(session, definition, answers, now, notes):
+    if any(key in answers for key in ('coverage_same', 'is_medicare', 'plan', 'insurance_card_front')):
+        return _record_coverage_v1(session, definition, answers, now, notes)   # a form sent before 2026-12-05
+    from emr.registration_forms import CARD_OPTIONS
+    kiosk = _dict(session.kiosk_data)
+    patient = session.patient
+    if answers.get('has_insurance') is False:
+        PatientCoverage.objects.filter(patient=patient, active=True).update(
+            active=False, source='check_in', confirmed_at=now, updated_at=now)
+        rerank(patient)
+    elif answers.get('has_insurance') is True:
+        ticked = answers.get('cards') or []
+        carried = {kind for kind in CARD_KINDS if CARD_OPTIONS[kind] in ticked}
+        if answers.get('supplement_ask') == 'Yes':
+            carried.add('supplement')
+        write_cards(patient, carried, {kind: _card_values(kind, answers) for kind in carried}, now, 'check_in')
+        if 'medicare' in carried and 'other' in carried and 'advantage' not in carried:
+            notes.append('Medicare and another plan: check which one is billed first')
+        if answers.get('supplement_ask') == 'Not sure':
+            notes.append('Not sure whether they have a Medicare supplement')
+    elif answers.get('insurance_changed') is False:
+        PatientCoverage.objects.filter(patient=patient, active=True).update(
+            source='check_in', confirmed_at=now, updated_at=now)
+
+    local = timezone.localtime(now)
+    who = 'photographed %s on %s' % (local.strftime('%-m/%-d/%Y'), session.device.name if session.device_id else 'the iPad')
+    for kind in CARD_KINDS:
+        if not answers.get('card_%s_front' % kind):
+            if answers.get('card_%s_with_you' % kind) == "I don't have it with me":
+                notes.append('%s: not with them today, no picture' % card_title(kind))
+            continue
+        row = PatientCoverage.objects.filter(patient=patient, kind=kind, active=True).first()
+        title = card_title(kind)
+        plan = (row.plan or row.payer) if row is not None else ''
+        images = [('Front', _storage_image(kiosk, 'card_%s_front' % kind)),
+                  ('Back', _storage_image(kiosk, 'card_%s_back' % kind))]
+        document = _file_images(session, title, [' · '.join(x for x in (plan, who) if x)], images, now,
+                                'card-' + kind)
+        if document is not None and row is not None:
+            row.card_document, row.card_photographed_at = document, now
+            row.save(update_fields=['card_document', 'card_photographed_at'])
+
+    if answers.get('id_front'):
+        _record_photo_id(session, answers, kiosk, now, notes, who)
+
+    _record_addresses(session, answers, now)
+    if answers.get('who_brought') == 'Someone else':
+        notes.append('Brought today by %s, who is not on the parents or adults list' %
+                     (answers.get('who_brought_name') or 'someone'))
+
+
+def _record_coverage_v1(session, definition, answers, now, notes):
     kiosk = _dict(session.kiosk_data)
     patient = session.patient
     primary = PatientCoverage.objects.filter(patient=patient, rank='primary').first()
@@ -771,27 +1089,21 @@ def _record_registration(session, definition, answers, now, notes):
     _set(contact, {
         'detailed_voicemail': answers.get('voicemail') == 'Yes', 'texts': answers.get('texts') is True,
         'email_ok': answers.get('email_ok') is True,
-        'emergency_name': answers.get('emergency_name', ''),
-        'emergency_relationship': answers.get('emergency_relationship', ''),
-        'emergency_phone': answers.get('emergency_phone', ''),
         'guarantor_name': answers.get('guarantor_name', '') if answers.get('guarantor') else '',
         'guarantor_relationship': answers.get('guarantor_relationship', '') if answers.get('guarantor') else '',
         'guarantor_phone': answers.get('guarantor_phone', '') if answers.get('guarantor') else '',
         'guarantor_address': answers.get('guarantor_address', '') if answers.get('guarantor') else ''})
     contact.source, contact.confirmed_at = 'check_in', now
     contact.save()
+    if 'emergency_name' in answers:        # a Registration form sent before 2026-12-05 asked it
+        write_emergency(patient, [{'name': answers['emergency_name'],
+                                   'relationship': answers.get('emergency_relationship', ''),
+                                   'phone': answers.get('emergency_phone', '')}], now, 'check_in')
     enqueue(patient, 'contact', {'detailed_voicemail': contact.detailed_voicemail, 'texts': contact.texts,
                                  'email_ok': contact.email_ok, 'notice_received': True},
             ['detailed_voicemail', 'texts', 'email_ok', 'notice_received'])
-    if 'advocate' in answers:
-        advocate, _ = PatientAdvocate.objects.get_or_create(patient=patient)
-        has = {'Yes': 'yes', 'No': 'no'}.get(answers['advocate'], 'unknown')
-        _set(advocate, {'has_advocate': has, 'name': answers.get('advocate_name', '') if has == 'yes' else '',
-                        'relationship': answers.get('advocate_relationship', '') if has == 'yes' else '',
-                        'phone': answers.get('advocate_phone', '') if has == 'yes' else '',
-                        'wants_information': answers.get('advocate_info') is True})
-        advocate.source, advocate.confirmed_at = 'check_in', now
-        advocate.save()
+    if 'advocate' in answers:              # likewise
+        _record_advocate(session, definition, answers, now, notes)
     agreed = (answers.get('care_consent') == 'I agree' and answers.get('payment_consent') == 'I agree'
               and str(answers.get('privacy_ack', '')).startswith('I was offered'))
     if agreed and answers.get('signature'):
@@ -799,6 +1111,52 @@ def _record_registration(session, definition, answers, now, notes):
         _end_parents_if_adult(session, now)
     else:
         notes.append('Registration not signed: the patient asked to talk to staff first')
+
+
+def _record_emergency(session, definition, answers, now, notes):
+    patient = session.patient
+    if answers.get('emergency_same') == 'Still the same':
+        contact = ContactPreference.objects.filter(patient=patient).first()
+        write_emergency(patient, emergency_contacts(contact)[0], now, 'check_in')
+        return
+    people = []
+    for n in range(1, MAX_EMERGENCY + 1):
+        if answers.get('emergency%d_name' % n):
+            people.append({'name': answers['emergency%d_name' % n],
+                           'relationship': answers.get('emergency%d_relationship' % n, ''),
+                           'phone': answers.get('emergency%d_phone' % n, '')})
+    write_emergency(patient, people, now, 'check_in')
+    if not people:
+        notes.append('No emergency contact given')
+
+
+def write_advocate(patient, has, person, successor, wants_information, now, source):
+    advocate, _ = PatientAdvocate.objects.get_or_create(patient=patient)
+    person = person if has == 'yes' else {}
+    _set(advocate, {'has_advocate': has, 'name': person.get('name', ''),
+                    'relationship': person.get('relationship', ''), 'phone': person.get('phone', ''),
+                    'wants_information': bool(wants_information),
+                    'successor': json.dumps(successor) if has == 'yes' and successor and successor.get('name')
+                    else ''})
+    advocate.source, advocate.confirmed_at = source, now
+    advocate.save()
+    return advocate
+
+
+def _record_advocate(session, definition, answers, now, notes):
+    has = {'Yes': 'yes', 'No': 'no'}.get(answers.get('advocate'), 'unknown')
+    successor = None
+    if answers.get('successor') is True:
+        successor = {'name': answers.get('successor_name', ''),
+                     'relationship': answers.get('successor_relationship', ''),
+                     'phone': answers.get('successor_phone', '')}
+    advocate = write_advocate(
+        session.patient, has,
+        {'name': answers.get('advocate_name', ''), 'relationship': answers.get('advocate_relationship', ''),
+         'phone': answers.get('advocate_phone', '')},
+        successor, answers.get('advocate_info') is True, now, 'check_in')
+    if has == 'yes' and advocate.document_id is None:
+        notes.append('Patient advocate named: ask for a copy of the document for the chart')
 
 
 def _end_parents_if_adult(session, now):
@@ -914,8 +1272,10 @@ def _record_release(session, definition, answers, now, notes):
 
 def _record_records_from_others(session, definition, answers, now, notes):
     if answers.get('records_consent') == 'I agree' and answers.get('signature'):
+        # Signed once: it ends when the patient cancels it (version 2's
+        # wording). No end date.
         _consent(session, definition, answers, now, 'records_from_others',
-                 expires_days=definition.get('expires_days', 365))
+                 expires_days=definition.get('expires_days'))
 
 
 # ---------------------------------------------------------------------------
@@ -1009,6 +1369,56 @@ def staff_edit(patient, body, user, now=None):
         row.save()
         if changed:
             enqueue(patient, 'address', _values(row, ADDRESS_FIELDS) | {'kind': where}, changed)
+    elif kind == 'coverage' and body.get('kind'):
+        changed = _staff_card(patient, body, user, now)
+    elif kind == 'emergency':
+        raw = body.get('contacts')
+        if not isinstance(raw, list) or len(raw) > MAX_EMERGENCY:
+            raise EditRefused('bad_value', 'contacts')
+        people = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise EditRefused('bad_value', 'contacts')
+            phone = forms.normalize_phone(item.get('phone')) if item.get('phone') else ''
+            if phone is None:
+                raise EditRefused('bad_value', 'phone')
+            people.append({'name': _text(item, 'name', 200, required=True),
+                           'relationship': _text(item, 'relationship', 40), 'phone': phone})
+        changed = ['contacts'] if write_emergency(patient, people, now, 'staff') else []
+    elif kind == 'advocate':
+        has = body.get('has_advocate')
+        if has not in ADVOCATE:
+            raise EditRefused('bad_value', 'has_advocate')
+
+        def person(raw, required):
+            raw = raw if isinstance(raw, dict) else {}
+            phone = forms.normalize_phone(raw.get('phone')) if raw.get('phone') else ''
+            if phone is None:
+                raise EditRefused('bad_value', 'phone')
+            return {'name': _text(raw, 'name', 200, required=required),
+                    'relationship': _text(raw, 'relationship', 40), 'phone': phone}
+        before = _advocate_json(PatientAdvocate.objects.filter(patient=patient).first())
+        named = person(body, has == 'yes')
+        successor = person(body.get('successor'), False) if body.get('successor') else None
+        row = write_advocate(patient, has, named, successor, body.get('wants_information') is True, now, 'staff')
+        after = _advocate_json(row)
+        changed = [k for k in after if k != 'confirmed_at' and (before or {}).get(k) != after[k]]
+    elif kind == 'contact':
+        row, _ = ContactPreference.objects.get_or_create(patient=patient)
+        values = {}
+        for name in ('detailed_voicemail', 'texts', 'email_ok'):
+            if name in body:
+                if not isinstance(body[name], bool):
+                    raise EditRefused('bad_value', name)
+                values[name] = body[name]
+        changed = [name for name, value in values.items() if getattr(row, name) != value]
+        for name in changed:
+            setattr(row, name, values[name])
+        row.source, row.confirmed_at = 'staff', now
+        row.save()
+        if changed:
+            enqueue(patient, 'contact', {n: getattr(row, n) for n in ('detailed_voicemail', 'texts', 'email_ok')},
+                    changed)
     elif kind == 'coverage':
         rank = body.get('rank') or 'primary'
         if rank not in COVERAGE_RANKS:
@@ -1051,6 +1461,61 @@ def staff_edit(patient, body, user, now=None):
     return changed
 
 
+def _staff_card(patient, body, user, now):
+    """One card, by kind: {kind, plan?, member_id, group_number?,
+    subscriber_*?, rx_bin?, rx_pcn?, rx_group?} writes it; {active: false}
+    marks it as no longer held; {id} of a card from before kinds were
+    recorded turns that row into this kind."""
+    from emr import check_in_forms as forms
+    card = body.get('kind')
+    if card not in CARD_KINDS:
+        raise EditRefused('bad_value', 'kind')
+    row = PatientCoverage.objects.filter(patient=patient, kind=card).first()
+    if row is None and body.get('id') is not None:
+        row = PatientCoverage.objects.filter(patient=patient, pk=body.get('id'), kind='').first()
+        if row is None:
+            raise EditRefused('bad_value', 'id')
+        row.kind = card
+    if body.get('active') is False:
+        if row is None or row.pk is None:
+            raise EditRefused('bad_value', 'active')
+        changed = ['active'] if row.active else []
+        row.active = False
+    else:
+        if row is None:
+            row = PatientCoverage(patient=patient, kind=card, rank='~s%s' % card[:6])
+        member = _text(body, 'member_id', 60, required=True)
+        if card == 'medicare':
+            member = re.sub(r'[\s-]', '', member).upper()
+            if not forms.mbi_ok(member):
+                raise EditRefused('bad_value', 'member_id')
+        plan = 'Medicare' if card == 'medicare' else _text(body, 'plan', 200, required=True)
+        dob = None
+        if body.get('subscriber_dob'):
+            try:
+                dob = datetime.date.fromisoformat(str(body['subscriber_dob']))
+            except ValueError:
+                raise EditRefused('bad_value', 'subscriber_dob')
+        changed = _set(row, {'active': True, 'plan': plan, 'payer': _text(body, 'payer', 200) or plan,
+                             'member_id': member, 'group_number': _text(body, 'group_number', 60),
+                             'subscriber_name': _text(body, 'subscriber_name', 200),
+                             'subscriber_relationship': _text(body, 'subscriber_relationship', 40),
+                             'rx_bin': _text(body, 'rx_bin', 20), 'rx_pcn': _text(body, 'rx_pcn', 20),
+                             'rx_group': _text(body, 'rx_group', 40)})
+        if row.subscriber_dob != dob:
+            row.subscriber_dob = dob
+            changed.append('subscriber_dob')
+    row.source, row.confirmed_at, row.updated_at, row.updated_by = 'staff', now, now, user
+    row.save()
+    if rerank(patient):
+        changed = changed or ['rank']
+    row.refresh_from_db(fields=['rank'])
+    if changed and row.rank in BILLED_RANKS:
+        enqueue(patient, 'coverage', _values(row, COVERAGE_FIELDS) | {'rank': row.rank, 'active': row.active},
+                changed)
+    return changed
+
+
 PAPER_KINDS = ('registration', 'sharing_people', 'records_release', 'minor_parents', 'minor_adults',
                'records_from_others')
 
@@ -1062,7 +1527,7 @@ def record_paper(patient, kind, document, signer_name, signer_relationship, user
     form_key = {'sharing_people': 'sharing', 'records_release': 'release', 'minor_parents': 'minor_family',
                 'minor_adults': 'minor_family'}.get(kind, kind)
     definition = forms.FORMS.get(form_key) or {}
-    expires = {'sharing_people': SHARING_DAYS, 'records_from_others': 365, 'records_release': 365,
+    expires = {'sharing_people': SHARING_DAYS, 'records_release': 365,
                'minor_adults': ADULTS_DAYS}.get(kind)
     label_document(document)
     consent = ConsentRecord.objects.create(
