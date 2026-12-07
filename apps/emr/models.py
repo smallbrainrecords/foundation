@@ -2618,6 +2618,27 @@ class ScreeningNote(models.Model):
         indexes = [models.Index(fields=['patient', 'screening', 'created_at'], name='emr_screennote_pat')]
 
 
+class SmokingHistory(models.Model):
+    """The patient's smoking history as a staff member set it (2026-12-07):
+    'never', 'former' or 'current', with pack-years and the year quit where
+    known. One row per patient; setting it again replaces it.
+
+    The lung and aortic aneurysm screenings read it beside the tobacco
+    answers of the check-in forms, whichever is newer
+    (`emr.screening_check_in.smoking_history`), so "never smoked" is said
+    once and not typed as a reason on each screening. Any staff role may set
+    it (owner, 2026-12-07). `emr.smoking` is the one writer; it also puts a
+    "Tobacco" line in My Story's Behaviors section, which people read and
+    nothing reads back.
+    """
+    patient = models.OneToOneField(User, related_name='smoking_history', on_delete=models.CASCADE)
+    status = models.CharField(max_length=10)
+    pack_years = models.FloatField(null=True, blank=True)
+    quit_year = models.IntegerField(null=True, blank=True)
+    set_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    set_at = models.DateTimeField(default=timezone.now)
+
+
 class ScreeningTodo(models.Model):
     """A screening todo the nightly job made (2026-12-02; SBR1
     PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B, "Todos").

@@ -25,6 +25,7 @@ from emr.models import (
     ObservationPinToProblem, ObservationValue, PatientController, PatientImage,
     PatientMutationStamp, PhysicianTeam, Problem, ProblemActivity, ProblemLabel,
     ProblemNote, ProblemRelationship, ScreeningEvent, ScreeningNote, ScreeningPlan, ScreeningRecordsRequest,
+    SmokingHistory,
     TaggedToDoOrder, ToDo, ToDoComment, TodoActivity, TodoProblem, UserProfile,
 )
 from apps.mobile_api import urls as api_urls
@@ -152,6 +153,7 @@ class Clinic(TestCase):
             device=device, patient=patient, sent_by=by, form_key='check_in',
             status='submitted', client_uuid=str(uuid.uuid4()),
             answers=json.dumps({'reason': mark}))
+        c['smoking'] = SmokingHistory.objects.create(patient=patient, status='former', pack_years=31, set_by=by)
         c['screening_plan'] = ScreeningPlan.objects.create(
             patient=patient, screening='colon', risk='high', risk_factors=mark + ' factors')
         c['screening_event'] = ScreeningEvent.objects.create(
@@ -348,6 +350,7 @@ class ChartIsolationSweepTests(Clinic):
             rows(MyStoryTextComponentEntry.objects.filter(component_id=c['story'].id), 'id', 'text'),
             rows(MyStoryTextComponentEntry.objects.filter(patient_id=pid), 'id', 'text'),
             rows(CheckInSession.objects.filter(id=c['session'].id), 'status', 'applied'),
+            rows(SmokingHistory.objects.filter(patient_id=pid), 'id', 'status', 'pack_years', 'quit_year'),
             rows(ScreeningPlan.objects.filter(patient_id=pid),
                  'id', 'screening', 'risk', 'risk_factors', 'next_due', 'declined_on',
                  'not_appropriate_at', 'ordered_on'),

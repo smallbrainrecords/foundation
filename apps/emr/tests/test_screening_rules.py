@@ -40,10 +40,10 @@ def at(day):
 
 class RuleTableTests(SimpleTestCase):
 
-    def test_version_two_covers_the_six_screenings_and_the_eye_exam(self):
-        self.assertEqual(s.RULE_VERSION, 2)
+    def test_version_three_covers_the_six_screenings_the_eye_exam_and_prostate(self):
+        self.assertEqual(s.RULE_VERSION, 3)
         self.assertEqual(set(s.SCREENINGS), {'colon', 'breast', 'cervix', 'lung', 'bone_density', 'aaa'})
-        self.assertEqual(set(s.RULES), set(s.SCREENINGS) | {'diabetic_eye'})
+        self.assertEqual(set(s.RULES), set(s.SCREENINGS) | {'diabetic_eye', 'prostate'})
 
     def test_every_rule_names_its_source_and_the_aafp(self):
         for key in s.SCREENINGS:

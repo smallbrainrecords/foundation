@@ -310,26 +310,29 @@ def record(session, answers=None, submitted_at=None, *, force=False, dry_run=Fal
 
 
 def smoking_history(patient_id, limit=10):
-    """-> rules.Smoking from the patient's newest submitted forms: each part
-    from the newest form that answered it."""
-    from emr.models import CheckInSession
+    """-> rules.Smoking for the patient: the record a staff member set
+    (`emr.smoking`) or the newest submitted forms, whichever said it last.
+    From the forms, each part comes from the newest form that answered it."""
+    from emr.models import CheckInSession, SmokingHistory
 
     rows = (CheckInSession.objects
             .filter(patient_id=patient_id, form_key__in=FORMS, status__in=('submitted', 'reviewed'),
                     submitted_at__isnull=False)
             .order_by('-submitted_at').values_list('answers', 'submitted_at', 'form_key')[:limit])
-    return _smoking_from_rows(rows)
+    record = SmokingHistory.objects.filter(patient_id=patient_id).select_related('set_by').first()
+    return _smoking_from_rows(rows, record)
 
 
 def smoking_histories(patient_ids, limit=10):
-    """-> {patient_id: rules.Smoking} for many patients in one query (the
+    """-> {patient_id: rules.Smoking} for many patients in two queries (the
     nightly screening job), each read exactly as `smoking_history` reads one.
-    A patient with no form gets no key."""
-    from emr.models import CheckInSession
+    A patient with neither a form nor a record gets no key."""
+    from emr.models import CheckInSession, SmokingHistory
 
+    ids = list(patient_ids)
     by_patient = {}
     rows = (CheckInSession.objects
-            .filter(patient_id__in=list(patient_ids), form_key__in=FORMS,
+            .filter(patient_id__in=ids, form_key__in=FORMS,
                     status__in=('submitted', 'reviewed'), submitted_at__isnull=False)
             .order_by('patient_id', '-submitted_at')
             .values_list('patient_id', 'answers', 'submitted_at', 'form_key'))
@@ -337,14 +340,25 @@ def smoking_histories(patient_ids, limit=10):
         kept = by_patient.setdefault(patient_id, [])
         if len(kept) < limit:
             kept.append((text, submitted_at, form_key))
-    return {patient_id: _smoking_from_rows(kept) for patient_id, kept in by_patient.items()}
+    records = {r.patient_id: r for r in
+               SmokingHistory.objects.filter(patient_id__in=ids).select_related('set_by')}
+    return {patient_id: _smoking_from_rows(by_patient.get(patient_id, ()), records.get(patient_id))
+            for patient_id in set(by_patient) | set(records)}
 
 
-def _smoking_from_rows(rows):
-    """The newest rows first: each part from the newest form that answered it."""
+def _smoking_from_rows(rows, record=None):
+    """The newest rows first: each part from the newest form that answered
+    it. `record` is the staff record, if any: it stands whole (a never-smoker
+    has no pack-years to borrow from an old form) unless a form submitted
+    after it says whether the patient smokes; then the forms decide, and the
+    record only fills a part no form gave."""
+    from emr import smoking as staff_record
+
     status = pack_years = quit_year = None
     source = ''
     for text, submitted_at, form_key in rows:
+        if record is not None and status is None and not record.set_at < submitted_at:
+            return staff_record.as_smoking(record)
         try:
             answers = json.loads(text or '{}')
         except ValueError:
@@ -362,4 +376,10 @@ def _smoking_from_rows(rows):
             quit_year = found.quit_year
         if status is not None and pack_years is not None and quit_year is not None:
             break
+    if record is not None:
+        if status is None:
+            return staff_record.as_smoking(record)
+        if status == record.status:
+            pack_years = record.pack_years if pack_years is None else pack_years
+            quit_year = record.quit_year if quit_year is None else quit_year
     return rules.Smoking(status, pack_years, quit_year, source)

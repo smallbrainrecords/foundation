@@ -55,8 +55,8 @@ class DiabeticEyeRuleTests(SimpleTestCase):
         return rules.status(rules.DIABETIC_EYE, self.TODAY, birth_date=birth_date, sex='male',
                             events=events, diabetes=diabetes)
 
-    def test_rules_version_two(self):
-        self.assertEqual(rules.RULE_VERSION, 2)
+    def test_rules_version(self):
+        self.assertEqual(rules.RULE_VERSION, 3)      # the eye exam arrived in 2
 
     def test_no_retinopathy_covers_two_years(self):
         verdict = self.status([event(datetime.date(2025, 6, 1), rules.NORMAL)])
@@ -155,7 +155,7 @@ class DiabeticEyeChartTests(TestCase):
         answer = self.screenings(self.patient)
         keys = [row['screening'] for row in answer['screenings']]
         self.assertEqual(keys[-1], 'diabetic_eye')
-        self.assertEqual(answer['rule_version'], 2)
+        self.assertEqual(answer['rule_version'], 3)
         self.assertEqual(answer['patient']['diabetes_problem_ids'], [self.diabetes.id, self.neuropathy.id])
         eye = answer['screenings'][-1]
         self.assertEqual(eye['status'], 'due')

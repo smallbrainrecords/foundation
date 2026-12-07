@@ -93,6 +93,11 @@ def match(text):
             or has('abdominal aortic aneurysm')):
         return rules.AAA, 'aaa_ultrasound'
 
+    # Prostate (2026-12-07): the PSA by name. Whole words, so "psalm" never
+    # matches.
+    if has('psa') or has('prostate specific antigen') or has('prostate cancer screening'):
+        return rules.PROSTATE, 'psa'
+
     # Diabetic eye exam (2026-12-03). "Ophthalmology" alone is not one: on
     # the owner's charts it is mostly a follow-up for something else.
     if (has('retinal photo') or has('retinal photos') or has('retinal imaging') or has('fundus photo')
@@ -113,4 +118,12 @@ def screening_for(text):
 def todo_title(screening):
     """The title of the todo the nightly job makes: the screening's name and
     "due", which `match` reads back as that screening."""
+    if screening == rules.BONE_DENSITY:
+        # The local hospital's own name for the test (owner 2026-12-07), so
+        # the requisition names something it can schedule.
+        return BONE_DENSITY_TITLE
     return '%s due' % rules.RULES[screening].title
+
+
+#: The app's ghost row uses the same words (`ScreeningGhostRules.orderTitle`).
+BONE_DENSITY_TITLE = 'Screening bone density, axial, with VFA if indicated'

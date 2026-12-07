@@ -125,6 +125,10 @@ SCREENING_LAUNCHED_ON = env.str('SCREENING_LAUNCHED_ON', default='')
 # unset, the nightly job makes none. Set both on the service and the job.
 SCREENING_DIABETIC_EYE_ENABLED = env.bool('SCREENING_DIABETIC_EYE_ENABLED', default=False)
 SCREENING_DIABETIC_EYE_LAUNCHED_ON = env('SCREENING_DIABETIC_EYE_LAUNCHED_ON', default='')
+# Prostate cancer screening (rules version 3, 2026-12-07): a shared decision,
+# listed and written to only while this is on (and SCREENING_ENABLED). The
+# nightly job never makes its todo, so it needs no launch day.
+SCREENING_PROSTATE_ENABLED = env.bool('SCREENING_PROSTATE_ENABLED', default=False)
 
 RECORDS_REQUESTS_ENABLED = env.bool('RECORDS_REQUESTS_ENABLED', default=False)
 

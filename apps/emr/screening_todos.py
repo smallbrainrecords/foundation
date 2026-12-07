@@ -344,6 +344,8 @@ def review(today, launched, patient_ids=None, charts=None, orders=None, made=Non
     for patient_id, chart in charts.items():
         chart_orders = orders.get(patient_id, {})
         for key in rules.enabled_screenings():
+            if not rules.RULES[key].automatic_todo:
+                continue        # prostate: offered on the page, never made here
             verdict = chart.status(key, today)
             if verdict.status == rules.DOES_NOT_APPLY and key == rules.DIABETIC_EYE:
                 continue
@@ -460,6 +462,8 @@ def forecast(today, launched, days, patient_ids=None):
     watch = []
     for patient_id, chart in charts.items():
         for key in rules.enabled_screenings():
+            if not rules.RULES[key].automatic_todo:
+                continue
             verdict = chart.status(key, today)
             if verdict.status == rules.ORDERED or (
                     verdict.due_on is not None

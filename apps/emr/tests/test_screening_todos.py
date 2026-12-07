@@ -49,6 +49,11 @@ TITLE_VECTORS = [
     ('DEXA scan', 'bone_density', 'dexa'),
     ('dexamethasone taper', None, None),
     ('Bone density screening due', 'bone_density', 'dexa'),
+    ('Screening bone density, axial, with VFA if indicated', 'bone_density', 'dexa'),
+    ('PSA', 'prostate', 'psa'),
+    ('cbc, cmp, lipids, psa screening', 'prostate', 'psa'),
+    ('Prostate cancer screening due', 'prostate', 'psa'),
+    ('psalm reading', None, None),
     ('AAA ultrasound', 'aaa', 'aaa_ultrasound'),
     ('Abdominal aortic aneurysm screening due', 'aaa', 'aaa_ultrasound'),
     ('Thoracic aortic aneurysm CT', None, None),
@@ -75,6 +80,9 @@ class OrderTitleTests(SimpleTestCase):
         for key in rules.RULES:
             self.assertEqual(screening_orders.screening_for(screening_orders.todo_title(key)), key)
         self.assertEqual(screening_orders.todo_title('breast'), 'Breast cancer screening due')
+        # Bone density is ordered under the local hospital's own name.
+        self.assertEqual(screening_orders.todo_title('bone_density'),
+                         'Screening bone density, axial, with VFA if indicated')
 
 
 def verdict(status, due_on, screening='breast'):

@@ -148,6 +148,7 @@ urlpatterns = [
     # with their status, and staff's decisions. Off unless SCREENING_ENABLED.
     # See apps/mobile_api/screening.py.
     url(r'^patient/(?P<patient_id>\d+)/screenings$', screening.mobile_patient_screenings),
+    url(r'^patient/(?P<patient_id>\d+)/smoking-history$', screening.mobile_smoking_history),
     url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/event$', screening.mobile_screening_record),
     url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/declined$', screening.mobile_screening_declined),
     url(r'^patient/(?P<patient_id>\d+)/screening/(?P<screening>\w+)/not-appropriate$',

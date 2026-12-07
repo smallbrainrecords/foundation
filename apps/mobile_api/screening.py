@@ -69,6 +69,7 @@ from django.views.decorators.csrf import csrf_exempt
 from emr import records_requests
 from emr import screening as rules
 from emr import screening_check_in, screening_diabetes, screening_todos
+from emr import smoking as smoking_record
 from emr.models import (Document, FaxRecipient, ScreeningEvent, ScreeningNote, ScreeningPlan,
                         ScreeningRecordsRequest, UserProfile)
 
@@ -288,6 +289,11 @@ def rule_json(rule):
         # This screening's words for a result ("no retinopathy" for normal),
         # and the years a normal or abnormal test covers when that differs
         # from the test's interval (2026-12-03); empty / null otherwise.
+        # Prostate (2026-12-07): "due" is a conversation, not an order; a
+        # high-risk patient starts at this age; the nightly job makes no todo.
+        'shared_decision': rule.shared_decision,
+        'high_risk_min_age': rule.high_risk_min_age,
+        'automatic_todo': rule.automatic_todo,
         'result_words': dict(rule.result_words or {}),
         'normal_years': rule.normal_years,
         'abnormal_years': rule.abnormal_years,
@@ -359,7 +365,9 @@ def patient_screenings(patient_id, only=None, today=None):
         'age': rules.age_on(birth_date, today),
         'sex': sex,
         'smoking': {'status': smoking.status, 'pack_years': smoking.pack_years,
-                    'quit_year': smoking.quit_year, 'from': smoking.source},
+                    'quit_year': smoking.quit_year, 'from': smoking.source,
+                    'words': (smoking_record.words(smoking.status, smoking.pack_years, smoking.quit_year)
+                              if smoking.status else '')},
         # The chart's active diabetes problems, the one an eye-exam todo goes
         # on first; empty while the eye exam is switched off.
         'diabetes_problem_ids': [p.problem_id for p in diabetes],
@@ -375,6 +383,37 @@ def _one(patient_id, key, **extra):
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_smoking_history(request, patient_id):
+    """POST {status: never|former|current, pack_years?, quit_year?} -> the
+    chart's smoking history, set once for every screening that reads it
+    (lung, aortic aneurysm), and a "Tobacco" line in My Story's Behaviors.
+    Any staff role (owner, 2026-12-07). Answers with the whole list, since
+    more than one screening can move."""
+    refusal = _gate(request, ('POST',))
+    if refusal:
+        return refusal
+    try:
+        body = _body(request)
+        patient = UserProfile.objects.select_related('user').filter(user_id=patient_id).first()
+        if patient is None:
+            raise _Refusal('not_found', 404)
+        try:
+            row, in_my_story = smoking_record.set_history(
+                patient.user, request.user, body.get('status'), body.get('pack_years'), body.get('quit_year'))
+        except smoking_record.Refused as refused:
+            raise _Refusal(refused.error)
+    except _Refusal as refused:
+        return refused.response
+    _log('smoking_history_set', request, patient_id=int(patient_id), status=row.status,
+         in_my_story=in_my_story)
+    rows, facts = patient_screenings(patient_id)
+    return JsonResponse({'success': True, 'patient': facts, 'screenings': rows, 'in_my_story': in_my_story})
+
 
 @csrf_exempt
 @login_required

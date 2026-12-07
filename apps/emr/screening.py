@@ -11,6 +11,16 @@ stands. The models (`emr.models.ScreeningPlan`, `ScreeningEvent`) fit its
 arguments as they are; so does any object with the same attributes, which is
 how the tests and the import's dry run call it.
 
+**Rules version 3** (2026-12-07, owner decisions) adds prostate cancer
+screening (`PROSTATE`): a decision each man makes with his physician, not a
+test that falls due on its own. Men 55 to 69 are offered the conversation; a
+man a physician marked high risk (a father or brother with prostate cancer,
+Black men, BRCA2) from 40; a PSA every 2 years once chosen. It is listed only
+while `SCREENING_PROSTATE_ENABLED` is on, and the nightly job never makes its
+todo (`automatic_todo`): the Fit and well page offers it instead. The same
+day, smoking history got a record a staff member can set
+(`emr.smoking`), read beside the check-in answers.
+
 **Rules version 2** (2026-12-03, PLAN_OUTSIDE_STUDY_REPORTS_2026-12.md step
 2) adds the diabetic eye exam (`DIABETIC_EYE`): adults with an active
 diabetes problem, a dilated or retinal exam by an eye professional (or
@@ -70,7 +80,7 @@ from dataclasses import dataclass
 
 from django.conf import settings
 
-RULE_VERSION = 2
+RULE_VERSION = 3
 
 COMING_DUE_DAYS = 30
 DECLINED_YEARS = 1          # due again 12 months after declining (decision 8)
@@ -85,6 +95,7 @@ LUNG = 'lung'
 BONE_DENSITY = 'bone_density'
 AAA = 'aaa'
 DIABETIC_EYE = 'diabetic_eye'
+PROSTATE = 'prostate'
 #: The six on every Fit and well problem. The diabetic eye exam is listed
 #: beside them only while switched on (`enabled_screenings`).
 SCREENINGS = (COLON, BREAST, CERVIX, LUNG, BONE_DENSITY, AAA)
@@ -123,6 +134,7 @@ TEST_NAMES = {
     'aaa_ultrasound': 'aortic ultrasound',
     'eye_exam': 'diabetic eye exam',
     'retinal_photo': 'retinal photos',
+    'psa': 'PSA',
 }
 
 
@@ -147,6 +159,9 @@ class Rule:
     normal_years: int | None = None      # diabetic eye: a normal test covers this long instead
     abnormal_years: int | None = None    # diabetic eye: an abnormal test still covers this long
     result_words: dict | None = None     # 'normal' / 'abnormal' in this screening's words
+    high_risk_min_age: int | None = None  # prostate: a high-risk patient starts here, not at once
+    shared_decision: bool = False        # prostate: "due" means a conversation, not an order
+    automatic_todo: bool = True          # False: the nightly job never makes this screening's todo
 
     def shortest(self):
         years = [y for y in self.intervals.values() if y != ONCE]
@@ -248,6 +263,20 @@ RULES = {
              'two, 2026-12-03). An exam that found retinopathy keeps the yearly interval: the eye doctor '
              'follows the retinopathy. No ICD-10 screening code: the order carries the diabetes code.',
     ),
+    PROSTATE: Rule(
+        key=PROSTATE, title='Prostate cancer screening', sex='male', min_age=55, max_age=69,
+        intervals={'psa': 2}, high_risk_min_age=40, shared_decision=True, automatic_todo=False,
+        code='Z12.5',
+        source='USPSTF 2018, Prostate Cancer: Screening (grade C at 55 to 69: an individual decision '
+               'after discussing benefits and harms; grade D at 70 and older: do not screen). It names '
+               'Black men and men with a family history as higher risk without a separate recommendation.',
+        url='https://www.uspreventiveservicestaskforce.org/uspstf/recommendation/prostate-cancer-screening',
+        aafp='Not checked against the AAFP\'s own statement (it has advised against routine PSA '
+             'screening and for shared decisions at 55 to 69).',
+        note='"Due" means talk it over; "declined" comes back 12 months later. High risk is set by a '
+             'physician or mid-level and starts at 40; a PSA every 2 years (owner decisions 2026-12-07). '
+             'No automatic todo is made.',
+    ),
 }
 
 #: test type -> the screening it belongs to
@@ -266,13 +295,21 @@ def diabetic_eye_enabled():
     return enabled() and bool(getattr(settings, 'SCREENING_DIABETIC_EYE_ENABLED', False))
 
 
+def prostate_enabled():
+    """Prostate screening's own switch, `SCREENING_PROSTATE_ENABLED` (off
+    unless set), as the eye exam's."""
+    return enabled() and bool(getattr(settings, 'SCREENING_PROSTATE_ENABLED', False))
+
+
 def enabled_screenings():
     """The screenings in use today, in order."""
-    return SCREENINGS + ((DIABETIC_EYE,) if diabetic_eye_enabled() else ())
+    return (SCREENINGS + ((PROSTATE,) if prostate_enabled() else ())
+            + ((DIABETIC_EYE,) if diabetic_eye_enabled() else ()))
 
 
 def is_in_use(key):
-    return key in SCREENINGS or (key == DIABETIC_EYE and diabetic_eye_enabled())
+    return (key in SCREENINGS or (key == DIABETIC_EYE and diabetic_eye_enabled())
+            or (key == PROSTATE and prostate_enabled()))
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +532,10 @@ def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=No
         due, basis = covered, 'routine'
     elif high_risk:
         due, basis = _local_date(getattr(plan, 'risk_set_at', None)) or today, 'high_risk'
+        if rule.high_risk_min_age is not None and birth_date is not None:
+            # High risk starts at an age of its own (prostate at 40).
+            start = add_years(birth_date, rule.high_risk_min_age)
+            due = max(due, start)
     else:
         due, basis = start, 'start'
 
@@ -540,10 +581,12 @@ def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=No
         return result
     soon = today + datetime.timedelta(days=COMING_DUE_DAYS)
     # Turning 45 is "coming due" in the 30 days before, like any due date.
-    if start is not None and start > soon and basis in ('start', 'routine', 'declined'):
+    if start is not None and start > soon and basis in ('start', 'routine', 'declined', 'high_risk'):
         result.status = NOT_YET_DUE
         result.due_on = max(start, due) if due else start
-        result.reason = 'Starts at %d (%s).' % (rule.min_age, fmt(start))
+        result.start = start
+        result.reason = ('High risk: starts at %d (%s).' % (rule.high_risk_min_age, fmt(start))
+                         if basis == 'high_risk' else 'Starts at %d (%s).' % (rule.min_age, fmt(start)))
         return result
 
     if due is None:
@@ -572,6 +615,8 @@ def _due_reason(result, rule, plan, due, basis, covering, years, today):
         why = 'declined %s, due again 12 months later' % fmt(plan.declined_on)
     elif basis == 'high_risk':
         why = 'high risk, no test on record'
+    elif rule.shared_decision:
+        why = 'a decision to make together, no test on record from age %d' % rule.min_age
     elif rule.needs_diabetes:
         why = 'no eye exam on record since %s' % fmt(result.start) if result.start else 'no eye exam on record'
     else:

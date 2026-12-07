@@ -14748,7 +14748,7 @@ class CommandStampSweepTests(TestCase):
     STAMPS = {
         'apply_icd_decisions', 'backfill_icd10', 'backfill_todo_accomplished_at',
         'consolidate_labels', 'heal_freetext_problems', 'map_top_500',
-        'remap_retired_concepts', 'repair_icd10_codes',
+        'remap_retired_concepts', 'repair_icd10_codes', 'smoking_from_screening_reasons',
     }
 
     STAMPS_THROUGH = {
@@ -14773,6 +14773,7 @@ class CommandStampSweepTests(TestCase):
         'dump_encounter_family_subset': 'read-only export',
         'encounter_stats': 'read-only report',
         'import_colon_screening': 'screening rows, which no chart copy holds (the app reads the screening list)',
+        'import_prostate_notes': 'screening rows, which no chart copy holds (the app reads the screening list)',
         'import_inbound_faxes': 'pool documents, on no chart until assign (which stamps)',
         'inactivate_dormant_patients': 'active flags, which every offline chart list carries',
         'list_encounter_ids': 'read-only report',
@@ -15024,7 +15025,7 @@ class MobileScreeningRouteTests(TestCase):
 
     def test_the_list_has_the_six_screenings_worked_out_today(self):
         response = self.send(self.secretary, 'GET', self.url('screenings')).json()
-        self.assertEqual(response['rule_version'], 2)
+        self.assertEqual(response['rule_version'], 3)
         self.assertEqual([r['screening'] for r in response['screenings']],
                          ['colon', 'breast', 'cervix', 'lung', 'bone_density', 'aaa'])
         rows = {r['screening']: r for r in response['screenings']}
