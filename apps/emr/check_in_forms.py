@@ -110,6 +110,23 @@ def mbi_ok(value):
     return bool(_MBI.match(re.sub(r'[\s-]', '', str(value or '')).upper()))
 
 
+# A Medicare number from a card issued before 2018: the Health Insurance Claim
+# Number, the Social Security number and a one- or two-character letter code
+# (123456789A). Medicare replaced them with MBIs in 2018-2019 and has refused
+# them on claims since 2020, but patients still carry the old cards and type
+# what they show. The iPad takes one, and staff are asked to look up the
+# current number (registration._old_medicare_number); a staff edit still needs
+# an MBI. Old Railroad Retirement Board numbers (letters and six or nine
+# digits, MA123456) are NOT taken: that shape is also an ordinary plan's
+# member ID ("PH 900 412"), so the check would stop catching another card's
+# number typed in the Medicare box.
+_OLD_HICN = re.compile(r'^[0-9]{9}[A-Z][A-Z0-9]?$')
+
+
+def old_medicare_number(value):
+    return bool(_OLD_HICN.match(re.sub(r'[\s-]', '', str(value or '')).upper()))
+
+
 def normalize_zip(raw):
     """"49431" or "49431-1234" from five or nine digits, else None."""
     digits = re.sub(r'\D', '', str(raw or ''))
@@ -794,11 +811,11 @@ def clean_answers(definition, raw, context=None, prefill=None, partial=False):
             if by_key[key].get('required') and key not in kept:
                 raise AnswerError('required', key)
     # A Medicare number is checked only when the answer before it says the
-    # card is Medicare's (`format_if`).
+    # card is Medicare's (`format_if`). A number from an old card is taken.
     for key, value in kept.items():
         field = by_key[key]
         if field.get('format') == 'mbi' and rule_holds(field.get('format_if'), kept, context, definition) \
-                and not mbi_ok(value):
+                and not (mbi_ok(value) or old_medicare_number(value)):
             raise AnswerError('bad_value', key)
     return kept
 

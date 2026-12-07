@@ -885,9 +885,16 @@ def write_cards(patient, carried, values, now, source, user=None):
     rerank(patient)
     for row, changed in changes:
         row.refresh_from_db(fields=['rank'])
-        if changed and row.rank in BILLED_RANKS:
+        if changed and row.rank in BILLED_RANKS and not _old_medicare_row(row):
             enqueue(patient, 'coverage', _values(row, COVERAGE_FIELDS) | {'rank': row.rank}, changed)
     return by_kind
+
+
+def _old_medicare_row(row):
+    """Never send OpenEMR a pre-2018 Medicare number: it would replace the
+    current one there, and Medicare refuses it on claims."""
+    from emr import check_in_forms as forms
+    return row.kind == 'medicare' and forms.old_medicare_number(row.member_id)
 
 
 def _card_values(kind, answers):
@@ -906,6 +913,25 @@ def _card_values(kind, answers):
             'subscriber_dob': dob}
 
 
+def _old_medicare_number(patient, values, notes):
+    """A Medicare number from a card issued before 2018 (the Social Security
+    number and a letter): Medicare has refused it on claims since 2020. A
+    current number (MBI) already on file is kept, since a person keeps their
+    MBI; otherwise the old number is kept so staff can see what the card
+    says. Either way staff are told. The note never carries the number."""
+    from emr import check_in_forms as forms
+    if not forms.old_medicare_number(values.get('member_id')):
+        return
+    on_file = PatientCoverage.objects.filter(patient=patient, kind='medicare').order_by('-active').first()
+    if on_file is not None and forms.mbi_ok(on_file.member_id):
+        values['member_id'] = on_file.member_id
+        notes.append('Medicare: the patient typed the number from an old card (before 2018); '
+                     'the current Medicare number on file was kept')
+    else:
+        notes.append('Medicare: the number is from an old card (before 2018), which Medicare no longer takes; '
+                     'look up the current Medicare number')
+
+
 def _record_coverage(session, definition, answers, now, notes):
     if any(key in answers for key in ('coverage_same', 'is_medicare', 'plan', 'insurance_card_front')):
         return _record_coverage_v1(session, definition, answers, now, notes)   # a form sent before 2026-12-05
@@ -921,7 +947,10 @@ def _record_coverage(session, definition, answers, now, notes):
         carried = {kind for kind in CARD_KINDS if CARD_OPTIONS[kind] in ticked}
         if answers.get('supplement_ask') == 'Yes':
             carried.add('supplement')
-        write_cards(patient, carried, {kind: _card_values(kind, answers) for kind in carried}, now, 'check_in')
+        values = {kind: _card_values(kind, answers) for kind in carried}
+        if 'medicare' in carried:
+            _old_medicare_number(patient, values['medicare'], notes)
+        write_cards(patient, carried, values, now, 'check_in')
         if 'medicare' in carried and 'other' in carried and 'advantage' not in carried:
             notes.append('Medicare and another plan: check which one is billed first')
         if answers.get('supplement_ask') == 'Not sure':

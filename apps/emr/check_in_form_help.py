@@ -87,7 +87,8 @@ ANSWER_WORDS = {
 }
 
 FORMAT_WORDS = {
-    'mbi': 'checked as a Medicare number (MBI)',
+    'mbi': 'checked as a Medicare number (MBI); a number from an old card (before 2018) is taken, '
+           'and staff are asked to look up the current one',
     'state': 'checked as a two-letter state',
     'zip': 'checked as a 5- or 9-digit ZIP code',
 }

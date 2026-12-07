@@ -85,6 +85,23 @@ class RegistrationFormDefinitionTests(SimpleTestCase):
         # The Advantage card's own ID is whatever the card says (owner 2026-12-05).
         self.assertEqual(good['advantage_member_id'], 'PH 900 412')
 
+    def test_a_number_from_an_old_medicare_card_is_taken(self):
+        """2026-12-07, a patient with the pre-2018 card: its number (the
+        Social Security number and a letter) is what he has, and the iPad
+        refused it with no way past. It is taken as typed; anything else that
+        is not an MBI is still refused."""
+        base = {'cards': [CARDS['medicare']], 'supplement_ask': 'No',
+                'card_medicare_with_you': "I don't have it with me"}
+        for typed, kept in (('123-45-6789-A', '123456789A'), ('123456789 b1', '123456789B1'),
+                            ('123456789TA', '123456789TA')):
+            with self.subTest(typed=typed):
+                self.assertEqual(self._clean(medicare_member_id=typed, **base)['medicare_member_id'], kept)
+        for typed in ('12345678A', '123456789', '123456789-1A', 'PH 900 412', 'MA123456', '1SB0-AB1-CD23'):
+            with self.subTest(typed=typed), self.assertRaises(forms.AnswerError):
+                self._clean(medicare_member_id=typed, **base)
+        self.assertTrue(forms.old_medicare_number('123-45-6789-A'))
+        self.assertFalse(forms.old_medicare_number('1EG4-TE5-MK73'))
+
     def test_the_supplement_is_asked_only_with_medicare_and_no_advantage(self):
         """Owner 2026-12-05: red, white and blue ticked, Advantage not ->
         "Do you have a Medicare supplement?"; Yes asks for that card too."""
@@ -412,6 +429,51 @@ class RegistrationSubmitTests(_RegistrationBase):
         self._login(self.team_nurse)
         row = self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]
         self.assertIn('Prescription card: not with them today, no picture', row['flags'])
+
+    def _medicare_only(self, number, **extra):
+        ids, _ = self._open(['coverage'])
+        sid = ids[0]
+        answers = dict(self.ADDRESS, **{
+            'has_insurance': True, 'cards': [CARDS['medicare']], 'supplement_ask': 'No',
+            'medicare_member_id': number, 'injury': 'None of these', 'id_kind': "I don't have it with me"},
+            **extra)
+        answers.update(self._card(sid, 'medicare'))
+        return self._submit_ok(sid, answers)
+
+    def _flags(self):
+        self._login(self.team_nurse)
+        return self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()['to_review'][0]['flags']
+
+    @override_settings(OPENEMR_SYNC_ENABLED=True)
+    def test_an_old_card_number_is_kept_and_staff_are_asked_for_the_current_one(self):
+        OpenEMRPatientLink.objects.create(patient=self.patient, openemr_patient_uuid='abc', confirmed_at=timezone.now())
+        session = self._medicare_only('123-45-6789-A')
+        row = PatientCoverage.objects.get(patient=self.patient, kind='medicare')
+        self.assertEqual((row.member_id, row.active), ('123456789A', True))
+        self.assertIsNotNone(row.card_document_id)
+        flags = self._flags()
+        self.assertIn('Medicare: the number is from an old card (before 2018), which Medicare no longer takes; '
+                      'look up the current Medicare number', flags)
+        self.assertNotIn('123456789', json.dumps(flags))
+        self.assertNotIn('123456789A', session.document.extracted_text)
+        # OpenEMR is never sent the old number: it would replace the current one there.
+        self.assertFalse(OpenEMRSyncItem.objects.filter(patient=self.patient, kind='coverage').exists())
+
+    def test_an_old_card_number_never_replaces_a_current_one_on_file(self):
+        PatientCoverage.objects.create(patient=self.patient, kind='medicare', rank='primary', plan='Medicare',
+                                       payer='Medicare', member_id='1EG4TE5MK73', source='staff')
+        self._medicare_only('123456789A', insurance_changed=True)
+        row = PatientCoverage.objects.get(patient=self.patient, kind='medicare')
+        self.assertEqual((row.member_id, row.active), ('1EG4TE5MK73', True))
+        self.assertIn('Medicare: the patient typed the number from an old card (before 2018); '
+                      'the current Medicare number on file was kept', self._flags())
+
+    @override_settings(OPENEMR_SYNC_ENABLED=True)
+    def test_a_current_medicare_number_raises_no_note(self):
+        OpenEMRPatientLink.objects.create(patient=self.patient, openemr_patient_uuid='abc', confirmed_at=timezone.now())
+        self._medicare_only('1EG4-TE5-MK73')
+        self.assertFalse([f for f in self._flags() if f.startswith('Medicare:')])
+        self.assertTrue(OpenEMRSyncItem.objects.filter(patient=self.patient, kind='coverage').exists())
 
     def test_a_supplement_follows_medicare_and_a_dropped_card_is_kept_as_past(self):
         ids, _ = self._open(['coverage'])
