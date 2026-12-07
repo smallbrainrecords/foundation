@@ -2,11 +2,13 @@
 PLAN_REGISTRATION_FORMS_2026-12.md): the forms, what is due, what a
 submitted form writes, the staff routes, and the OpenEMR rule."""
 import datetime
+import io
 import json
 import re
 from pathlib import Path
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
@@ -76,8 +78,8 @@ class RegistrationFormDefinitionTests(SimpleTestCase):
 
     def test_a_medicare_number_must_have_the_medicare_shape(self):
         base = {'cards': [CARDS['medicare'], CARDS['advantage']], 'advantage_plan': 'Priority Health Medicare',
-                'card_medicare_with_you': "I don't have it with me",
-                'card_advantage_with_you': "I don't have it with me"}
+                'card_medicare_with_you': 'Take a picture', 'card_medicare_front': 'medicare-front',
+                'card_advantage_with_you': 'Take a picture', 'card_advantage_front': 'advantage-front'}
         with self.assertRaises(forms.AnswerError):                       # S and B are never used
             self._clean(medicare_member_id='1SB0-AB1-CD23', advantage_member_id='PH 900 412', **base)
         good = self._clean(medicare_member_id='1eg4-te5-mk73', advantage_member_id='PH 900 412', **base)
@@ -91,7 +93,7 @@ class RegistrationFormDefinitionTests(SimpleTestCase):
         refused it with no way past. It is taken as typed; anything else that
         is not an MBI is still refused."""
         base = {'cards': [CARDS['medicare']], 'supplement_ask': 'No',
-                'card_medicare_with_you': "I don't have it with me"}
+                'card_medicare_with_you': 'Take a picture', 'card_medicare_front': 'medicare-front'}
         for typed, kept in (('123-45-6789-A', '123456789A'), ('123456789 b1', '123456789B1'),
                             ('123456789TA', '123456789TA')):
             with self.subTest(typed=typed):
@@ -113,17 +115,49 @@ class RegistrationFormDefinitionTests(SimpleTestCase):
         self.assertNotIn('supplement_ask', shown([CARDS['medicare'], CARDS['advantage']]))
         self.assertNotIn('supplement_ask', shown([CARDS['medicare'], CARDS['supplement']]))
         self.assertNotIn('supplement_ask', shown([CARDS['other']]))
-        self.assertIn('supplement_member_id', shown([CARDS['medicare']], supplement_ask='Yes'))
-        self.assertNotIn('supplement_member_id', shown([CARDS['medicare']], supplement_ask='No'))
+        in_hand = {'card_supplement_with_you': 'Take a picture'}
+        self.assertIn('supplement_member_id', shown([CARDS['medicare']], supplement_ask='Yes', **in_hand))
+        self.assertNotIn('supplement_member_id', shown([CARDS['medicare']], supplement_ask='No', **in_hand))
         self.assertIn('card_supplement_with_you', shown([CARDS['medicare']], supplement_ask='Yes'))
+        self.assertNotIn('card_supplement_with_you', shown([CARDS['medicare']], supplement_ask='No'))
 
     def test_every_card_asks_for_its_own_number_and_picture(self):
         definition = forms.FORMS['coverage']
-        shown = forms.visible(definition, dict(self.BASE, cards=[CARDS[k] for k in registration.CARD_KINDS]),
-                              self.CONTEXT)[0]
+        every = [CARDS[k] for k in registration.CARD_KINDS]
+        here = {'card_%s_with_you' % k: 'Take a picture' for k in registration.CARD_KINDS}
+        shown = forms.visible(definition, dict(self.BASE, cards=every, **here), self.CONTEXT)[0]
         for kind in registration.CARD_KINDS:
             self.assertIn(kind + '_member_id', shown)
-            self.assertIn('card_%s_with_you' % kind, shown)
+            self.assertIn('card_%s_front' % kind, shown)
+            self.assertNotIn(kind + '_plan_known', shown)
+
+    def test_without_the_card_no_number_is_asked(self):
+        """2026-12-07: the number came before "I don't have it with me" and
+        was required, so a patient with no card typed "Not with me" into it.
+        Now the card question comes first; with no card there is no number,
+        only the plan name if they know it, and whose name it is in."""
+        definition = forms.FORMS['coverage']
+        every = [CARDS[k] for k in registration.CARD_KINDS]
+        away = {'card_%s_with_you' % k: "I don't have it with me" for k in registration.CARD_KINDS}
+        shown = forms.visible(definition, dict(self.BASE, cards=every, **away), self.CONTEXT)[0]
+        for kind in registration.CARD_KINDS:
+            with self.subTest(kind=kind):
+                self.assertNotIn(kind + '_member_id', shown)
+                self.assertNotIn(kind + '_plan', shown)
+                self.assertNotIn(kind + '_group', shown)
+                self.assertEqual(kind + '_plan_known' in shown, kind != 'medicare')
+        self.assertIn('other_in_your_name', shown)
+        by_key = {f['key']: f for f in forms.fields(definition)}
+        for kind in registration.CARD_KINDS:
+            self.assertFalse(by_key[kind + '_member_id']['required'])         # staff copy it from the picture
+            self.assertFalse(by_key.get(kind + '_plan_known', {}).get('required'))
+        # The iPad and the server decide what shows in page order: the card
+        # question has to come before everything that depends on it.
+        for page in definition['pages']:
+            keys = [f['key'] for f in page['fields']]
+            card = [k for k in keys if k.startswith('card_') and k.endswith('_with_you')]
+            if card:
+                self.assertEqual(keys[0], card[0], page['title'])
 
     def test_check_in_asks_the_every_visit_questions(self):
         """Owner 2026-12-05: hospital or ER since the last appointment
@@ -435,8 +469,9 @@ class RegistrationSubmitTests(_RegistrationBase):
         sid = ids[0]
         answers = dict(self.ADDRESS, **{
             'has_insurance': True, 'cards': [CARDS['medicare']], 'supplement_ask': 'No',
-            'medicare_member_id': number, 'injury': 'None of these', 'id_kind': "I don't have it with me"},
-            **extra)
+            'injury': 'None of these', 'id_kind': "I don't have it with me"}, **extra)
+        if number:
+            answers['medicare_member_id'] = number
         answers.update(self._card(sid, 'medicare'))
         return self._submit_ok(sid, answers)
 
@@ -474,6 +509,92 @@ class RegistrationSubmitTests(_RegistrationBase):
         self._medicare_only('1EG4-TE5-MK73')
         self.assertFalse([f for f in self._flags() if f.startswith('Medicare:')])
         self.assertTrue(OpenEMRSyncItem.objects.filter(patient=self.patient, kind='coverage').exists())
+
+    def _work_card(self, on_file=False, **answers):
+        """Submit the Insurance and address form with only a work insurance card."""
+        if on_file:
+            PatientCoverage.objects.create(patient=self.patient, kind='other', rank='primary', plan='Priority Health',
+                                           payer='Priority Health', member_id='PH123456', group_number='G1',
+                                           source='staff')
+        ids, _ = self._open(['coverage'])
+        sid = ids[0]
+        full = dict(self.ADDRESS, **{'has_insurance': True, 'cards': [CARDS['other']], 'other_in_your_name': True,
+                                     'injury': 'None of these', 'id_kind': "I don't have it with me"})
+        if on_file:
+            full['insurance_changed'] = True
+        if answers.pop('picture', False):
+            full.update(self._card(sid, 'other'))
+        else:
+            full['card_other_with_you'] = "I don't have it with me"
+        full.update(answers)
+        self._submit_ok(sid, full)
+        return PatientCoverage.objects.get(patient=self.patient, kind='other'), self._flags()
+
+    def test_no_card_and_nothing_on_file_asks_staff_for_the_card(self):
+        row, flags = self._work_card(other_plan_known='Blue Cross')
+        self.assertEqual((row.plan, row.member_id, row.active), ('Blue Cross', '', True))
+        self.assertIn('Insurance card: not with them today, no picture', flags)
+        self.assertIn('Insurance card: no number on file, ask them to bring the card', flags)
+
+    def test_no_card_keeps_what_is_on_file(self):
+        row, flags = self._work_card(on_file=True)
+        self.assertEqual((row.plan, row.member_id, row.group_number), ('Priority Health', 'PH123456', 'G1'))
+        self.assertFalse([f for f in flags if 'number' in f])
+
+    def test_no_card_naming_the_same_plan_keeps_what_is_on_file(self):
+        row, flags = self._work_card(on_file=True, other_plan_known='  priority  health ')
+        self.assertEqual((row.plan, row.member_id, row.group_number), ('Priority Health', 'PH123456', 'G1'))
+        self.assertFalse([f for f in flags if 'number' in f])
+
+    def test_no_card_with_another_plan_named_drops_the_old_number(self):
+        row, flags = self._work_card(on_file=True, other_plan_known='Blue Cross')
+        self.assertEqual((row.plan, row.member_id), ('Blue Cross', ''))
+        self.assertIn('Insurance card: they named Blue Cross, the record had Priority Health; no number for it, '
+                      'ask them to bring the card', flags)
+
+    def test_filler_is_no_answer(self):
+        for typed in ('Not with me', 'not with me.', "don\u2019t know", 'N/A', 'none', '?', 'at home', 'thme', ''):
+            with self.subTest(typed=typed):
+                self.assertFalse(forms.member_id_given(typed))
+        for typed in ('PH123456', '0012345678', 'W1234 5678', 'XYZ 900 412 887 01'):
+            with self.subTest(typed=typed):
+                self.assertTrue(forms.member_id_given(typed))
+        self.assertTrue(forms.filler_answer('Not with me'))
+        self.assertFalse(forms.filler_answer('Priority Health'))
+        self.assertFalse(forms.filler_answer('Nonesuch Health Plan'))
+
+    def test_a_number_left_blank_is_copied_from_the_picture(self):
+        """Owner 2026-12-07: with the card photographed, typing the number is
+        optional; staff copy it from the picture."""
+        row, flags = self._work_card(picture=True, other_plan='Blue Cross')
+        self.assertEqual((row.plan, row.member_id), ('Blue Cross', ''))
+        self.assertIsNotNone(row.card_document_id)
+        self.assertIn('Insurance card: number not typed; copy it from the picture', flags)
+
+    def test_filler_typed_as_the_number_is_never_saved(self):
+        row, flags = self._work_card(picture=True, other_plan='Blue Cross', other_member_id='Not with me',
+                                     other_group='n/a')
+        self.assertEqual((row.plan, row.member_id, row.group_number), ('Blue Cross', '', ''))
+        self.assertIn('Insurance card: number not typed; copy it from the picture', flags)
+
+    def test_a_blank_number_keeps_the_one_on_file_for_the_same_plan(self):
+        row, flags = self._work_card(on_file=True, picture=True, other_plan='Priority Health')
+        self.assertEqual(row.member_id, 'PH123456')
+        self.assertIn('Insurance card: number not typed; the number on file was kept, check it against the picture',
+                      flags)
+
+    def test_a_blank_number_for_a_new_plan_is_not_the_old_plans(self):
+        row, flags = self._work_card(on_file=True, picture=True, other_plan='Blue Cross')
+        self.assertEqual((row.plan, row.member_id), ('Blue Cross', ''))
+        self.assertIn('Insurance card: number not typed; copy it from the picture', flags)
+
+    def test_a_medicare_number_left_blank_keeps_the_current_one_on_file(self):
+        PatientCoverage.objects.create(patient=self.patient, kind='medicare', rank='primary', plan='Medicare',
+                                       payer='Medicare', member_id='1EG4TE5MK73', source='staff')
+        self._medicare_only('', insurance_changed=True)
+        self.assertEqual(PatientCoverage.objects.get(patient=self.patient, kind='medicare').member_id, '1EG4TE5MK73')
+        self.assertIn('Medicare card: number not typed; the number on file was kept, check it against the picture',
+                      self._flags())
 
     def test_a_supplement_follows_medicare_and_a_dropped_card_is_kept_as_past(self):
         ids, _ = self._open(['coverage'])
@@ -524,11 +645,11 @@ class RegistrationSubmitTests(_RegistrationBase):
             'reason': 'Cough', 'meds_changed': False, 'new_allergies': False, 'hospital_er': True,
             'hospital_er_kind': 'An emergency room visit', 'hospital_er_where': 'Corewell Ludington',
             'injury': 'None of these', 'has_insurance': True, 'cards': [CARDS['medicaid']],
-            'medicaid_plan': 'Meridian', 'medicaid_member_id': '0012345678',
+            'medicaid_plan_known': 'Meridian',
             'card_medicaid_with_you': "I don't have it with me", 'id_kind': "I don't have it with me"})
         session = self._submit_ok(sid, answers)
         row = PatientCoverage.objects.get(patient=self.patient)
-        self.assertEqual((row.kind, row.rank, row.plan), ('medicaid', 'primary', 'Meridian'))
+        self.assertEqual((row.kind, row.rank, row.plan, row.member_id), ('medicaid', 'primary', 'Meridian', ''))
         self.assertTrue(PatientAddress.objects.filter(patient=self.patient, kind='home').exists())
         self.assertFalse(session.document.labels.filter(name='Registration').exists())
         self._login(self.team_nurse)
@@ -645,6 +766,31 @@ class RegistrationSubmitTests(_RegistrationBase):
             'release_terms': 'I agree', 'copy_email': 'Print it at the front desk'}))
         release = RecordRelease.objects.get(patient=self.patient)
         self.assertEqual((release.recipient_name, release.fax_recipient_id), ('Lakeshore Ortho', entry.id))
+
+
+class CoverageFillerReportTests(_RegistrationBase):
+
+    def test_lists_non_answers_by_field_name_never_by_value(self):
+        def card(kind, rank, **values):
+            return PatientCoverage.objects.create(patient=self.patient, kind=kind, rank=rank, source='check_in',
+                                                  **values)
+        junk = card('other', 'primary', plan='Not with me', member_id='Not with me', group_number='n/a')
+        old = card('medicare', 'reference', plan='Medicare', member_id='123456789A')
+        card('rx', 'rx', plan='SilverScript', member_id='SS 4471 9920')
+        early = card('medicaid', 'secondary', plan='none', member_id='?')
+        PatientCoverage.objects.filter(pk=early.pk).update(updated_at=timezone.now() - datetime.timedelta(days=30))
+        out = io.StringIO()
+        call_command('report_coverage_filler', '--since', str(timezone.localdate() - datetime.timedelta(days=3)),
+                     stdout=out)
+        lines = [json.loads(line) for line in out.getvalue().splitlines()]
+        rows = {r['coverage_id']: r for r in lines if r['kind'] == 'coverage'}
+        self.assertEqual(set(rows), {junk.id, old.id})
+        self.assertEqual(rows[junk.id]['needs_a_look'], ['plan', 'member_id', 'group_number'])
+        self.assertEqual(rows[old.id]['needs_a_look'], ['old_medicare_number'])
+        summary = lines[-1]
+        self.assertEqual((summary['kind'], summary['checked'], summary['needing_a_look']), ('summary', 3, 2))
+        self.assertNotIn('123456789', out.getvalue())
+        self.assertNotIn('Not with me', out.getvalue())
 
 
 class RegistrationStaffRouteTests(_RegistrationBase):

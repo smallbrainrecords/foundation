@@ -127,6 +127,27 @@ def old_medicare_number(value):
     return bool(_OLD_HICN.match(re.sub(r'[\s-]', '', str(value or '')).upper()))
 
 
+# What a patient types when they can't answer: "Not with me", "n/a", "?".
+# Taken as no answer (2026-12-07: a patient with no card typed "Not with me"
+# into the required plan and number boxes, and it was saved as his insurance).
+_FILLER = re.compile(
+    r"^(n/?a|none|no|nope|unknown|not sure|unsure|idk|i don't know|don't know|no idea|not with me|"
+    r"i don't have it( with me)?|don't have it( with me)?|don't have( one)?|not here|at home|home|"
+    r"left it at home|it's at home|forgot( it)?|i forgot( it)?|no card|card at home|\?+|-+|x+|\.+)$")
+
+
+def filler_answer(value):
+    text = re.sub(r'\s+', ' ', str(value or '').replace('\u2019', "'").strip().lower()).strip(' .!')
+    return text == '' or bool(_FILLER.match(text))
+
+
+def member_id_given(value):
+    """A member ID worth keeping: not filler, and with a digit in it (every
+    plan's member IDs have digits; "thme", the last four of "Not with me",
+    does not)."""
+    return not filler_answer(value) and any(ch.isdigit() for ch in str(value))
+
+
 def normalize_zip(raw):
     """"49431" or "49431-1234" from five or nine digits, else None."""
     digits = re.sub(r'\D', '', str(raw or ''))

@@ -901,7 +901,7 @@ def _card_values(kind, answers):
     if kind == 'medicare':
         return {'plan': 'Medicare', 'payer': 'Medicare', 'member_id': answers.get('medicare_member_id', ''),
                 'group_number': '', 'subscriber_name': '', 'subscriber_relationship': ''}
-    plan = answers.get(kind + '_plan', '')
+    plan = answers.get(kind + '_plan') or answers.get(kind + '_plan_known', '')
     mine = answers.get(kind + '_in_your_name') is not False
     dob = None
     if not mine and answers.get(kind + '_subscriber_dob'):
@@ -911,6 +911,51 @@ def _card_values(kind, answers):
             'subscriber_name': '' if mine else answers.get(kind + '_subscriber_name', ''),
             'subscriber_relationship': '' if mine else answers.get(kind + '_subscriber_relationship', ''),
             'subscriber_dob': dob}
+
+
+def _tidy_name(text):
+    return ' '.join(str(text or '').split()).casefold()
+
+
+def _card_details(patient, kind, values, answers, notes):
+    """What the patient could not give is never written over what we have
+    (2026-12-07). Filler ("Not with me", "n/a", a member ID with no digit) is
+    no answer. With no number given, the number on file is kept when the
+    plan is the same one; the group too when the card was not here to ask
+    it. Staff are told what to do: copy the number from the picture, or ask
+    for the card. Notes never carry a member ID."""
+    from emr import check_in_forms as forms
+    title = card_title(kind)
+    here = answers.get('card_%s_with_you' % kind) == 'Take a picture'
+    if kind != 'medicare' and forms.filler_answer(values['plan']):
+        values['plan'] = values['payer'] = ''
+    if values['group_number'] and forms.filler_answer(values['group_number']):
+        values['group_number'] = ''
+    typed = values['member_id']
+    if forms.member_id_given(typed):
+        return
+    values['member_id'] = ''
+    row = PatientCoverage.objects.filter(patient=patient, kind=kind).order_by('-active', '-id').first()
+    on_file = row is not None and forms.member_id_given(row.member_id)
+    same_plan = on_file and (kind == 'medicare' or not values['plan']
+                             or _tidy_name(values['plan']) == _tidy_name(row.plan or row.payer))
+    if same_plan:
+        values['member_id'] = row.member_id
+        if not values['plan'] or not here:                    # the record's spelling, typed from the card
+            values['plan'], values['payer'] = row.plan, row.payer
+        if not here:
+            values['group_number'] = row.group_number
+    if here:
+        notes.append('%s: number not typed; %s' % (
+            title, 'the number on file was kept, check it against the picture' if same_plan
+            else 'copy it from the picture'))
+    elif not same_plan:
+        named = values['plan'] if kind != 'medicare' else ''
+        if on_file and named:
+            notes.append('%s: they named %s, the record had %s; no number for it, ask them to bring the card' % (
+                title, named, row.plan or row.payer or 'another plan'))
+        else:
+            notes.append('%s: no number on file, ask them to bring the card' % title)
 
 
 def _old_medicare_number(patient, values, notes):
@@ -948,6 +993,8 @@ def _record_coverage(session, definition, answers, now, notes):
         if answers.get('supplement_ask') == 'Yes':
             carried.add('supplement')
         values = {kind: _card_values(kind, answers) for kind in carried}
+        for kind in sorted(carried, key=CARD_KINDS.index):
+            _card_details(patient, kind, values[kind], answers, notes)
         if 'medicare' in carried:
             _old_medicare_number(patient, values['medicare'], notes)
         write_cards(patient, carried, values, now, 'check_in')

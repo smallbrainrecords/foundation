@@ -14786,6 +14786,7 @@ class CommandStampSweepTests(TestCase):
         'problem_stats': 'read-only report',
         'replay_todo_suggestions': 'read-only report',
         'report_chart_access': 'read-only report',
+        'report_coverage_filler': 'read-only report',
         'report_document_renames': 'read-only report',
         'report_search_list_timing': 'read-only report',
         'screening_from_check_ins': 'screening rows, which no chart copy holds (the app reads the screening list)',

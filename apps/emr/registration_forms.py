@@ -252,26 +252,57 @@ def _carries(kind):
 
 def _card_page(kind, title, plan_label=None, plan_help=None, id_label='Member ID', group=False, back=True,
                subscriber=False, read_rx=False):
-    """One card: its plan name and number (asked only when the patient just
-    said they carry it) and its picture (asked then, and also when nothing
-    changed but the picture on file is missing or over a year old:
-    `ctx.photo_due_<kind>`)."""
+    """One card. "Let's take a picture of this card." comes first (2026-12-07):
+    the number came first and was required, so a patient without the card
+    typed "Not with me" into it, and one with a pre-2018 Medicare card could
+    not go on. Now:
+      - card in hand: its pictures, then the plan name (required, it is
+        printed on the card), the number and the group number. The number is
+        optional (owner 2026-12-07): staff copy it from the picture.
+      - no card: the plan name "if you know it" (`<kind>_plan_known`,
+        optional) and no number; what is on file is kept.
+    Whose name the insurance is in is asked either way. The picture is also
+    asked when nothing changed but the picture on file is missing or over a
+    year old (`ctx.photo_due_<kind>`); then nothing else is.
+
+    Order matters: the iPad and the server decide what shows field by field
+    in page order, so the card question must come before what depends on it."""
     has = _carries(kind)
-    fields = []
+    with_you = 'card_%s_with_you' % kind
+    in_hand = {'all': [has, {'key': with_you, 'equals': TAKE_PICTURE}]}
+    not_here = {'all': [has, {'key': with_you, 'equals': NOT_WITH_ME}]}
+    front = {'key': 'card_%s_front' % kind, 'type': 'card_photo', 'required': True, 'side': 'front',
+             'show_if': {'key': with_you, 'equals': TAKE_PICTURE},
+             'label': 'The front of the card', 'help': 'Hold the front of the card up to the camera.'}
+    if read_rx:
+        front['read_rx'] = True
+    fields = [{'key': with_you, 'type': 'choice', 'required': True,
+               'label': "Let's take a picture of this card.", 'options': [TAKE_PICTURE, NOT_WITH_ME]}, front]
+    if back:
+        fields.append({'key': 'card_%s_back' % kind, 'type': 'card_photo', 'required': False, 'side': 'back',
+                       'show_if': _answered('card_%s_front' % kind), 'label': 'Now the back',
+                       'help': 'Turn the card over.'})
     if plan_label:
-        fields.append({'key': kind + '_plan', 'type': 'text', 'required': True, 'max_length': 200, 'show_if': has,
-                       'prefill': 'reg', 'label': plan_label})
+        fields.append({'key': kind + '_plan', 'type': 'text', 'required': True, 'max_length': 200,
+                       'show_if': in_hand, 'prefill': 'reg', 'label': plan_label})
+        known = {'key': kind + '_plan_known', 'type': 'text', 'required': False, 'max_length': 200,
+                 'show_if': not_here, 'label': plan_label + ' (if you know it)'}
         if plan_help:
             fields[-1]['help'] = plan_help
-    number = {'key': kind + '_member_id', 'type': 'text', 'required': True, 'max_length': 60, 'show_if': has,
-              'mask': True, 'label': id_label, 'help': 'Exactly as it is on the card.'}
+            known['help'] = plan_help
+        fields.append(known)
+    number = {'key': kind + '_member_id', 'type': 'text', 'required': False, 'max_length': 60, 'show_if': in_hand,
+              'mask': True, 'label': id_label,
+              'help': 'Exactly as it is on the card. If it is hard to read, leave it: we will copy it from the '
+                      'picture.'}
     if kind == 'medicare':
         number['format'] = 'mbi'
-        number['help'] = 'The 11 letters and numbers on the red, white and blue card.'
+        number['help'] = ('The 11 letters and numbers on the red, white and blue card. If it is hard to read, '
+                          'leave it: we will copy it from the picture.')
     fields.append(number)
     if group:
-        fields.append({'key': kind + '_group', 'type': 'text', 'required': False, 'max_length': 60, 'show_if': has,
-                       'prefill': 'reg', 'label': 'Group number (if there is one)'})
+        fields.append({'key': kind + '_group', 'type': 'text', 'required': False, 'max_length': 60,
+                       'show_if': in_hand, 'prefill': 'reg', 'label': 'Group number (if there is one)'})
     if subscriber:
         mine = kind + '_in_your_name'
         other = {'all': [has, {'key': mine, 'equals': False}]}
@@ -286,18 +317,6 @@ def _card_page(kind, title, plan_label=None, plan_help=None, id_label='Member ID
             {'key': kind + '_subscriber_relationship', 'type': 'choice', 'required': True, 'show_if': other,
              'label': 'They are your…', 'options': SUBSCRIBER_RELATIONSHIPS},
         ]
-    with_you = 'card_%s_with_you' % kind
-    front = {'key': 'card_%s_front' % kind, 'type': 'card_photo', 'required': True, 'side': 'front',
-             'show_if': {'key': with_you, 'equals': TAKE_PICTURE},
-             'label': 'The front of the card', 'help': 'Hold the front of the card up to the camera.'}
-    if read_rx:
-        front['read_rx'] = True
-    fields += [{'key': with_you, 'type': 'choice', 'required': True,
-                'label': "Let's take a picture of this card.", 'options': [TAKE_PICTURE, NOT_WITH_ME]}, front]
-    if back:
-        fields.append({'key': 'card_%s_back' % kind, 'type': 'card_photo', 'required': False, 'side': 'back',
-                       'show_if': _answered('card_%s_front' % kind), 'label': 'Now the back',
-                       'help': 'Turn the card over.'})
     return {'title': title, 'fields': fields,
             'show_if': {'any': [has, {'all': [_UNCHANGED, {'key': 'ctx.photo_due_' + kind, 'equals': True}]}]}}
 
