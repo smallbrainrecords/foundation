@@ -167,8 +167,16 @@ class RegistrationFormDefinitionTests(SimpleTestCase):
         Insurance and address form's own, shown only while registration is on."""
         checkin = forms.FORMS['checkin']
         keys = [f['key'] for f in forms.fields(checkin)]
-        for key in ('hospital_er', 'hospital_er_where', 'insurance_changed', 'cards', 'address_same', 'injury'):
+        for key in ('hospital_er', 'hospital_er_where', 'insurance_changed', 'cards', 'address_same'):
             self.assertIn(key, keys)
+        # Owner 2026-12-09: no car accident / work injury question on any form.
+        self.assertNotIn('injury', keys)
+        self.assertNotIn('injury', {f['key'] for f in forms.fields(forms.FORMS['coverage'])})
+        # A form open on an iPad when the question went still sends it: dropped, not refused.
+        kept = forms.clean_answers(checkin, {'reason': 'Cough', 'injury': 'None of these'}, {}, partial=True)
+        self.assertNotIn('injury', kept)
+        with self.assertRaises(forms.AnswerError):
+            forms.clean_answers(checkin, {'reason': 'Cough', 'made_up': 1}, {}, partial=True)
         coverage = {f['key'] for f in forms.fields(forms.FORMS['coverage'])}
         self.assertTrue(coverage <= set(keys))
         off = forms.visible(checkin, {'reason': 'Cough', 'hospital_er': True}, {'has_coverage': True})[0]

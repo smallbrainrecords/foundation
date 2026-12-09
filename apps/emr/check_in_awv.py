@@ -406,10 +406,13 @@ AWV = {
                  'options': ['Never', 'Monthly or less', '2-4 times a month', '2-3 times a week',
                              '4 or more times a week'], 'scores': [0, 1, 2, 3, 4]},
                 {'key': 'auditc_2', 'type': 'choice', 'required': False, 'show_if': _never_skip('auditc_1'),
-                 'label': 'How many standard drinks containing alcohol do you have on a typical day?',
+                 # Owner 2026-12-09: "on a typical day" read as every day. Same
+                 # choices and scores, so the AUDIT-C score is unchanged.
+                 'label': 'On a day when you drink, how many drinks do you usually have?',
+                 'help': 'One drink is a 12 oz beer, a 5 oz glass of wine, or 1½ oz of liquor.',
                  'options': ['1 or 2', '3 or 4', '5 or 6', '7 to 9', '10 or more'], 'scores': [0, 1, 2, 3, 4]},
                 {'key': 'auditc_3', 'type': 'choice', 'required': False, 'show_if': _never_skip('auditc_1'),
-                 'label': 'How often do you have six or more drinks on one occasion?',
+                 'label': 'How often do you have 6 or more drinks at one time?',
                  'options': ['Never', 'Less than monthly', 'Monthly', 'Weekly', 'Daily or almost daily'],
                  'scores': [0, 1, 2, 3, 4]},
                 {'key': 'cannabis', 'type': 'choice', 'required': False,

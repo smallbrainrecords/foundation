@@ -806,6 +806,13 @@ class AnswerError(ValueError):
         self.field = field
 
 
+# Questions taken off the forms. An iPad that had a form open when one was
+# removed, or a draft saved before, still sends its answer: it is dropped,
+# never refused, so the patient can still send the form. `injury` (car
+# accident / work injury) was removed 2026-12-09.
+RETIRED_FIELDS = frozenset({'injury'})
+
+
 def clean_answers(definition, raw, context=None, prefill=None, partial=False):
     """The answers the server keeps: known fields only, each the right type,
     hidden ones dropped, phone and email normalized. Raises AnswerError
@@ -814,6 +821,7 @@ def clean_answers(definition, raw, context=None, prefill=None, partial=False):
     if not isinstance(raw, dict):
         raise AnswerError('not_an_object')
     by_key = {f['key']: f for f in fields(definition)}
+    raw = {k: v for k, v in raw.items() if not (k in RETIRED_FIELDS and k not in by_key)}
     for key in raw:
         if key not in by_key:
             raise AnswerError('unknown_field', key)

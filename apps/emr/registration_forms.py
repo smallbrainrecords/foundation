@@ -362,13 +362,9 @@ def insurance_pages():
     ]
 
 
-INJURY = {'key': 'injury', 'type': 'choice', 'required': True,
-          'label': 'Is today’s visit because of…',
-          'options': ['A car accident', 'A work injury', 'Another injury someone else may be responsible for',
-                      'None of these'],
-          'flag_if': {'any_of': ['A car accident', 'A work injury',
-                                 'Another injury someone else may be responsible for']},
-          'flag_label': 'Injury: check who pays (no-fault auto, workers’ compensation)'}
+# The injury question ("Is today's visit because of a car accident, a work
+# injury…") was removed 2026-12-09 (owner: "we don't need the accident
+# questions"). Answers already filed keep the key `injury`; nothing reads it.
 WHO_BROUGHT = [
     {'key': 'who_brought', 'type': 'choice', 'required': True, 'show_if': MINOR,
      'label': 'Who brought {first_name} today?', 'options_from': 'who_brought_options',
@@ -449,7 +445,7 @@ COVERAGE = {
     'min_app_build': REGISTRATION_MIN_APP_BUILD,
     'photo': None,
     'pages': insurance_pages() + [
-        {'title': "Today's visit", 'fields': [INJURY] + WHO_BROUGHT},
+        {'title': "Today's visit", 'fields': WHO_BROUGHT},
     ] + visit_pages(),
     'done': 'Thank you.',
 }
@@ -1169,12 +1165,12 @@ def _gated(page, rule):
 
 
 def checkin_pages(pages):
-    """Check-in's own pages with the every-visit questions added: the injury
-    question on "Today's visit", "Since your last visit" after it, and the
+    """Check-in's own pages with the every-visit questions added: who brought
+    a minor on "Today's visit", "Since your last visit" after it, and the
     insurance, photo ID, address and pharmacy pages before "Anything else"."""
     pages = [dict(p) for p in pages]
     first, last = pages[0], pages[-1]
-    first['fields'] = list(first['fields']) + [dict(INJURY, show_if=_REG_ON)] + [
+    first['fields'] = list(first['fields']) + [
         dict(f, show_if={'all': [_REG_ON, f['show_if']]}) for f in WHO_BROUGHT]
     middle = [_gated(p, _REG_ON) for p in insurance_pages() + visit_pages() + [PHARMACY]]
     return [first, SINCE_LAST_VISIT] + pages[1:-1] + middle + [last]
