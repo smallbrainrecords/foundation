@@ -10758,6 +10758,20 @@ class CheckInDeviceTests(_CheckInBase):
 class CheckInSendTests(_CheckInBase):
     """Sending a form to an iPad."""
 
+    def test_the_app_can_send_without_a_csrf_token(self):
+        """The app sends no CSRF token and the server's CSRF check is on, so
+        the send route must be exempt. Django's test client skips the check;
+        this one makes it, as production does. On 2026-12-09 a helper was
+        added between the route and its `@csrf_exempt`: every send answered
+        403, which the app reads as "You are signed out"."""
+        app = Client(enforce_csrf_checks=True)
+        self.assertTrue(app.login(username=self.team_nurse.username, password='top_secret'))
+        response = app.post('/api/patient/%d/checkin' % self.patient.id,
+                            data=json.dumps({'device_id': self.device_id, 'form_key': 'checkin',
+                                             'client_uuid': 'app-send-without-csrf'}),
+                            content_type='application/json')
+        self.assertEqual(response.status_code, 200, response.content)
+
     def test_staff_without_the_chart_and_patients_get_404(self):
         self.assertEqual(self._send(sender=self.stranger_nurse).status_code, 404)
         self.client.logout()

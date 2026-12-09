@@ -22,6 +22,30 @@ class RouteTableTests(TestCase):
     def test_only_these_routes_are_mounted(self):
         self.assertEqual({str(p.pattern) for p in get_resolver().url_patterns}, self.MOUNTED)
 
+    # Routes under /api/ that may go without `@csrf_exempt`: they answer GET
+    # alone, which the CSRF check never refuses.
+    GET_ONLY_WITHOUT_CSRF_EXEMPT = {'apps.mobile_api.views.get_snomed_to_icd10'}
+
+    def test_every_api_route_skips_the_csrf_check(self):
+        """The app sends no CSRF token and the server's CSRF check is on, so
+        an /api/ route without `@csrf_exempt` refuses every POST with 403,
+        which the app reads as "You are signed out". Django's test client
+        skips the check, so no route test notices. That is how check-in
+        sending went down on 2026-12-09: a helper function was added between
+        the send route and its decorator, and the exemption went to the
+        helper."""
+        def walk(patterns, prefix=''):
+            for pattern in patterns:
+                if hasattr(pattern, 'url_patterns'):
+                    yield from walk(pattern.url_patterns, prefix + str(pattern.pattern))
+                else:
+                    yield prefix + str(pattern.pattern), pattern.callback
+
+        missing = {'%s.%s' % (callback.__module__, callback.__name__)
+                   for route, callback in walk(get_resolver().url_patterns)
+                   if route.startswith('^api/') and not getattr(callback, 'csrf_exempt', False)}
+        self.assertEqual(missing, self.GET_ONLY_WITHOUT_CSRF_EXEMPT)
+
     def test_retired_web_paths_are_gone_for_everyone(self):
         user = User.objects.create_user('someone', password='invented-pass-1')
         UserProfile.objects.create(user=user, role='admin')

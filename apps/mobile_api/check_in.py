@@ -1736,7 +1736,6 @@ def _sessions_reply(sessions, already):
     return JsonResponse({'success': True, 'already': already, 'session': rows[0], 'sessions': rows})
 
 
-@csrf_exempt
 def _checkin_filed_today(patient, now):
     """A Check-in this patient finished today, the clinic's day."""
     start = timezone.make_aware(datetime.datetime.combine(timezone.localdate(now), datetime.time.min))
@@ -1744,6 +1743,10 @@ def _checkin_filed_today(patient, now):
                                          submitted_at__gte=start).exists()
 
 
+# Keep `@csrf_exempt` directly on the route: the app sends no CSRF token.
+# A helper added between the two on 2026-12-08 took the exemption, and every
+# send answered 403 until the next deploy (`test_every_api_route_skips_the_csrf_check`).
+@csrf_exempt
 @login_required
 def mobile_check_in_send(request, patient_id):
     """POST {device_id, form_keys: [..] (or form_key), client_uuid,
