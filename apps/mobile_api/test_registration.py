@@ -16,7 +16,9 @@ from emr import check_in_forms as forms
 from emr import registration, registration_forms
 from emr.models import (CheckInDevice, CheckInSession, ConsentRecord, ContactPreference, Document, FaxRecipient,
                         MinorCareAdult, OpenEMRPatientLink, OpenEMRSyncItem, PatientAddress, PatientAdvocate,
-                        PatientCoverage, PatientParent, PhotoIdRecord, RecordRelease, SharingContact)
+                        PatientCoverage, PatientParent, PatientPharmacy, PhotoIdRecord, RecordRelease,
+                        SharingContact)
+from emr import pharmacies
 
 from .tests import _HandOffBase, _jpeg
 
@@ -646,7 +648,8 @@ class RegistrationSubmitTests(_RegistrationBase):
             'hospital_er_kind': 'An emergency room visit', 'hospital_er_where': 'Corewell Ludington',
             'injury': 'None of these', 'has_insurance': True, 'cards': [CARDS['medicaid']],
             'medicaid_plan_known': 'Meridian',
-            'card_medicaid_with_you': "I don't have it with me", 'id_kind': "I don't have it with me"})
+            'card_medicaid_with_you': "I don't have it with me", 'id_kind': "I don't have it with me",
+            'pharmacy_pick': pharmacies.NO_LOCAL, 'mail_order': False})
         session = self._submit_ok(sid, answers)
         row = PatientCoverage.objects.get(patient=self.patient)
         self.assertEqual((row.kind, row.rank, row.plan, row.member_id), ('medicaid', 'primary', 'Meridian', ''))
@@ -1203,3 +1206,140 @@ class RegistrationOutboxCommandTests(_RegistrationBase):
         self.assertEqual((summary['queued'], summary['sent']), (1, 0))
         self.assertIn('no OpenEMR server-to-server credential', summary['problem'])
         self.assertEqual(OpenEMRSyncItem.objects.get().status, 'queued')
+
+
+class PharmacyListTests(SimpleTestCase):
+    """The area list Check-in offers (owner 2026-12-08)."""
+
+    def test_the_nearest_stores_come_first_and_closed_ones_never(self):
+        ludington = pharmacies.nearby('49431')
+        self.assertEqual(len(ludington), pharmacies.NEARBY_COUNT)
+        self.assertEqual({r['city'] for r in ludington[:3]}, {'Ludington'})
+        self.assertEqual(pharmacies.nearby('49660')[0]['city'], 'Manistee')
+        self.assertEqual(pharmacies.home_zip(''), '49431')                  # no address: the practice
+        self.assertEqual(pharmacies.home_zip('90210'), '49431')             # not in Michigan
+        npis = {r['npi'] for r in pharmacies.area_list()}
+        self.assertNotIn('1548379092', npis)       # Rite Aid, Ludington: closed with every Rite Aid in 2024
+        self.assertNotIn('1164449070', npis)       # Nichols Drug, Scottville: closed
+        self.assertIn('1710992821', npis)          # Walgreens, Ludington
+        self.assertTrue(all(r['name'] and r['address'] and r['city'] for r in pharmacies.area_list()))
+
+    def test_every_choice_reads_differently_and_finds_its_store(self):
+        options, by_option = pharmacies.choices('49431')
+        self.assertEqual(len(set(options)), len(options))
+        for text in options:
+            self.assertEqual(pharmacies.option(pharmacies.find(by_option[text])).split(' 4')[0], text.split(' 4')[0])
+
+    def test_the_insurances_own_mail_order_pharmacy_comes_first(self):
+        self.assertEqual(pharmacies.mail_options(['Humana Gold Plus HMO'])[0], 'CenterWell Pharmacy')
+        self.assertEqual(pharmacies.mail_options(['AARP Medicare Advantage'])[0], 'Optum Home Delivery')
+        self.assertEqual(pharmacies.mail_options(['Aetna Medicare'])[0], 'CVS Caremark Mail Service Pharmacy')
+        self.assertEqual(pharmacies.mail_options(['Cigna'])[0], 'Express Scripts Pharmacy')
+        plain = pharmacies.mail_options(['Blue Care Network'])
+        self.assertEqual(plain, [name for name, _ in pharmacies.MAIL_ORDER])     # no guess
+        self.assertEqual(len(pharmacies.mail_options(['Humana'])), len(pharmacies.MAIL_ORDER))
+
+
+class RegistrationPharmacyTests(_RegistrationBase):
+    """Check-in asks for the pharmacy once and then to confirm it (owner
+    2026-12-08); staff can set it on My Data."""
+
+    VISIT = {'reason': 'Cough', 'meds_changed': False, 'new_allergies': False, 'hospital_er': False,
+             'injury': 'None of these', 'has_insurance': False, 'id_kind': "I don't have it with me",
+             'line1': '12 Oak St', 'city': 'Ludington', 'state': 'mi', 'zip': '49431', 'mail_elsewhere': False}
+
+    def _fields(self, opened):
+        return {f['key']: f for p in opened['form']['pages'] for f in p['fields']}
+
+    def test_check_in_offers_the_nearest_stores_and_keeps_the_choice(self):
+        PatientAddress.objects.create(patient=self.patient, kind='home', line1='12 Oak St', city='Ludington',
+                                      state='MI', zip_code='49431')
+        ids, opened = self._open(['checkin'])
+        self.assertFalse(opened['context']['has_pharmacy'])
+        offered = self._fields(opened)['pharmacy_pick']['options']
+        self.assertEqual(offered[-2:], [pharmacies.SOMEWHERE_ELSE, pharmacies.NO_LOCAL])
+        self.assertEqual(len(offered), pharmacies.NEARBY_COUNT + 2)
+        walgreens = next(o for o in offered if o.startswith('Walgreens · 33 S Pere Marquette'))
+        answers = dict(self.VISIT, address_same='Yes', pharmacy_pick=walgreens, mail_order=True,
+                       mail_order_pick='Amazon Pharmacy')
+        self._submit_ok(ids[0], answers)
+        local = PatientPharmacy.objects.get(patient=self.patient, kind='local')
+        self.assertEqual((local.npi, local.name, local.city, local.source, local.session_id),
+                         ('1710992821', 'Walgreens', 'Ludington', 'check_in', ids[0]))
+        self.assertIsNotNone(local.confirmed_at)
+        status = registration.status(self.patient)
+        self.assertEqual(status['pharmacies']['local']['name'], 'Walgreens')
+        self.assertTrue(status['pharmacies']['local']['on_list'])
+        self.assertEqual(status['pharmacies']['mail']['name'], 'Amazon Pharmacy')
+        self.assertEqual(status['pharmacy_choices']['nearby'][0]['city'], 'Ludington')
+
+        # Next visit: confirm it; mail order stopped.
+        ids = self._sent_ids(['checkin'], client_uuid='rx-2')
+        opened = self._verify(ids[0], dob=self.dob).json()['session']
+        self.assertTrue(opened['context']['has_pharmacy'])
+        fields = self._fields(opened)
+        self.assertEqual(fields['pharmacy_same']['help'], 'Walgreens, 33 S Pere Marquette Hwy, Ludington')
+        self.assertEqual(fields['mail_order_same']['help'], 'Amazon Pharmacy')
+        self._submit_ok(ids[0], dict(self.VISIT, address_same='Yes', pharmacy_same='Yes', mail_order_same='No',
+                                     mail_order=False), client_uuid='rx-sub-2')
+        self.assertEqual(PatientPharmacy.objects.get(patient=self.patient, kind='local').session_id, ids[0])
+        self.assertFalse(PatientPharmacy.objects.get(patient=self.patient, kind='mail').active)
+        self.assertIsNone(registration.status(self.patient)['pharmacies']['mail'])
+
+    def test_a_store_not_on_the_list_is_typed_and_noted_for_staff(self):
+        ids, opened = self._open(['checkin'])
+        self._submit_ok(ids[0], dict(self.VISIT, pharmacy_pick=pharmacies.SOMEWHERE_ELSE,
+                                     pharmacy_other="  Bonser's   Pharmacy, Custer ", mail_order=False))
+        local = PatientPharmacy.objects.get(patient=self.patient, kind='local')
+        self.assertEqual((local.npi, local.name), ('', "Bonser's Pharmacy, Custer"))
+        self.assertFalse(registration.status(self.patient)['pharmacies']['local']['on_list'])
+        notes = json.loads(CheckInSession.objects.get(pk=ids[0]).kiosk_data)['registration_notes']
+        self.assertIn('Pharmacy typed in, not on the list: "Bonser\'s Pharmacy, Custer"', notes)
+        # "I don't use a local pharmacy" ends it; the row stays.
+        ids = self._sent_ids(['checkin'], client_uuid='rx-none')
+        self._verify(ids[0], dob=self.dob)
+        self._submit_ok(ids[0], dict(self.VISIT, address_same='Yes', pharmacy_same='No, it changed',
+                                     pharmacy_pick=pharmacies.NO_LOCAL, mail_order=False), client_uuid='rx-sub-n')
+        self.assertFalse(PatientPharmacy.objects.get(patient=self.patient, kind='local').active)
+
+    def test_a_typed_dont_know_is_not_saved_as_a_pharmacy(self):
+        ids, _ = self._open(['checkin'])
+        self._submit_ok(ids[0], dict(self.VISIT, pharmacy_pick=pharmacies.SOMEWHERE_ELSE,
+                                     pharmacy_other="I don't know", mail_order=True,
+                                     mail_order_pick=pharmacies.ANOTHER_MAIL, mail_order_other='n/a'))
+        self.assertFalse(PatientPharmacy.objects.filter(patient=self.patient).exists())
+        notes = json.loads(CheckInSession.objects.get(pk=ids[0]).kiosk_data)['registration_notes']
+        self.assertTrue(any(n.startswith('Pharmacy not named') for n in notes))
+        self.assertTrue(any(n.startswith('Mail-order pharmacy not named') for n in notes))
+
+    def test_the_mail_order_list_starts_with_the_insurances_own(self):
+        PatientCoverage.objects.create(patient=self.patient, rank='primary', kind='advantage',
+                                       plan='Humana Gold Plus HMO', member_id='H123', source='staff')
+        _, opened = self._open(['checkin'])
+        self.assertEqual(self._fields(opened)['mail_order_pick']['options'][0], 'CenterWell Pharmacy')
+
+    def test_the_page_needs_registration_on(self):
+        ON.disable()
+        self.addCleanup(ON.enable)
+        sid = self._sent_ids(['checkin'], client_uuid='rx-off')[0]
+        opened = self._verify(sid, dob=self.dob).json()['session']
+        shown = forms.visible(opened['form'], {}, opened['context'])[0]
+        self.assertFalse({'pharmacy_pick', 'pharmacy_same', 'mail_order'} & set(shown))
+
+    def test_staff_set_and_remove_the_pharmacy_on_my_data(self):
+        self._login(self.team_nurse)
+        url = '/api/patient/%d/registration/edit' % self.patient.id
+        response = self._post(url, {'type': 'pharmacy', 'kind': 'local', 'npi': '1710992821'})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['pharmacies']['local']['name'], 'Walgreens')
+        row = PatientPharmacy.objects.get(patient=self.patient, kind='local')
+        self.assertEqual((row.source, row.updated_by), ('staff', self.team_nurse))
+        response = self._post(url, {'type': 'pharmacy', 'kind': 'mail', 'name': ' Express Scripts Pharmacy '})
+        self.assertEqual(response.json()['pharmacies']['mail']['name'], 'Express Scripts Pharmacy')
+        response = self._post(url, {'type': 'pharmacy', 'kind': 'local', 'name': 'Bonser\'s Pharmacy',
+                                    'city': 'Custer'})
+        self.assertEqual(response.json()['pharmacies']['local']['npi'], '')
+        self.assertEqual(self._post(url, {'type': 'pharmacy', 'kind': 'local', 'npi': '1548379092'}).json()['field'],
+                         'npi')                                       # a closed store is not on the list
+        self.assertEqual(self._post(url, {'type': 'pharmacy', 'kind': 'local', 'remove': True}).status_code, 200)
+        self.assertIsNone(registration.status(self.patient)['pharmacies']['local'])

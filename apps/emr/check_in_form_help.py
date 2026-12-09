@@ -37,6 +37,8 @@ PATIENT_STAND_INS = {
     'parent_4': '[fourth parent on file]',
     'recipient_line': '[where staff said the records go]',
     'one_year_from_today': '[one year from today]',
+    'pharmacy_line': '[the pharmacy on file]',
+    'mail_pharmacy_line': '[the mail-order pharmacy on file]',
 }
 
 # Used only where `PRACTICE_INFO` leaves a detail empty.
@@ -56,6 +58,8 @@ PRACTICE_STAND_INS = {
 # A field's `options_from` list, as a stand-in option.
 OPTION_STAND_INS = {
     'who_brought_options': ['[each parent and adult on file]'],
+    'nearby_pharmacies': ['[the twelve pharmacies nearest the home address]'],
+    'mail_pharmacies': ["[the mail-order pharmacies, the insurance's own first]"],
 }
 
 _PLACEHOLDER = re.compile(r'\{([a-z][a-z0-9_]*)\}')
@@ -116,8 +120,12 @@ CONTEXT_WORDS = {
     'diabetes': ('the chart has an active diabetes problem and the diabetic eye exam is switched on',
                  'the chart has no active diabetes problem, or the diabetic eye exam is switched off'),
     'ask_where': ('\u201cWhere was it done?\u201d is switched on', '\u201cWhere was it done?\u201d is switched off'),
+    'checkin_today': ('Check-in goes with this form or was filled in today, with registration on',
+                      "Check-in doesn't go with this form and wasn't filled in today, or registration is off"),
     'has_coverage': ('insurance is on file', 'no insurance is on file'),
     'has_address': ('an address is on file', 'no address is on file'),
+    'has_pharmacy': ('a pharmacy is on file', 'no pharmacy is on file'),
+    'has_mail_pharmacy': ('a mail-order pharmacy is on file', 'no mail-order pharmacy is on file'),
     'has_email': ('an email address is on file', 'no email address is on file'),
     'has_emergency': ('an emergency contact is on file', 'no emergency contact is on file'),
     'registration': ('the registration forms are switched on', 'the registration forms are switched off'),

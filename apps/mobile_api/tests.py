@@ -12483,6 +12483,46 @@ class CheckInPhysicalTests(_HandOffBase):
             today = today.replace(day=28)
         return today.replace(year=today.year - years)
 
+    def test_the_wellness_forms_leave_the_visit_questions_to_check_in(self):
+        """Owner 2026-12-08: Check-in asks about hospital stays and changed
+        medicines at every visit, so Medicare wellness and the Yearly
+        physical skip those questions when Check-in goes along or was filled
+        in today, and still ask them when sent without it."""
+        visit = {'hospital_er': True, 'hospital_er_detail': 'Mercy, the ER, in October',
+                 'meds_changed': True, 'meds_changes': 'Stopped metformin'}
+        for key in ('awv', 'physical'):
+            definition = form_defs.form(key)
+            alone = form_defs.visible(definition, visit, {'checkin_today': False, 'has_meds_list': False})[1]
+            self.assertEqual(alone, visit, key)
+            along = form_defs.visible(definition, visit, {'checkin_today': True, 'has_meds_list': False})[1]
+            self.assertEqual(along, {}, key)
+        # Check-in keeps them, and now asks what the stay was for.
+        checkin = [f['key'] for f in form_defs.fields(form_defs.form('checkin'))]
+        for key in ('hospital_er', 'hospital_er_where', 'hospital_er_when', 'hospital_er_why', 'meds_changed',
+                    'meds_changes'):
+            self.assertIn(key, checkin)
+
+        # The send says whether Check-in goes along or was finished today.
+        self._set_patient(dob=self._years_ago(45))
+        dob = self._years_ago(45).isoformat()
+        CheckInDevice.objects.filter(pk=self.device_id).update(app_build=95)
+        context = lambda sid: self._verify(sid, dob=dob).json()['session']['context']   # noqa: E731
+        # Registration off: Check-in doesn't ask about hospital stays, so the
+        # wellness form keeps asking even beside it.
+        self.assertFalse(context(self._sent_ids(['checkin', 'physical'], client_uuid='vq-0')[0])['checkin_today'])
+        practice = {'practice_name': 'Test Family Practice', 'office_phone': '(555) 010-0100',
+                    'practice_fax': '(555) 010-0101', 'physician_name': 'Dr. Test'}
+        with override_settings(REGISTRATION_FORMS_ENABLED=True, PRACTICE_INFO=practice):
+            self.assertFalse(context(self._sent_ids(['physical'], client_uuid='vq-1')[0])['checkin_today'])
+            ids = self._sent_ids(['checkin', 'physical'], client_uuid='vq-2')
+            self.assertTrue(context(ids[0])['checkin_today'])
+            CheckInSession.objects.filter(pk=ids[0]).update(status='submitted', submitted_at=timezone.now())
+            self.assertTrue(context(self._sent_ids(['physical'], client_uuid='vq-3')[0])['checkin_today'])
+            # One finished yesterday doesn't count.
+            CheckInSession.objects.filter(pk=ids[0]).update(
+                submitted_at=timezone.now() - datetime.timedelta(days=1))
+            self.assertFalse(context(self._sent_ids(['physical'], client_uuid='vq-4')[0])['checkin_today'])
+
     def test_the_list_offers_it_with_who_it_is_for(self):
         self._login(self.team_nurse)
         listed = {f['key']: f for f in self.client.get('/api/checkin/devices').json()['forms']}

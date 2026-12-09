@@ -137,6 +137,12 @@ def ages(low, high):
 # name tells staff where to ask for the report. On this form and the Yearly
 # physical, under the same keys.
 _DIABETES = {'key': 'ctx.diabetes', 'equals': True}
+
+# Check-in asks about hospital stays and changed medicines at every visit,
+# so these forms skip those questions when Check-in goes in the same
+# hand-off or was filled in today (owner 2026-12-08). Sent without it, they
+# still ask.
+_NO_CHECKIN = {'not': {'key': 'ctx.checkin_today', 'equals': True}}
 EYE_LAST_OPTIONS = ['In the past year', '1 to 2 years ago', 'More than 2 years ago', 'Never', 'Not sure']
 EYE_EXAM = [
     {'key': 'eye_last', 'type': 'choice', 'required': False, 'show_if': _DIABETES,
@@ -233,7 +239,7 @@ AWV = {
                  'label': 'Would you say that in general your health is:',
                  'options': ['Excellent', 'Very good', 'Good', 'Fair', 'Poor'],
                  'flag_if': {'any_of': ['Poor']}, 'flag_label': 'Rates own health as poor'},
-                {'key': 'hospital_er', 'type': 'yesno', 'required': False,
+                {'key': 'hospital_er', 'type': 'yesno', 'required': False, 'show_if': _NO_CHECKIN,
                  'label': 'Since your last visit here, have you been in the hospital or an emergency room?',
                  'flag_if': {'equals': True}, 'flag_label': 'Hospital or ER visit since last visit'},
                 {'key': 'hospital_er_detail', 'type': 'multiline', 'required': False,
@@ -269,7 +275,7 @@ AWV = {
                           'take it.',
                  'help': 'Tap "Add one" for any medicine, vitamin or supplement that is not on the list.'},
                 {'key': 'meds_changed', 'type': 'yesno', 'required': False,
-                 'show_if': {'not': {'key': 'ctx.has_meds_list', 'equals': True}},
+                 'show_if': {'all': [{'not': {'key': 'ctx.has_meds_list', 'equals': True}}, _NO_CHECKIN]},
                  'label': 'Have any of your medicines changed since your last visit?'},
                 {'key': 'meds_changes', 'type': 'multiline', 'required': False,
                  'show_if': {'key': 'meds_changed', 'equals': True},

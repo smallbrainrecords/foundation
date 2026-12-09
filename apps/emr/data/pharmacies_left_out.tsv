@@ -1,0 +1,14 @@
+# Pharmacies in a Medicare drug plan network that a patient still doesn't fill an ordinary
+# prescription at, kept by hand. Closed stores need no line here: they are in no network
+# (pharmacies_in_networks.txt). Checked 2026-12-08.
+npi	reason	note	source
+1497896351	specialty	Trinity Health Pharmacy - Hackley, 1675 Leahy St: specialty only since 2026-12-01	https://www.trinityhealthmichigan.org/location/trinity-health-pharmacy-hackley
+1649723263	specialty	Walgreens Specialty Pharmacy, 555 Michigan St NE: not a retail store (not on walgreens.com)	https://www.walgreens.com/storelocator/pharmacy/grand-rapids-mi
+1316197379	specialty	Cancer & Hematology Centers of Western Michigan, Norton Shores: the practice's own dispensary	https://npiregistry.cms.hhs.gov/provider-view/1316197379
+1982264826	specialty	Cancer & Hematology Centers of Western Michigan, Holland: the practice's own dispensary	https://npiregistry.cms.hhs.gov/provider-view/1982264826
+1700455276	specialty	Cancer & Hematology Centers of Western Michigan, Grand Rapids: the practice's own dispensary	https://npiregistry.cms.hhs.gov/provider-view/1700455276
+1235257387	specialty	Cancer & Hematology Centers of Western Michigan, Grand Rapids: the practice's own dispensary	https://npiregistry.cms.hhs.gov/provider-view/1235257387
+1225253974	specialty	Cancer & Hematology Centers of Western Michigan, Kenmoor Ave: the practice's own dispensary	https://npiregistry.cms.hhs.gov/provider-view/1225253974
+1841233574	infusion	Trinity Health Infusion Pharmacy - Cathedral Square: home infusion	https://npiregistry.cms.hhs.gov/provider-view/1841233574
+1700321551	specialty	Mercy Health Pharmacy Solutions, 360 Division Ave S: not a walk-in pharmacy	https://npiregistry.cms.hhs.gov/provider-view/1700321551
+1447960299	specialty	Trinity Health Pharmacy Solutions - Grand Rapids: not a walk-in pharmacy	https://npiregistry.cms.hhs.gov/provider-view/1447960299

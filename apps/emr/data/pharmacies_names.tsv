@@ -1,0 +1,10 @@
+# Display names where the registry's is out of date. Checked 2026-12-08 against
+# Trinity Health's own pharmacy pages (trinityhealthmichigan.org/location/...).
+npi	name	source
+1578118006	Trinity Health Pharmacy - North Muskegon	https://www.trinityhealthmichigan.org/location/trinity-health-pharmacy-north-muskegon
+1215078175	Trinity Health Pharmacy - Norton Shores	https://www.trinityhealthmichigan.org/location/trinity-health-pharmacy-norton-shores
+1538619036	Trinity Health Pharmacy - Muskegon Hospital	https://www.trinityhealthmichigan.org/location/trinity-health-pharmacy-muskegon-hospital
+1841231271	Trinity Health Pharmacy - Medical Pavilion	https://www.trinityhealthmichigan.org/location/trinity-health-pharmacy-medical-pavilion
+1821052341	Hometown Pharmacy (Oceana Pharmacy)	https://hometownpharmacy.com/locations/ (Hart, 819 S State St)
+1821106287	Benson Drug Sav-Mor	registry name "BENSON DRUG COMPANY INC.-SAV-MOR"
+1912942111	Hometown Pharmacy (Momber's Pharmacy)	https://hometownpharmacy.com/locations/ (Sparta, 11 S State St)

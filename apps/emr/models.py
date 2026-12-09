@@ -2779,6 +2779,33 @@ class PatientAddress(models.Model):
         unique_together = [('patient', 'kind')]
 
 
+class PatientPharmacy(models.Model):
+    """The pharmacy a patient uses (owner 2026-12-08): kind 'local' (a store
+    from the area list `emr.pharmacies`, by NPI, or one the patient typed
+    when it wasn't there, with no NPI) or 'mail' (a mail-order pharmacy, by
+    name). Check-in asks once, then asks the patient to confirm it at each
+    visit; `confirmed_at` is the last time they did. `active` false = the
+    patient said they no longer use one (the row stays). `source` is
+    'check_in' or 'staff'."""
+    patient = models.ForeignKey(User, related_name='registration_pharmacies', on_delete=models.CASCADE)
+    kind = models.CharField(max_length=10, default='local')
+    npi = models.CharField(max_length=10, blank=True, default='')
+    name = models.CharField(max_length=200, blank=True, default='')
+    address = models.CharField(max_length=200, blank=True, default='')
+    city = models.CharField(max_length=100, blank=True, default='')
+    zip_code = models.CharField(max_length=10, blank=True, default='')
+    phone = models.CharField(max_length=20, blank=True, default='')
+    active = models.BooleanField(default=True)
+    source = models.CharField(max_length=10, default='check_in')
+    session = models.ForeignKey('CheckInSession', null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(default=timezone.now)
+    updated_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+
+    class Meta:
+        unique_together = [('patient', 'kind')]
+
+
 class PatientCoverage(models.Model):
     """One insurance card of a patient. `kind` says which card it is
     (2026-12-05): 'medicare' (the red, white and blue card), 'advantage',

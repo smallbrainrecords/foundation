@@ -1737,6 +1737,13 @@ def _sessions_reply(sessions, already):
 
 
 @csrf_exempt
+def _checkin_filed_today(patient, now):
+    """A Check-in this patient finished today, the clinic's day."""
+    start = timezone.make_aware(datetime.datetime.combine(timezone.localdate(now), datetime.time.min))
+    return CheckInSession.objects.filter(patient=patient, form_key='checkin', status__in=('submitted', 'reviewed'),
+                                         submitted_at__gte=start).exists()
+
+
 @login_required
 def mobile_check_in_send(request, patient_id):
     """POST {device_id, form_keys: [..] (or form_key), client_uuid,
@@ -1847,6 +1854,13 @@ def mobile_check_in_send(request, patient_id):
         'diabetes': screening_check_in.asks_about_eyes(patient.id),
         # "Where was it done?" after a reported screening test.
         'ask_where': screening_check_in.asks_where(),
+        # Check-in asks the hospital and medicine questions at every visit:
+        # the wellness forms skip them when it goes along or was filled in
+        # today (owner 2026-12-08). Only while registration is on, because
+        # Check-in asks about hospital stays only then: a question may be
+        # asked twice, never by neither form.
+        'checkin_today': registration.enabled() and (
+            'checkin' in keys or _checkin_filed_today(patient, now)),
     }
     facts, prefill = None, {}
     if any(d.get('registration') for d in definitions) or (

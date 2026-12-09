@@ -52,10 +52,11 @@ from django.core.files.base import ContentFile
 from django.db.models import Q
 from django.utils import timezone
 
+from emr import pharmacies
 from emr import simple_pdf
 from emr.models import (CheckInSession, ConsentRecord, ContactPreference, Document, FaxRecipient, Label, MinorCareAdult,
                         OpenEMRPatientLink, OpenEMRSyncItem, PatientAddress, PatientAdvocate, PatientCoverage,
-                        PatientParent, PhotoIdRecord, RecordRelease, SharingContact)
+                        PatientParent, PatientPharmacy, PhotoIdRecord, RecordRelease, SharingContact)
 
 LOGGER = logging.getLogger('smallbrain.registration')
 
@@ -449,6 +450,7 @@ def status(patient, now=None):
         due.append({'form': 'teen_private', 'reason': 'Ages 14–17: a private page for the teen', 'tick': False})
 
     addresses = list(PatientAddress.objects.filter(patient=patient).exclude(line1='').order_by('kind'))
+    home_zip = next((a.zip_code for a in addresses if a.kind == 'home'), '')
     current = active_coverages(patient)
     coverages = current + list(PatientCoverage.objects.filter(patient=patient, active=False).order_by('-updated_at'))
     advocate, contact = advocate_row, contact_row
@@ -512,6 +514,14 @@ def status(patient, now=None):
         # The Mac may bring a linked chart's OpenEMR address and insurance in
         # on its own (`auto_import_enabled`). Absent on older servers.
         'openemr_auto_import': auto_import_enabled(),
+        # The pharmacy on file (2026-12-08), and what staff pick from on My
+        # Data: the area list's stores nearest the home address, and the
+        # mail-order pharmacies (the insurance's own first).
+        'pharmacies': {kind: _pharmacy_json(active_pharmacy(patient, kind)) for kind in PHARMACY_KINDS},
+        'pharmacy_choices': {
+            'nearby': [_store_json(r, home_zip) for r in pharmacies.nearby(home_zip, STAFF_PHARMACY_CHOICES)],
+            'mail': pharmacies.mail_options(_plan_texts(current)),
+        },
     }
 
 
@@ -654,6 +664,13 @@ def send_extras(patient, profile, keys, now, recipient=None):
     facts['emergency_line'] = '; '.join(
         ' · '.join(x for x in (p['name'], p['relationship'], p['phone']) if x) for p in emergency)
     facts['address_line'] = address_line(home)
+    # The pharmacy page (2026-12-08): the stores nearest the home address,
+    # kept with the session so the answer is read back against the same list.
+    local, mail = active_pharmacy(patient, 'local'), active_pharmacy(patient, 'mail')
+    facts['nearby_pharmacies'], facts['pharmacy_choices'] = pharmacies.choices(home.zip_code if home else '')
+    facts['mail_pharmacies'] = pharmacies.mail_options(_plan_texts(cards))
+    facts['pharmacy_line'] = pharmacy_line(local)
+    facts['mail_pharmacy_line'] = mail.name if mail else ''
     parents = list(PatientParent.objects.filter(patient=patient, ended_at__isnull=True).order_by('position', 'id'))
     for n, parent in enumerate(parents[:4], start=1):
         facts['parent_%d' % n] = parent.name
@@ -675,6 +692,8 @@ def send_extras(patient, profile, keys, now, recipient=None):
         'id_due': photo_id is None or (photo_id.expires_on is not None and photo_id.expires_on < today) or
         photo_id.document_id is None,
         'has_address': home is not None,
+        'has_pharmacy': local is not None,
+        'has_mail_pharmacy': mail is not None,
         'parent_count': len(parents[:4]) if not minor else 0,
         'has_email': bool(patient.email),
     }
@@ -787,8 +806,131 @@ def record_visit(session, definition, answers, now):
     gets no Registration label; the card and ID pictures it files do."""
     notes = []
     _record_coverage(session, definition, answers, now, notes)
+    _record_pharmacy(session, answers, now, notes)
     _log('registration_visit_recorded', session_id=session.id, notes=len(notes))
     return notes
+
+
+# ---------------------------------------------------------------------------
+# The patient's pharmacy (2026-12-08)
+# ---------------------------------------------------------------------------
+
+PHARMACY_KINDS = ('local', 'mail')
+STAFF_PHARMACY_CHOICES = 30
+PHARMACY_FIELDS = ('npi', 'name', 'address', 'city', 'zip_code', 'phone', 'active')
+
+
+def active_pharmacy(patient, kind):
+    return PatientPharmacy.objects.filter(patient=patient, kind=kind, active=True).exclude(name='').first()
+
+
+def pharmacy_line(row):
+    """'Walgreens, 33 S Pere Marquette Hwy, Ludington'; a typed one is just
+    its name."""
+    if row is None:
+        return ''
+    return ', '.join(x for x in (row.name, row.address, row.city) if x)
+
+
+def _plan_texts(cards):
+    return [text for c in cards for text in (c.plan, c.payer) if text]
+
+
+def _store_values(store):
+    return {'npi': store['npi'], 'name': store['name'], 'address': store['address'], 'city': store['city'],
+            'zip_code': store['zip'], 'phone': store['phone'], 'active': True}
+
+
+def write_pharmacy(patient, kind, values, now, source, user=None, session=None):
+    """Put `values` (PHARMACY_FIELDS) on file as the patient's `kind`
+    pharmacy, confirmed now. Returns the names of the fields that changed."""
+    row = PatientPharmacy.objects.filter(patient=patient, kind=kind).first() or \
+        PatientPharmacy(patient=patient, kind=kind)
+    full = {name: '' for name in PHARMACY_FIELDS if name != 'active'}
+    full.update(values)
+    full.setdefault('active', True)
+    changed = _set(row, full)
+    row.source, row.confirmed_at, row.updated_at, row.updated_by = source, now, now, user
+    if session is not None:
+        row.session = session
+    row.save()
+    return changed
+
+
+def _end_pharmacy(patient, kind, now, source, user=None, session=None):
+    """The patient no longer uses one: the row stays, inactive."""
+    row = active_pharmacy(patient, kind)
+    if row is None:
+        return []
+    row.active, row.source, row.confirmed_at, row.updated_at, row.updated_by = False, source, now, now, user
+    if session is not None:
+        row.session = session
+    row.save()
+    return ['active']
+
+
+def _confirm_pharmacy(patient, kind, now, session):
+    row = active_pharmacy(patient, kind)
+    if row is not None:
+        row.confirmed_at, row.session = now, session
+        row.save(update_fields=['confirmed_at', 'session'])
+
+
+def _record_pharmacy(session, answers, now, notes):
+    """What Check-in's pharmacy page says. A store chosen from the list is
+    found again by the option the patient tapped, against the list that was
+    sent with the form (`pharmacy_choices`), never by matching names. A typed
+    "don't know" is not a pharmacy: nothing is written, and staff are told."""
+    from emr import check_in_forms as forms
+    patient = session.patient
+    facts = _dict(session.kiosk_data).get('facts') or {}
+    if answers.get('pharmacy_same') == 'Yes':
+        _confirm_pharmacy(patient, 'local', now, session)
+    pick = answers.get('pharmacy_pick')
+    if pick == pharmacies.NO_LOCAL:
+        _end_pharmacy(patient, 'local', now, 'check_in', session=session)
+    elif pick == pharmacies.SOMEWHERE_ELSE:
+        typed = ' '.join(str(answers.get('pharmacy_other') or '').split())[:200]
+        if forms.filler_answer(typed):
+            notes.append('Pharmacy not named ("%s"): ask which one at the desk' % typed)
+        else:
+            write_pharmacy(patient, 'local', {'name': typed}, now, 'check_in', session=session)
+            notes.append('Pharmacy typed in, not on the list: "%s"' % typed)
+    elif pick:
+        store = pharmacies.find((facts.get('pharmacy_choices') or {}).get(pick))
+        if store is None:
+            notes.append('The pharmacy chosen on the iPad could not be found again: ask which one at the desk')
+        else:
+            write_pharmacy(patient, 'local', _store_values(store), now, 'check_in', session=session)
+
+    if answers.get('mail_order_same') == 'Yes':
+        _confirm_pharmacy(patient, 'mail', now, session)
+    if answers.get('mail_order') is False:
+        _end_pharmacy(patient, 'mail', now, 'check_in', session=session)
+    elif answers.get('mail_order') is True:
+        choice = answers.get('mail_order_pick') or ''
+        name = ' '.join(str(answers.get('mail_order_other') or '').split()) if choice == pharmacies.ANOTHER_MAIL \
+            else choice
+        if forms.filler_answer(name):
+            notes.append('Mail-order pharmacy not named ("%s"): ask which one at the desk' % name)
+        else:
+            write_pharmacy(patient, 'mail', {'name': name[:200]}, now, 'check_in', session=session)
+
+
+def _pharmacy_json(row):
+    if row is None:
+        return None
+    return {'npi': row.npi, 'name': row.name, 'address': row.address, 'city': row.city, 'zip': row.zip_code,
+            'phone': row.phone, 'on_list': bool(row.npi and pharmacies.find(row.npi)), 'source': row.source,
+            'confirmed_at': _iso(row.confirmed_at), 'updated_at': _iso(row.updated_at),
+            'updated_by': _display(row.updated_by) if row.updated_by_id else None}
+
+
+def _store_json(store, home_zip):
+    distance = pharmacies.miles(pharmacies.home_zip(home_zip), store['zip'])
+    return {'npi': store['npi'], 'name': store['name'], 'address': store['address'], 'city': store['city'],
+            'zip': store['zip'], 'phone': store['phone'],
+            'miles': round(distance, 1) if distance is not None else None}
 
 
 def _storage_image(kiosk, field_key):
@@ -1447,6 +1589,25 @@ def staff_edit(patient, body, user, now=None):
             enqueue(patient, 'address', _values(row, ADDRESS_FIELDS) | {'kind': where}, changed)
     elif kind == 'coverage' and body.get('kind'):
         changed = _staff_card(patient, body, user, now)
+    elif kind == 'pharmacy':
+        # {type: 'pharmacy', kind: local|mail, npi? | name?, remove?}: a store
+        # from the area list by NPI, or a name typed in.
+        which = body.get('kind') or 'local'
+        if which not in PHARMACY_KINDS:
+            raise EditRefused('bad_value', 'kind')
+        if body.get('remove') is True:
+            changed = _end_pharmacy(patient, which, now, 'staff', user)
+        elif which == 'local' and body.get('npi'):
+            store = pharmacies.find(str(body.get('npi')))
+            if store is None:
+                raise EditRefused('bad_value', 'npi')
+            changed = write_pharmacy(patient, 'local', _store_values(store), now, 'staff', user)
+        else:
+            values = {'name': _text(body, 'name', 200, required=True)}
+            if which == 'local':
+                values.update(address=_text(body, 'address', 200), city=_text(body, 'city', 100),
+                              phone=_text(body, 'phone', 20))
+            changed = write_pharmacy(patient, which, values, now, 'staff', user)
     elif kind == 'emergency':
         raw = body.get('contacts')
         if not isinstance(raw, list) or len(raw) > MAX_EMERGENCY:

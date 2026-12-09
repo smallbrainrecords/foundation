@@ -36,6 +36,8 @@ SIGNERS_MINOR = ['Legal parent', 'Court-appointed guardian', 'Foster parent', 'O
 COPY_WITH_EMAIL = ['Email it to me', 'Print it at the front desk', 'No thanks']
 COPY_NO_EMAIL = ['Print it at the front desk', 'No thanks']
 
+from emr import pharmacies  # noqa: E402 (a plain module: no models, no forms)
+
 MINOR = {'key': 'ctx.minor', 'equals': True}
 NOT_MINOR = {'not': {'key': 'ctx.minor', 'equals': True}}
 
@@ -1113,6 +1115,49 @@ SINCE_LAST_VISIT = {
         {'key': 'hospital_er_when', 'type': 'text', 'required': False, 'max_length': 100,
          'show_if': {'key': 'hospital_er', 'equals': True}, 'label': 'About when?',
          'help': 'For example, "two weeks ago" or "in October".'},
+        # The wellness forms asked "what for" and now leave the question to
+        # Check-in (owner 2026-12-08).
+        {'key': 'hospital_er_why', 'type': 'text', 'required': False, 'max_length': 200,
+         'show_if': {'key': 'hospital_er', 'equals': True}, 'label': 'What was it for?',
+         'help': 'A few words are enough.'},
+    ],
+}
+
+
+# The pharmacy (owner 2026-12-08): asked once, then confirmed at each visit
+# like the address. The stores offered are the twelve on the area list
+# nearest the home address (`emr.pharmacies`); the mail-order list puts the
+# insurance's own pharmacy first.
+_PHARMACY_PICK = {'any': [{'not': {'key': 'ctx.has_pharmacy', 'equals': True}},
+                          {'key': 'pharmacy_same', 'equals': 'No, it changed'}]}
+_MAIL_ORDER_ASK = {'any': [{'not': {'key': 'ctx.has_mail_pharmacy', 'equals': True}},
+                           {'key': 'mail_order_same', 'equals': 'No'}]}
+
+PHARMACY = {
+    'title': 'Your pharmacy',
+    'fields': [
+        {'key': 'pharmacy_same', 'type': 'choice', 'required': True,
+         'show_if': {'key': 'ctx.has_pharmacy', 'equals': True},
+         'label': 'Is this still your pharmacy?', 'help': '{pharmacy_line}',
+         'options': ['Yes', 'No, it changed']},
+        {'key': 'pharmacy_pick', 'type': 'choice', 'required': True, 'show_if': _PHARMACY_PICK,
+         'label': 'Which pharmacy do you use?', 'help': 'The nearest are first.',
+         'options_from': 'nearby_pharmacies', 'options_tail': [pharmacies.SOMEWHERE_ELSE, pharmacies.NO_LOCAL]},
+        {'key': 'pharmacy_other', 'type': 'text', 'required': True, 'max_length': 200,
+         'show_if': {'key': 'pharmacy_pick', 'equals': pharmacies.SOMEWHERE_ELSE},
+         'label': 'Which pharmacy?', 'help': 'Its name and town are enough.'},
+        {'key': 'mail_order_same', 'type': 'choice', 'required': True,
+         'show_if': {'key': 'ctx.has_mail_pharmacy', 'equals': True},
+         'label': 'Do you still get medicines by mail from this pharmacy?', 'help': '{mail_pharmacy_line}',
+         'options': ['Yes', 'No']},
+        {'key': 'mail_order', 'type': 'yesno', 'required': True, 'show_if': _MAIL_ORDER_ASK,
+         'label': 'Do you get any of your medicines by mail?'},
+        {'key': 'mail_order_pick', 'type': 'choice', 'required': True,
+         'show_if': {'key': 'mail_order', 'equals': True}, 'label': 'Which mail-order pharmacy?',
+         'options_from': 'mail_pharmacies', 'options_tail': [pharmacies.ANOTHER_MAIL]},
+        {'key': 'mail_order_other', 'type': 'text', 'required': True, 'max_length': 200,
+         'show_if': {'key': 'mail_order_pick', 'equals': pharmacies.ANOTHER_MAIL},
+         'label': 'Which one?', 'help': 'Its name is enough.'},
     ],
 }
 
@@ -1126,12 +1171,12 @@ def _gated(page, rule):
 def checkin_pages(pages):
     """Check-in's own pages with the every-visit questions added: the injury
     question on "Today's visit", "Since your last visit" after it, and the
-    insurance, photo ID and address pages before "Anything else"."""
+    insurance, photo ID, address and pharmacy pages before "Anything else"."""
     pages = [dict(p) for p in pages]
     first, last = pages[0], pages[-1]
     first['fields'] = list(first['fields']) + [dict(INJURY, show_if=_REG_ON)] + [
         dict(f, show_if={'all': [_REG_ON, f['show_if']]}) for f in WHO_BROUGHT]
-    middle = [_gated(p, _REG_ON) for p in insurance_pages() + visit_pages()]
+    middle = [_gated(p, _REG_ON) for p in insurance_pages() + visit_pages() + [PHARMACY]]
     return [first, SINCE_LAST_VISIT] + pages[1:-1] + middle + [last]
 
 
