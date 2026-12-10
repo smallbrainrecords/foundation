@@ -9749,7 +9749,8 @@ class DocumentEditTests(_FaxReviewBase):
             document_name='Home health order', author=self.attending, patient=self.patient)
 
     def _edit(self, doc=None, patient=None, client_uuid='edit-1', signed=False, text_count=1,
-              pages='[1]', content=b'%PDF-1.4 edited', base_file=None, signature_of=None, removed_pages=None):
+              pages='[1]', content=b'%PDF-1.4 edited', base_file=None, signature_of=None, removed_pages=None,
+              rotated_pages=None):
         from django.core.files.uploadedfile import SimpleUploadedFile
         doc = doc or self.chart_doc
         patient = patient or self.patient
@@ -9763,6 +9764,8 @@ class DocumentEditTests(_FaxReviewBase):
             data['signature_of'] = str(signature_of)
         if removed_pages is not None:
             data['removed_pages'] = removed_pages
+        if rotated_pages is not None:
+            data['rotated_pages'] = rotated_pages
         return self.client.post(f'/api/patient/{patient.id}/document/{doc.id}/edit', data=data)
 
     def _restore(self, edit_id, client_uuid='restore-1', base_file=None, patient=None):
@@ -9883,6 +9886,38 @@ class DocumentEditTests(_FaxReviewBase):
         self.assertTrue(default_storage.exists(before))
         self.assertIn('Removed pages 2, 3 of Home health order',
                       list(ProblemActivity.objects.values_list('activity', flat=True)))
+
+    def test_rotating_pages_is_its_own_change_and_clears_the_text(self):
+        from django.core.files.storage import default_storage
+        from emr.models import DocumentEdit
+        self.chart_doc.extracted_text = 'sideways garbage'
+        self.chart_doc.save()
+        before = self.chart_doc.document.name
+        self._login(self.team_nurse)
+        response = self._edit(text_count=0, pages='[]', rotated_pages='[3, 1]', content=b'%PDF-1.4 upright')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((response.json()['edit']['kind'], response.json()['edit']['pages']), ('rotate', [1, 3]))
+        self.chart_doc.refresh_from_db()
+        self.assertIsNone(self.chart_doc.extracted_text)
+        edit = DocumentEdit.objects.get(document=self.chart_doc)
+        self.assertEqual((edit.kind, edit.previous_file), ('rotate', before))
+        self.assertTrue(default_storage.exists(before))
+        self.assertIn('Rotated pages 1, 3 of Home health order',
+                      list(ProblemActivity.objects.values_list('activity', flat=True)))
+
+    def test_rotating_and_removing_in_one_change_says_both(self):
+        self._login(self.team_nurse)
+        response = self._edit(text_count=0, pages='[]', removed_pages='[2]', rotated_pages='[1]')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((response.json()['edit']['kind'], response.json()['edit']['pages'],
+                          response.json()['edit']['removed_pages']), ('pages', [1], [2]))
+        self.assertIn('Removed page 2 and rotated page 1 of Home health order',
+                      list(ProblemActivity.objects.values_list('activity', flat=True)))
+
+    def test_an_edit_with_no_rotation_and_nothing_added_is_still_refused(self):
+        self._login(self.team_nurse)
+        response = self._edit(text_count=0, pages='[]', rotated_pages='[]')
+        self.assertEqual((response.status_code, response.json()['error']), (400, 'nothing_added'))
 
     def test_a_restore_brings_back_an_earlier_version_and_keeps_the_one_it_replaces(self):
         from emr.models import DocumentEdit

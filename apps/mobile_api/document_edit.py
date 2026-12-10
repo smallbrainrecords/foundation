@@ -136,10 +136,19 @@ def may_place_signature(editor, signer, patient_id):
             and api._assert_patient_access(signer, patient_id))
 
 
-def _audit_line(name, *, kind, signed=False, signer=None, editor=None, removed=()):
+def _numbered(word, numbers):
+    """"Removed page 2" / "Removed pages 2, 3"."""
+    return f"{word} page{'s' if len(numbers) != 1 else ''} {', '.join(str(p) for p in numbers)}"
+
+
+def _audit_line(name, *, kind, signed=False, signer=None, editor=None, removed=(), rotated=()):
     if kind == 'pages':
-        pages = ', '.join(str(p) for p in removed)
-        return f"Removed page{'s' if len(removed) != 1 else ''} {pages} of {name}"
+        line = _numbered('Removed', removed)
+        if rotated:
+            line += ' and ' + _numbered('rotated', rotated)
+        return f"{line} of {name}"
+    if kind == 'rotate':
+        return f"{_numbered('Rotated', rotated)} of {name}"
     if kind == 'restore':
         return f"Restored an earlier version of document: {name}"
     if signed:
@@ -224,10 +233,13 @@ def save_document_edit(request, *, base, document_id, may_access, signer_allowed
         text_count = 0
     pages = _page_numbers(request.POST.get('pages'))
     removed = _page_numbers(request.POST.get('removed_pages'))
+    # Pages turned a quarter or half turn (2026-12-09), numbered in the file
+    # the change was made on. Older apps never send it.
+    rotated = _page_numbers(request.POST.get('rotated_pages'))
     if uploaded_copy:
         # A whole new file: what was drawn on it is not the app's to say.
-        signed, text_count, pages, removed = False, 0, [], []
-    elif not signed and text_count == 0 and not removed:
+        signed, text_count, pages, removed, rotated = False, 0, [], [], []
+    elif not signed and text_count == 0 and not removed and not rotated:
         return _refuse('nothing_added', 400)
     if not may_access():
         return _not_found()
@@ -243,7 +255,17 @@ def save_document_edit(request, *, base, document_id, may_access, signer_allowed
             signer = request.user
         if not signer_allowed(request.user, signer):
             return _refuse('signature_not_allowed', 400)
-    kind = 'upload' if uploaded_copy else ('pages' if removed else 'edit')
+    if uploaded_copy:
+        kind = 'upload'
+    elif removed:
+        kind = 'pages'
+    elif rotated and not signed and text_count == 0:
+        kind = 'rotate'
+    else:
+        kind = 'edit'
+    if rotated and kind in ('pages', 'rotate'):
+        # The pages turned are the pages this change touched.
+        pages = rotated
     base_file = str(request.POST.get('base_file') or '').strip()
 
     with transaction.atomic():
@@ -254,7 +276,8 @@ def save_document_edit(request, *, base, document_id, may_access, signer_allowed
         doc.document = upload
         doc.file_size = upload.size
         fields = ['document', 'file_size']
-        if removed or uploaded_copy:
+        if removed or rotated or uploaded_copy:
+            # A page read sideways gave garbage text; read it again upright.
             fields += _clear_text(doc)
         doc.save(update_fields=fields)
         edit = DocumentEdit.objects.create(
@@ -264,10 +287,11 @@ def save_document_edit(request, *, base, document_id, may_access, signer_allowed
         if audit is not None:
             audit(doc, request.user, _audit_line(
                 doc.document_name or 'document', kind=kind, signed=signed, signer=signer, editor=request.user,
-                removed=removed))
+                removed=removed, rotated=rotated))
 
     _log('document_edited', request, document_id=doc.id, kind=kind, signed=signed,
          signature_of=signer.id if signer else None, text_count=text_count, pages=pages, removed_pages=removed,
+         rotated_pages=rotated,
          **log_fields)
     return _answer(doc, edit)
 
@@ -356,7 +380,7 @@ def before_edits_response(doc):
 @touches_patient_stamp
 def mobile_document_edit(request, patient_id, document_id):
     """POST multipart {file, client_uuid, signed, signature_of, text_count,
-    pages, removed_pages, base_file} -> the document's file becomes the new
+    pages, removed_pages, rotated_pages, base_file} -> the document's file becomes the new
     PDF; the file before it is kept.
 
     `signed` is "true" when a signature was placed and `signature_of` the id
