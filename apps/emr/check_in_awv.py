@@ -110,6 +110,45 @@ _MATTERS = [
     'Something else',
 ]
 
+# ---------------------------------------------------------------------------
+# The personal value on Check-in (owner 2026-12-10): adults are asked what
+# matters most to them once a year, one answer, and at every other visit see
+# it back for a one-tap "still true?". The answer files itself when the form
+# is sent in (`mobile_api.check_in._record_value`). The context is set at the
+# send: `value_page` (18 or older, and switched on), `has_value`, `value_due`
+# (none on file, or the last full answer is a year old) and `value_today`
+# (answered or confirmed today already).
+# ---------------------------------------------------------------------------
+VALUE_SOMETHING_ELSE = _MATTERS[-1]
+VALUE_STILL_TRUE = 'Yes'
+VALUE_CHANGED = 'No, it changed'
+_VALUE_TODAY = {'key': 'ctx.value_today', 'equals': True}
+# The wellness forms' own "What matters to you" page: not asked again on a
+# day the patient already answered or confirmed it (read again as the form
+# opens, so an answer on the Check-in before it in the hand-off counts, and
+# a skipped one doesn't).
+VALUE_NOT_TODAY = {'not': _VALUE_TODAY}
+VALUE_PAGE = {
+    'title': 'What matters to you',
+    'show_if': {'all': [{'key': 'ctx.value_page', 'equals': True}, VALUE_NOT_TODAY]},
+    'fields': [
+        {'key': 'value_same', 'type': 'choice', 'required': False,
+         'show_if': {'all': [{'key': 'ctx.has_value', 'equals': True},
+                             {'not': {'key': 'ctx.value_due', 'equals': True}}]},
+         'label': 'You told us what matters most to you is \u201c{value_line}\u201d. Is that still true?',
+         'options': [VALUE_STILL_TRUE, VALUE_CHANGED]},
+        {'key': 'value_pick', 'type': 'choice', 'required': False,
+         'show_if': {'any': [{'not': {'key': 'ctx.has_value', 'equals': True}},
+                             {'key': 'ctx.value_due', 'equals': True},
+                             {'key': 'value_same', 'equals': VALUE_CHANGED}]},
+         'label': 'What matters most to you in your life right now?',
+         'help': 'Pick the one that fits best.', 'options': list(_MATTERS)},
+        {'key': 'value_other', 'type': 'text', 'required': False, 'max_length': 200,
+         'show_if': {'key': 'value_pick', 'equals': VALUE_SOMETHING_ELSE},
+         'label': 'In your own words, what matters most to you?'},
+    ],
+}
+
 _ADLS = ['Bathing', 'Getting dressed', 'Eating', 'Using the toilet',
          'Getting in or out of bed or a chair', 'Walking around the house']
 _IADLS = ['Shopping', 'Cooking', 'Housework', 'Laundry', 'Using the telephone',
@@ -224,6 +263,7 @@ AWV = {
             # 15-20 minutes, the first patients left them blank. Same place
             # as on the Yearly physical.
             'title': 'What matters to you',
+            'show_if': VALUE_NOT_TODAY,
             'fields': [
                 {'key': 'what_matters', 'type': 'multiline', 'required': False, 'code': LOINC('81363-4'),
                  'label': 'What matters most to you in your life right now?',

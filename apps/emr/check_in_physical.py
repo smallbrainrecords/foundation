@@ -46,7 +46,7 @@ GAD-7 on the Mac (`includes`).
 import copy
 
 from emr import check_in_forms as base
-from emr.check_in_awv import AWV, PHOTO_MIDWAY, ages, _annual, _lead, _MOOD_STEM
+from emr.check_in_awv import AWV, PHOTO_MIDWAY, VALUE_NOT_TODAY, ages, _annual, _lead, _MOOD_STEM
 from emr.check_in_forms import DEPRESSION_SCREEN, FORMS, _GAD7_ITEMS, _item
 
 _GAD_STEM = 'Over the last 2 weeks, how often have you been bothered by the following problems?'
@@ -130,6 +130,7 @@ PHYSICAL = {
         },
         {
             'title': 'What matters to you',
+            'show_if': VALUE_NOT_TODAY,
             'fields': [_awv('what_matters'), _awv('matters_most')],
         },
         {

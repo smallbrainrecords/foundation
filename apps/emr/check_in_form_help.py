@@ -39,6 +39,7 @@ PATIENT_STAND_INS = {
     'one_year_from_today': '[one year from today]',
     'pharmacy_line': '[the pharmacy on file]',
     'mail_pharmacy_line': '[the mail-order pharmacy on file]',
+    'value_line': '[what they said matters most]',
 }
 
 # Used only where `PRACTICE_INFO` leaves a detail empty.
@@ -122,6 +123,13 @@ CONTEXT_WORDS = {
     'ask_where': ('\u201cWhere was it done?\u201d is switched on', '\u201cWhere was it done?\u201d is switched off'),
     'checkin_today': ('Check-in goes with this form or was filled in today, with registration on',
                       "Check-in doesn't go with this form and wasn't filled in today, or registration is off"),
+    'value_page': ('the patient is 18 or older and the personal value question is switched on',
+                   'the patient is under 18 (or has no birth date), or the personal value question is switched off'),
+    'has_value': ('what matters most to the patient is on file', 'what matters most to the patient is not on file'),
+    'value_due': ('what matters most was never asked, or was last asked a year or more ago',
+                  'what matters most was asked within the past year'),
+    'value_today': ('the patient already said or confirmed what matters most today',
+                    "the patient hasn't said or confirmed what matters most today"),
     'has_coverage': ('insurance is on file', 'no insurance is on file'),
     'has_address': ('an address is on file', 'no address is on file'),
     'has_pharmacy': ('a pharmacy is on file', 'no pharmacy is on file'),

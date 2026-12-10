@@ -2806,6 +2806,23 @@ class PatientPharmacy(models.Model):
         unique_together = [('patient', 'kind')]
 
 
+class PatientValue(models.Model):
+    """What matters most to a patient, in one line (owner 2026-12-10).
+    Check-in asks adults once a year and shows it back at every other visit
+    for a one-tap "still true?". `text` is what is shown back: the choice
+    they tapped, or their own words. `asked_on` is the clinic day of the last
+    full answer (the yearly clock); `confirmed_on` the last day they answered
+    or said it is still true. Written when the form is sent in, with no
+    staff step. The chart's own copy is the "What matters to me" line in
+    "Who I am" and the Values section of My Story."""
+    patient = models.OneToOneField(User, related_name='personal_value', on_delete=models.CASCADE)
+    text = models.CharField(max_length=300, blank=True, default='')
+    asked_on = models.DateField(null=True, blank=True)
+    confirmed_on = models.DateField(null=True, blank=True)
+    session = models.ForeignKey('CheckInSession', null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    updated_at = models.DateTimeField(default=timezone.now)
+
+
 class PatientCoverage(models.Model):
     """One insurance card of a patient. `kind` says which card it is
     (2026-12-05): 'medicare' (the red, white and blue card), 'advantage',

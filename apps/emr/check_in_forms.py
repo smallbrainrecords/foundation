@@ -1265,3 +1265,9 @@ FORMS.update(REGISTRATION_FORMS)
 # Check-in asks the every-visit insurance and address questions itself
 # (owner 2026-12-05); `visit_pages: True` tells the send and the submit.
 FORMS['checkin']['pages'] = checkin_pages(FORMS['checkin']['pages'])
+# What matters most to the patient comes first (owner 2026-12-10).
+from emr.check_in_awv import VALUE_PAGE, VALUE_SOMETHING_ELSE, VALUE_STILL_TRUE  # noqa: E402,F401  (plain data)
+
+# No new version: no key or meaning changed, so a form stopped today still
+# resumes.
+FORMS['checkin']['pages'].insert(0, copy.deepcopy(VALUE_PAGE))

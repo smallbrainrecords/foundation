@@ -75,7 +75,8 @@ from emr import screening_check_in
 from emr import simple_pdf
 from emr.models import (CheckInDevice, CheckInResult, CheckInSession, Document, FaxRecipient, MyStoryTab,
                         MyStoryTextComponent,
-                        MyStoryTextComponentEntry, PatientController, PortraitHistory, UserProfile)
+                        MyStoryTextComponentEntry, PatientController, PatientValue, PortraitHistory,
+                        UserProfile)
 from emr.mutation_stamp import touch_patient_stamp
 from emr.portrait_history import set_new_portrait
 from problems_app.operations import add_problem_activity
@@ -138,6 +139,120 @@ def physical_enabled():
     """The Yearly physical (2026-11-30); `PHYSICAL_FORM_ENABLED=false` hides
     it from the Mac's list and refuses a send of it."""
     return bool(getattr(settings, 'PHYSICAL_FORM_ENABLED', True))
+
+
+def dob_one_day_off_enabled():
+    """A birth date one day from the chart's is let in and flagged for
+    staff (2026-12-10); `CHECK_IN_DOB_ONE_DAY_OFF=false` refuses it again."""
+    return bool(getattr(settings, 'CHECK_IN_DOB_ONE_DAY_OFF', True))
+
+
+def value_enabled():
+    """What matters most to the patient, asked on Check-in (2026-12-10);
+    `CHECK_IN_VALUE_ENABLED=false` takes the page off and stops the
+    wellness forms' own answers filing themselves (staff tick them again)."""
+    return bool(getattr(settings, 'CHECK_IN_VALUE_ENABLED', True))
+
+
+VALUE_YEARLY_DAYS = 365
+
+
+def _value_context(patient, age, today):
+    """(context, the line shown back) for the personal value: asked of
+    adults, in full once a year, confirmed with one tap in between."""
+    row = PatientValue.objects.filter(patient=patient).first()
+    text = (row.text if row else '') or ''
+    return {
+        'value_page': value_enabled() and age is not None and age >= 18,
+        'has_value': bool(text),
+        'value_due': not text or row.asked_on is None or (today - row.asked_on).days >= VALUE_YEARLY_DAYS,
+        'value_today': bool(row and text and row.confirmed_on == today),
+    }, text
+
+
+def _refresh_value(session, now):
+    """`value_today` read again as a form opens: the Check-in before it in
+    the hand-off may have just taken the answer (then the wellness form
+    doesn't ask again), or the patient skipped it there (then it does).
+    True when the session's context changed."""
+    kiosk = _kiosk_data(session)
+    context = kiosk.get('context')
+    if not isinstance(context, dict) or 'value_today' not in context:
+        return False
+    row = PatientValue.objects.filter(patient_id=session.patient_id).first()
+    today = bool(row and row.text and row.confirmed_on == timezone.localdate(now))
+    if context['value_today'] == today:
+        return False
+    context['value_today'] = today
+    session.kiosk_data = json.dumps(kiosk)
+    return True
+
+
+def _record_value(session, definition, answers, now):
+    """What matters most to the patient files itself as the form is sent in
+    (owner 2026-12-10): from Check-in's own page (one answer, or "still
+    true"), or from a wellness form's page. A full answer becomes the value
+    shown back at later visits, the dated "What matters to me" line in
+    "Who I am" and the Values section of My Story, in the name of the staff
+    member who sent the form. "Still true" only records the day. Returns
+    'answered', 'confirmed' or None."""
+    if not value_enabled():
+        return None
+    keys = {f['key'] for f in forms.fields(definition)}
+    text, values, confirmed = '', None, False
+    if 'value_pick' in keys:
+        pick = answers.get('value_pick')
+        if pick == forms.VALUE_SOMETHING_ELSE:
+            own = ' '.join(str(answers.get('value_other') or '').split())
+            text = '' if forms.filler_answer(own) else own
+        elif isinstance(pick, str) and pick:
+            text = pick
+        elif answers.get('value_same') == forms.VALUE_STILL_TRUE:
+            confirmed = True
+        values = (text, [])
+    else:
+        values = _values(definition, answers)
+        if values:
+            text = values[0] or '; '.join(values[1])
+    if not text and not confirmed:
+        return None
+    day = _answered_on(session)
+    patient = session.patient
+    # Locked: the values line is a read-modify-write of the summary.
+    profile, _ = UserProfile.objects.select_for_update().get_or_create(user=patient)
+    row, _ = PatientValue.objects.select_for_update().get_or_create(patient=patient)
+    if confirmed:
+        if not row.text:
+            return None
+        row.confirmed_on = day
+        row.updated_at = now
+        row.save(update_fields=['confirmed_on', 'updated_at'])
+        return 'confirmed'
+    row.text, row.asked_on, row.confirmed_on, row.session, row.updated_at = text[:300], day, day, session, now
+    row.save()
+    author = session.sent_by or patient
+    if _add_values(patient, profile, author, values, day):
+        # Only the summary: not the photo handling in the profile's save().
+        UserProfile.objects.filter(pk=profile.pk).update(summary=profile.summary)
+    kiosk = _kiosk_data(session)
+    kiosk['values_filed'] = True
+    session.kiosk_data = json.dumps(kiosk)
+    session.save(update_fields=['kiosk_data'])
+    return 'answered'
+
+
+def _file_value(session, definition, answers, now):
+    """`_record_value` in its own savepoint: a failure never costs the
+    patient the form they just sent in."""
+    try:
+        with transaction.atomic():
+            outcome = _record_value(session, definition, answers, now)
+    except Exception:
+        LOGGER.exception('personal value from check-in session %s failed (non-fatal)', session.id)
+        return
+    if outcome:
+        # Never the words themselves.
+        _log('checkin_value_filed', session_id=session.id, form=session.form_key, outcome=outcome)
 
 
 def _offered(key):
@@ -489,7 +604,8 @@ def session_json(session, include_answers=False, viewer=None):
         profile = _profile(session.patient)
         data['proposed'] = _proposed_changes(session.patient, profile, answers)
         data['flags'] = (forms.flags(definition, answers, context, kiosk) if definition else []) + \
-            list(kiosk.get('registration_notes') or [])
+            list(kiosk.get('registration_notes') or []) + \
+            ([kiosk['verify_note']] if kiosk.get('verify_note') else [])
         data['urgent'] = forms.urgent(definition, answers, context) if definition else []
         data['scores'] = [{'key': x['key'], 'name': x['name'], 'total': x['total'], 'band': x['band'],
                            'flagged': x['flagged']}
@@ -502,7 +618,10 @@ def session_json(session, include_answers=False, viewer=None):
         if minicog:
             data['minicog'] = minicog
         values = _values(definition, answers) if definition else None
-        if values:
+        if kiosk.get('values_filed'):
+            # Already on the chart: it filed itself when the form came in.
+            data['values_filed'] = True
+        elif values:
             # What "Add values to My Story and Who I am" would write.
             data['values'] = {'what_matters': values[0], 'matters_most': values[1],
                               'line': _values_line(values[0], values[1], _answered_on(session))}
@@ -1023,6 +1142,14 @@ def kiosk_verify(request, session_id):
         else:
             typed = ' '.join(str(body.get('last_name', '')).split()).lower()
             matched = bool(typed) and typed == ' '.join((session.patient.last_name or '').split()).lower()
+        near = False
+        if not matched and dob is not None and given is not None and given != timezone.localdate() \
+                and abs((given - dob).days) == 1 and dob_one_day_off_enabled():
+            # One day from the chart's date (owner 2026-12-10). The retired
+            # web form saved some birth dates a day early, so these patients
+            # typed the right date and were refused. Let in, and staff are
+            # told on review to check the chart's date.
+            matched = near = True
         if not matched and given is not None and given == timezone.localdate():
             # Today's date (owner 2026-12-01: patients took the screen to be
             # asking for today's date). Never a date of birth here, so it
@@ -1050,10 +1177,20 @@ def kiosk_verify(request, session_id):
         session.status = 'verified'
         session.verified_at = timezone.now()
         fields = ['status', 'verified_at']
+        if near:
+            kiosk = _kiosk_data(session)
+            kiosk['verify_note'] = (
+                'Birth date: the patient entered %s and the chart has %s, one day apart. '
+                'Ask the patient and correct the chart if it is wrong.'
+                % (given.strftime('%-m/%-d/%Y'), dob.strftime('%-m/%-d/%Y')))
+            session.kiosk_data = json.dumps(kiosk)
+            fields += ['kiosk_data']
+        if _refresh_value(session, session.verified_at):
+            fields += ['kiosk_data']
         if _refresh_resume(session, session.verified_at):
             fields += ['answers', 'kiosk_data']
         session.save(update_fields=fields)
-    _log('checkin_verified', session_id=session.id)
+    _log('checkin_verified', session_id=session.id, one_day_off=near)
     return JsonResponse(dict(success=True, session=_kiosk_session_json(session)))
 
 
@@ -1168,6 +1305,7 @@ def kiosk_submit(request, session_id):
         session.save(update_fields=['answers', 'status', 'submitted_at', 'submit_client_uuid', 'document'])
         _write_results(session, definition, answers, context, now)
         _record_screening_history(session, answers, now)
+        _file_value(session, definition, answers, now)
         if definition.get('registration'):
             _record_registration(session, definition, answers, now)
         elif definition.get('visit_pages') and (context or {}).get('registration') is True:
@@ -1388,6 +1526,8 @@ def _open_next(session, now):
     nxt.status = 'verified'
     nxt.verified_at = now
     fields = ['status', 'verified_at']
+    if _refresh_value(nxt, now):
+        fields += ['kiosk_data']
     if _refresh_resume(nxt, now):
         fields += ['answers', 'kiosk_data']
     nxt.save(update_fields=fields)
@@ -1865,11 +2005,16 @@ def mobile_check_in_send(request, patient_id):
         'checkin_today': registration.enabled() and (
             'checkin' in keys or _checkin_filed_today(patient, now)),
     }
+    value_context, value_line = _value_context(patient, age, timezone.localdate(now))
+    context.update(value_context)
     facts, prefill = None, {}
     if any(d.get('registration') for d in definitions) or (
             registration.enabled() and any(d.get('visit_pages') for d in definitions)):
         facts, extra, prefill = registration.send_extras(patient, profile, keys, now, recipient)
         context.update(extra)
+    if value_line and value_context['value_page']:
+        # Shown back on Check-in's first page for a one-tap "still true?".
+        facts = dict(facts or {}, value_line=value_line)
     needed = max([d.get('min_app_build') or 0 for d in definitions]
                  + [d.get('visit_min_app_build') or 0 for d in definitions if context.get('registration') is True]
                  + ([MULTI_FORM_MIN_APP_BUILD] if len(keys) > 1 else []))
@@ -2160,7 +2305,7 @@ def mobile_check_in_apply(request, session_id):
         if body.get('values') is True:
             definition = forms.form(session.form_key)
             values = _values(definition, answers) if definition else None
-            if values:
+            if values and not _kiosk_data(session).get('values_filed'):
                 _add_values(patient, profile, request.user, values, _answered_on(session))
                 applied.append('values')
         if applied:

@@ -10875,7 +10875,7 @@ class CheckInVerifyTests(_CheckInBase):
 
     def test_three_wrong_dates_lock_the_form(self):
         sid = self._sent_session_id()
-        self.assertEqual(self._verify(sid, '1961-04-10').json(), {'success': False, 'error': 'no_match', 'attempts_left': 2})
+        self.assertEqual(self._verify(sid, '1961-04-11').json(), {'success': False, 'error': 'no_match', 'attempts_left': 2})
         self._verify(sid, 'not a date')
         locked = self._verify(sid, '1960-01-01')
         self.assertEqual((locked.status_code, locked.json()['error']), (409, 'locked'))
@@ -10891,18 +10891,19 @@ class CheckInVerifyTests(_CheckInBase):
             self.assertEqual(self._verify(sid, today).json(),
                              {'success': False, 'error': 'no_match', 'attempts_left': 3})
         self.assertEqual(CheckInSession.objects.get(pk=sid).verify_attempts, 0)
-        self.assertEqual(self._verify(sid, '1961-04-10').json()['attempts_left'], 2)
+        self.assertEqual(self._verify(sid, '1961-04-11').json()['attempts_left'], 2)
         self.assertEqual(self._verify(sid).status_code, 200)
 
     def test_a_miss_logs_which_part_missed_but_never_the_dates(self):
         sid = self._sent_session_id()
         with self.assertLogs('smallbrain.checkin', level='INFO') as logged:
-            self._verify(sid, '1961-04-10')
+            self._verify(sid, '1961-04-11')
             self._verify(sid, '1962-04-09')
         rows = [json.loads(line.split(':', 2)[2]) for line in logged.output]
-        self.assertEqual([(r['wrong'], r['one_day_off']) for r in rows], [(['day'], True), (['year'], False)])
+        # (One day off is let in since 2026-12-10: `CheckInBirthDateOneDayOffTests`.)
+        self.assertEqual([(r['wrong'], r['one_day_off']) for r in rows], [(['day'], False), (['year'], False)])
         for line in logged.output:
-            for text in ('1961', '1962', '04-09', '04-10'):
+            for text in ('1961', '1962', '04-09', '04-11'):
                 self.assertNotIn(text, line)
         with self.assertLogs('smallbrain.checkin', level='INFO') as logged:
             self._verify(sid, timezone.localdate().isoformat())
@@ -12806,9 +12807,12 @@ class CheckInPhotoMidwayTests(_HandOffBase):
                                                        {'photo': {'required': False}}))
 
 
+@override_settings(CHECK_IN_VALUE_ENABLED=False)
 class CheckInValuesTests(_HandOffBase):
     """What matters most to the patient, added on review to My Story
-    ("Values") and "Who I am" (2026-11-30, decision 22)."""
+    ("Values") and "Who I am" (2026-11-30, decision 22). Since 2026-12-10
+    the answer files itself (`test_check_in_value`); this is the staff tick,
+    which is what happens with `CHECK_IN_VALUE_ENABLED` off."""
 
     PHYSICAL = {'partnership': True, 'phq9_1': 'Not at all', 'phq9_2': 'Not at all',
                 'gad7_1': 'Not at all', 'gad7_2': 'Not at all',

@@ -142,6 +142,12 @@ RECORDS_REQUESTS_ENABLED = env.bool('RECORDS_REQUESTS_ENABLED', default=False)
 # it is on by default; `CHECK_IN_ASK_WHERE=false` on the service turns it off.
 # It also needs the screening module on (`SCREENING_ENABLED`).
 CHECK_IN_ASK_WHERE = env.bool('CHECK_IN_ASK_WHERE', default=True)
+# What matters most to the patient, asked on Check-in's first page and filed
+# by itself (2026-12-10); `CHECK_IN_VALUE_ENABLED=false` takes it off.
+CHECK_IN_VALUE_ENABLED = env.bool('CHECK_IN_VALUE_ENABLED', default=True)
+# A birth date one day from the chart's opens the form and is flagged for
+# staff (2026-12-10); `CHECK_IN_DOB_ONE_DAY_OFF=false` refuses it again.
+CHECK_IN_DOB_ONE_DAY_OFF = env.bool('CHECK_IN_DOB_ONE_DAY_OFF', default=True)
 # Which fax directory entry each of those places is: "Corewell Health:12;Trinity Health:40"
 # (semicolons, so gcloud's comma splitting leaves it whole). A place with no
 # entry here is shown to staff, who pick where to ask.
