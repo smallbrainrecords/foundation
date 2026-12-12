@@ -526,7 +526,11 @@ def _resume_hand_off(session, device, now):
             kiosk['resume_key'] = key
         row.status, row.verify_attempts, row.device = 'waiting', 0, device
         row.kiosk_data = json.dumps(kiosk)
-        row.save(update_fields=['status', 'verify_attempts', 'device', 'kiosk_data', 'answers'])
+        # The place is from before the pause, and the Mac would show it as
+        # where the patient is now (2026-12-12 review); the iPad reports a new
+        # one from the date-of-birth screen.
+        row.place = ''
+        row.save(update_fields=['status', 'verify_attempts', 'device', 'kiosk_data', 'answers', 'place'])
     session.refresh_from_db()
     return [row.id for row in paused], replaced
 
@@ -728,6 +732,21 @@ def _resume_key(definition, key, dropped=()):
         if candidate in dropped:
             return candidate
     return key
+
+
+def _open_resume_key(session, kiosk):
+    """Where a form opens on the iPad (2026-12-12 review). The place the
+    iPad reported counts only when it was reported during this opening: an
+    iPad started again mid-form. A place from before a pause, or from a poll
+    still inside the form after a quick pause and resume, could skip a memory
+    test that starts again, so then the question kept at resume
+    (`_resume_hand_off`), then the one the stopped form Send Again picked up
+    from."""
+    place = _json_dict(session.place)
+    at = _parse_iso(place.get('at'))
+    if place.get('key') and at is not None and session.verified_at is not None and at > session.verified_at:
+        return place['key']
+    return kiosk.get('resume_key') or (kiosk.get('resumed') or {}).get('key') or ''
 
 
 def _resumed(source, answers, definition=None):
@@ -1455,8 +1474,7 @@ def _kiosk_open_form(session, profile):
         # Where the form opens (2026-12-11): the question the patient was
         # on, in this form (paused and resumed, or an iPad started again
         # mid-form) or in the one it picks up from. Older iPads ignore it.
-        'resume_key': (_json_dict(session.place).get('key') or kiosk.get('resume_key')
-                       or (kiosk.get('resumed') or {}).get('key') or ''),
+        'resume_key': _open_resume_key(session, kiosk),
         'has_photo': bool(session.photo and session.photo.name),
         # Read by the form's show_if rules; never shown to the patient.
         'context': context,
@@ -2610,7 +2628,9 @@ def mobile_check_in_sessions(request):
         else:
             open_rows.append(session_json(session))
     paused_rows = []
-    for session in qs.filter(status=PAUSED).order_by('id')[:50]:
+    # Newest first, so the cap never drops the newest paused hand-offs
+    # (2026-12-12 review).
+    for session in qs.filter(status=PAUSED).order_by('-id')[:50]:
         if _expire_if_due(session, now):
             recent_rows.append(session_json(session))
         elif session.status == PAUSED:

@@ -12212,6 +12212,41 @@ class CheckInPauseTests(_HandOffBase):
         self.assertEqual(self._submit(ids[0]).status_code, 200)
         self.assertEqual(self._kiosk_get('/api/checkin/kiosk/current').json()['session']['id'], ids[1])
 
+    def test_a_place_from_before_the_birth_date_never_moves_where_a_resumed_form_opens(self):
+        from emr import check_in_forms
+        ids, second = self._started(keys=('checkin',))
+        third = check_in_forms.FORMS['checkin']['pages'][2]['fields'][0]['key']
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[0])
+        self._post('/api/checkin/session/%d/resume' % ids[0], {'device_id': self.device_id})
+        # Resume clears the place: the Mac shows no question from before the
+        # pause as where the patient is now.
+        waiting = [row for row in self._lists()['open'] if row['id'] == ids[0]]
+        self.assertEqual(len(waiting), 1)
+        self.assertNotIn('place', waiting[0])
+        # The iPad missed the pause and the resume: its next poll still comes
+        # from inside the form, further on. It is told to hand back, and the
+        # patient enters their date of birth straight away.
+        answer = self._kiosk_get('/api/checkin/kiosk/current?session=%d&screen=page&key=%s&n=3&of=4'
+                                 % (ids[0], third)).json()
+        self.assertEqual((answer['session'], answer.get('paused')), (None, True))
+        opened = self._verify(ids[0]).json()['session']
+        self.assertEqual(opened['resume_key'], second)
+        # Once the form is open again, the iPad's own place counts (an iPad
+        # started again mid-form).
+        self._kiosk_get('/api/checkin/kiosk/current?session=%d&screen=page&key=%s&n=3&of=4' % (ids[0], third))
+        self.assertEqual(self._kiosk_get('/api/checkin/kiosk/current').json()['session']['resume_key'], third)
+
+    def test_the_paused_list_keeps_the_newest_hand_offs(self):
+        paused_at = json.dumps({'paused': {'at': timezone.now().isoformat(), 'by': 'staff'}})
+        rows = [CheckInSession.objects.create(device_id=self.device_id, patient=self.patient, form_key='checkin',
+                                              client_uuid='paused-%d' % n, status='paused', kiosk_data=paused_at)
+                for n in range(55)]
+        ids = [row['id'] for row in self._lists()['paused']]
+        self.assertEqual(len(ids), 50)
+        self.assertIn(rows[-1].id, ids)
+        self.assertNotIn(rows[0].id, ids)
+
     def test_a_resumed_form_has_its_own_time_and_keeps_its_own_answers(self):
         # An earlier stopped Check-in the same day must not replace the
         # resumed form's own answers.
