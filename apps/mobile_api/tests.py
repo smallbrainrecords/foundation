@@ -11963,13 +11963,95 @@ class CheckInLateSaveTests(_HandOffBase):
         self.assertNotIn(self.other_patient.username, text)
 
 
+class CheckInTimesReportTests(_HandOffBase):
+    """`report_check_in_times` (2026-12-11, form metrics): how long the forms
+    take, how they end and where patients stop. Totals only."""
+
+    def _report(self, *args):
+        from io import StringIO
+        from django.core.management import call_command
+        out = StringIO()
+        call_command('report_check_in_times', '--since', '2020-01-01', *args, stdout=out)
+        return out.getvalue(), [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+
+    def test_times_endings_and_where_patients_stopped(self):
+        from emr import check_in_forms
+        from emr.models import CheckInPlaceStep
+        pages = check_in_forms.FORMS['checkin']['pages']
+        first, second = pages[0]['fields'][0]['key'], pages[1]['fields'][0]['key']
+        start = timezone.now() - datetime.timedelta(hours=3)
+
+        # 1. Filed: the birth date two minutes after it was sent, sent in
+        # seven minutes later, reviewed an hour after that.
+        filed = self._sent_ids(['checkin'], client_uuid='report-1')[0]
+        self.assertEqual(self._verify(filed).status_code, 200)
+        self.assertEqual(self._submit(filed).status_code, 200)
+        CheckInSession.objects.filter(pk=filed).update(
+            created_at=start, verified_at=start + datetime.timedelta(minutes=2),
+            submitted_at=start + datetime.timedelta(minutes=9), status='reviewed',
+            reviewed_at=start + datetime.timedelta(minutes=69))
+
+        # 2. Walked away on the second page, after going back twice and one
+        # "Are you still there?".
+        walked = self._sent_ids(['checkin'], client_uuid='report-2')[0]
+        self.assertEqual(self._verify(walked).status_code, 200)
+        self._kiosk_get('/api/checkin/kiosk/current?session=%d&screen=page&key=%s&n=2&of=4' % (walked, second))
+        CheckInPlaceStep.objects.filter(session_id=walked).delete()
+        at = start + datetime.timedelta(hours=1)
+        for offset, key, number, state in [(0, first, 1, 'moving'), (30, second, 2, 'moving'),
+                                           (50, first, 1, 'moving'), (60, second, 2, 'moving'),
+                                           (70, first, 1, 'moving'), (100, second, 2, 'moving'),
+                                           (130, second, 2, 'asking'), (140, '', None, 'moving')]:
+            CheckInPlaceStep.objects.create(session_id=walked, form_key='checkin',
+                                            screen='page' if key else 'review', key=key, number=number,
+                                            count=4 if number else None, state=state,
+                                            at=at + datetime.timedelta(seconds=offset))
+        self.assertEqual(self._kiosk_post('/api/checkin/kiosk/session/%d/abandon' % walked).status_code, 200)
+
+        # 3. Locked: three wrong birth dates.
+        locked = self._sent_ids(['checkin'], client_uuid='report-3')[0]
+        for _ in range(3):
+            self._verify(locked, dob='1970-01-01')
+        self.assertEqual(CheckInSession.objects.get(pk=locked).status, 'locked')
+
+        text, lines = self._report()
+        form = next(line for line in lines if line['kind'] == 'form' and line['form'] == 'checkin')
+        self.assertEqual((form['sent'], form['started']), (3, 2))
+        self.assertEqual(form['endings'], {'filed': 1, 'walked_away': 1, 'birth_date_locked': 1})
+        self.assertEqual(form['minutes_to_send_in'], {'n': 1, 'median': 7.0, 'p90': 7.0})
+        self.assertEqual((form['minutes_waiting']['n'], form['minutes_waiting']['p90']), (2, 2.0))
+        self.assertEqual(form['hours_until_reviewed'], {'n': 1, 'median': 1.0, 'p90': 1.0})
+        self.assertEqual((form['birth_date_misses'], form['forms_with_birth_date_misses']), (3, 1))
+        topic = pages[1].get('title') or 'page'
+        self.assertEqual(form['stopped_at'], {topic: 1})
+        self.assertEqual((form['moves_back'], form['forms_with_a_move_back']), (2, 1))
+
+        questions = [line for line in lines if line['kind'] == 'question']
+        self.assertEqual([(q['question'], q['seconds']['median'], q['asked_are_you_still_there'])
+                          for q in questions], [(first, 30, 0), (second, 20, 1)])
+        summary = lines[-1]
+        self.assertEqual((summary['kind'], summary['forms_sent'], summary['place_steps']), ('summary', 3, 8))
+
+        # Nobody is named, and nothing points at a patient or a form.
+        for word in (self.patient.first_name, self.patient.last_name):
+            self.assertNotIn(word, text)
+        for line in lines:
+            self.assertFalse({'patient_id', 'session_id', 'patient', 'name'} & set(line))
+
+    def test_one_form_only(self):
+        self._sent_ids(['checkin'])
+        _, lines = self._report('--form', 'awv')
+        self.assertEqual([line['kind'] for line in lines], ['summary'])
+        self.assertEqual(lines[0]['forms_sent'], 0)
+
+
 class CheckInPlaceTests(_HandOffBase):
     """Where the patient is in the form (owner 2026-12-03, "build 1 by
     question"): the iPad adds its place to the poll it already makes, and the
     Mac shows "Question 23 of 60 · Your medicines" and that nobody has
     touched the iPad for two minutes."""
 
-    ALLOWED = {'screen', 'at', 'idle', 'n', 'of', 'topic', 'asking', 'closes_in'}
+    ALLOWED = {'screen', 'at', 'idle', 'n', 'of', 'key', 'topic', 'asking', 'closes_in'}
 
     def _poll(self, sid, token=None, **place):
         params = dict({'session': sid}, **place)
@@ -12012,9 +12094,11 @@ class CheckInPlaceTests(_HandOffBase):
         place = check_in.clean_place('physical', {'screen': 'question', 'key': page['fields'][0]['key'],
                                                   'n': '23', 'of': '60', 'idle': '4'}, now)
         self.assertEqual(place, {'screen': 'question', 'at': now.isoformat(), 'idle': 4, 'n': 23, 'of': 60,
-                                 'topic': page['title']})
-        # A key the form doesn't have names no topic.
-        self.assertNotIn('topic', check_in.clean_place('physical', {'screen': 'question', 'key': 'nope'}, now))
+                                 'key': page['fields'][0]['key'], 'topic': page['title']})
+        # A key the form doesn't have names no topic and isn't kept.
+        unknown = check_in.clean_place('physical', {'screen': 'question', 'key': 'nope'}, now)
+        self.assertNotIn('topic', unknown)
+        self.assertNotIn('key', unknown)
 
     def test_times_are_seconds_ago_on_the_servers_clock(self):
         from apps.mobile_api import check_in
@@ -12078,6 +12162,61 @@ class CheckInPlaceTests(_HandOffBase):
         after = CheckInSession.objects.get(pk=sid)
         self.assertEqual(json.loads(after.answers), saved)
         self.assertEqual(after.kiosk_data, before.kiosk_data)
+
+    # Every change of place is kept (2026-12-11, form metrics step 1).
+
+    def _steps(self, sid):
+        from emr.models import CheckInPlaceStep
+        return [(s.screen, s.key, s.number, s.count, s.state)
+                for s in CheckInPlaceStep.objects.filter(session_id=sid).order_by('id')]
+
+    def test_each_change_of_place_is_kept_as_a_step(self):
+        from emr import check_in_forms
+        sid = self._opened()
+        pages = check_in_forms.FORMS['checkin']['pages']
+        first, second = pages[0]['fields'][0]['key'], pages[1]['fields'][0]['key']
+        self._poll(sid, screen='page', key=first, n=1, of=4, idle=0)
+        self._poll(sid, screen='page', key=first, n=1, of=4, idle=8)     # the same place, seconds later
+        self._poll(sid, screen='page', key=first, n=1, of=4, idle=65)    # untouched a minute: quiet
+        self._poll(sid, screen='page', key=first, n=1, of=4, idle=2)     # touched again
+        self._poll(sid, screen='page', key=second, n=2, of=4, idle=0)
+        self._poll(sid, screen='page', key=second, n=2, of=4, idle=185, asking=1, closes_in=25)
+        self.assertEqual(self._steps(sid), [
+            ('page', first, 1, 4, 'moving'),
+            ('page', first, 1, 4, 'quiet'),
+            ('page', first, 1, 4, 'moving'),
+            ('page', second, 2, 4, 'moving'),
+            ('page', second, 2, 4, 'asking'),
+        ])
+        # The latest place keeps the key, for picking up after a break.
+        self.assertEqual(self._stored(sid)['key'], second)
+
+    def test_a_step_never_holds_an_answer_or_a_key_the_form_lacks(self):
+        from emr.models import CheckInPlaceStep
+        sid = self._opened()
+        self._poll(sid, screen='page', key='Cough%20for%20a%20week', n=1, of=4, reason='Cough%20for%20a%20week')
+        step = CheckInPlaceStep.objects.get(session_id=sid)
+        self.assertEqual((step.key, step.form_key), ('', 'checkin'))
+        self.assertNotIn('key', self._stored(sid))
+
+    def test_no_step_for_a_closed_form_or_another_ipad(self):
+        sid = self._opened()
+        _, other_token = self._pair('Back hall iPad')
+        self._poll(sid, token=other_token, screen='page', n=1, of=4)
+        self.assertEqual(self._steps(sid), [])
+        self.assertEqual(self._submit(sid).status_code, 200)
+        self._poll(sid, screen='page', n=4, of=4)
+        self.assertEqual(self._steps(sid), [])
+
+    def test_a_step_that_cant_be_kept_never_fails_the_poll(self):
+        from unittest import mock
+        from emr.models import CheckInPlaceStep
+        sid = self._opened()
+        with mock.patch.object(CheckInPlaceStep.objects, 'create', side_effect=RuntimeError('db')), \
+                self.assertLogs('smallbrain.checkin', level='ERROR'):
+            answer = self._poll(sid, screen='page', n=1, of=4)
+        self.assertEqual(answer['session']['id'], sid)
+        self.assertEqual(self._stored(sid)['screen'], 'page')
 
     def test_waiting_for_the_date_of_birth_is_a_place_too(self):
         sid = self._sent_ids(['checkin'])[0]
@@ -14880,6 +15019,7 @@ class CommandStampSweepTests(TestCase):
         'problem_stats': 'read-only report',
         'replay_todo_suggestions': 'read-only report',
         'report_chart_access': 'read-only report',
+        'report_check_in_times': 'read-only report',
         'report_coverage_filler': 'read-only report',
         'report_document_renames': 'read-only report',
         'report_search_list_timing': 'read-only report',
