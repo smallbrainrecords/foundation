@@ -2304,6 +2304,34 @@ class CheckInSession(models.Model):
         indexes = [models.Index(fields=['patient', 'created_at'], name='emr_checkin_patient_at')]
 
 
+class CheckInPlaceStep(models.Model):
+    """Every change in where an iPad said the patient was (2026-12-11, form
+    metrics step 1, SBR1 PLAN_CHECKIN_IPAD_FLOW_2026-12.md section 5).
+
+    The iPad reports its place on every poll (every 10 seconds while a form
+    is open); `CheckInSession.place` keeps only the latest. A row is written
+    when the screen, the question on screen, its n of m, or the iPad's state
+    changes: `moving`, `quiet` (untouched a minute or more) or `asking`
+    ("Are you still there?"). Time on a question is the gap to the next row
+    of the same session, to about 10 seconds. Never an answer, never a name:
+    the screen, a question key the form itself has, numbers.
+
+    Written only by `apps.mobile_api.check_in._note_place`; read by the
+    `report_check_in_times` command.
+    """
+    session = models.ForeignKey(CheckInSession, related_name='place_steps', on_delete=models.CASCADE)
+    form_key = models.CharField(max_length=40)
+    screen = models.CharField(max_length=16)
+    key = models.CharField(max_length=80, blank=True, default='')
+    number = models.PositiveSmallIntegerField(null=True, blank=True)
+    count = models.PositiveSmallIntegerField(null=True, blank=True)
+    state = models.CharField(max_length=8, default='moving')
+    at = models.DateTimeField()
+
+    class Meta:
+        indexes = [models.Index(fields=['form_key', 'at'], name='emr_checkin_step_form_at')]
+
+
 class CheckInResult(models.Model):
     """One coded result from a check-in form (2026-11-26, SBR1
     PLAN_MEDICARE_AWV_QUESTIONNAIRE_2026-11.md): a score (PHQ-9 total,

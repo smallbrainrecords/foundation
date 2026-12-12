@@ -73,7 +73,8 @@ from emr import check_in_forms as forms
 from emr import registration
 from emr import screening_check_in
 from emr import simple_pdf
-from emr.models import (CheckInDevice, CheckInResult, CheckInSession, Document, FaxRecipient, MyStoryTab,
+from emr.models import (CheckInDevice, CheckInPlaceStep, CheckInResult, CheckInSession, Document, FaxRecipient,
+                        MyStoryTab,
                         MyStoryTextComponent,
                         MyStoryTextComponentEntry, PatientController, PatientValue, PortraitHistory,
                         UserProfile)
@@ -846,17 +847,23 @@ def _int_param(params, name, low, high):
     return value if low <= value <= high else None
 
 
-def _place_topic(form_key, screen, key):
-    """The topic (the form's own page title) of the question on screen, or of
-    a page's first question: by key, so it is right however many pages the
-    iPad was sent."""
+def _place_page(form_key, screen, key):
+    """The form's page holding the question on screen (or a page's first
+    question), found by key, so it is right however many pages the iPad was
+    sent; None for a key the form doesn't have."""
     definition = forms.FORMS.get(form_key)
     if not definition or screen not in ('question', 'page') or not key:
         return None
     for page in definition['pages']:
         if any(field['key'] == key for field in page['fields']):
-            return page.get('title') or None
+            return page
     return None
+
+
+def _place_topic(form_key, screen, key):
+    """The topic (the form's own page title) of the question on screen."""
+    page = _place_page(form_key, screen, key)
+    return (page.get('title') or None) if page else None
 
 
 def clean_place(form_key, params, now):
@@ -873,9 +880,13 @@ def clean_place(form_key, params, now):
     count = _int_param(params, 'of', 1, 999)
     if number is not None and count is not None and number <= count:
         place['n'], place['of'] = number, count
-    topic = _place_topic(form_key, screen, params.get('key'))
-    if topic:
-        place['topic'] = topic
+    page = _place_page(form_key, screen, params.get('key'))
+    if page is not None:
+        # Only a key the form itself has (2026-12-11): it says where to pick
+        # up after a break, and where the time went.
+        place['key'] = params.get('key')
+        if page.get('title'):
+            place['topic'] = page['title']
     if params.get('asking') == '1':
         place['asking'] = True
         closes_in = _int_param(params, 'closes_in', 0, PLACE_MAX_CLOSES_IN)
@@ -884,21 +895,61 @@ def clean_place(form_key, params, now):
     return place
 
 
+# Untouched this long, a place is "quiet" (the Mac says so from a minute;
+# `CheckInRules.quietAfter` on the Mac).
+PLACE_QUIET_AFTER = 60
+
+
+def place_state(place):
+    """`asking` ("Are you still there?"), `quiet` (untouched a minute or
+    more) or `moving`."""
+    if place.get('asking'):
+        return 'asking'
+    if (place.get('idle') or 0) >= PLACE_QUIET_AFTER:
+        return 'quiet'
+    return 'moving'
+
+
+def _place_step_changed(old, new):
+    """Whether a new place starts a new step: another screen, question or
+    n of m, or another state. Seconds ticking on the same question don't."""
+    if not old:
+        return True
+    for key in ('screen', 'key', 'n', 'of'):
+        if old.get(key) != new.get(key):
+            return True
+    return place_state(old) != place_state(new)
+
+
 def _note_place(device, params, now):
     """Keeps the place the iPad sent with its poll on the form it has open.
-    A plain UPDATE of one column: it never overwrites a draft being saved."""
+    A plain UPDATE of one column: it never overwrites a draft being saved.
+    Each change of place is also kept as a `CheckInPlaceStep` (2026-12-11),
+    for the form metrics."""
     try:
         session_id = int(params.get('session', ''))
     except (TypeError, ValueError):
         return
-    form_key = (CheckInSession.objects.filter(pk=session_id, device=device, status__in=OPEN)
-                .values_list('form_key', flat=True).first())
-    if form_key is None:
+    row = (CheckInSession.objects.filter(pk=session_id, device=device, status__in=OPEN)
+           .values_list('form_key', 'place').first())
+    if row is None:
         return
+    form_key, stored = row
     place = clean_place(form_key, params, now)
-    if place is not None:
-        CheckInSession.objects.filter(pk=session_id, device=device, status__in=OPEN).update(
-            place=json.dumps(place))
+    if place is None:
+        return
+    CheckInSession.objects.filter(pk=session_id, device=device, status__in=OPEN).update(
+        place=json.dumps(place))
+    if _place_step_changed(_json_dict(stored), place):
+        try:
+            with transaction.atomic():
+                CheckInPlaceStep.objects.create(
+                    session_id=session_id, form_key=form_key, screen=place['screen'],
+                    key=place.get('key', ''), number=place.get('n'), count=place.get('of'),
+                    state=place_state(place), at=now)
+        except Exception:
+            # A metric: losing one step must never fail the iPad's poll.
+            LOGGER.exception('checkin_place_step_failed')
 
 
 def place_json(session, now=None):
