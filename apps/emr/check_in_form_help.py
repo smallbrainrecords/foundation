@@ -29,6 +29,12 @@ from emr import check_in_forms as forms
 PATIENT_STAND_INS = {
     'first_name': '[first name]',
     'coverage_line': '[the insurance on file]',
+    'card_line_medicare': '[the Medicare card on file]',
+    'card_line_advantage': '[the Medicare Advantage card on file]',
+    'card_line_supplement': '[the supplement card on file]',
+    'card_line_rx': '[the prescription card on file]',
+    'card_line_medicaid': '[the Medicaid card on file]',
+    'card_line_other': '[the work or other plan on file]',
     'address_line': '[the address on file]',
     'emergency_line': '[the emergency contacts on file]',
     'parent_1': '[first parent on file]',

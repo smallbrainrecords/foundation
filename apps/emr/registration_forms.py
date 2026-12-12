@@ -232,12 +232,16 @@ CARD_ADVANTAGE = 'A Medicare Advantage plan card'
 CARD_RX = 'A separate prescription (Rx) card'
 CARD_SUPPLEMENT = 'A Medicare supplement card'
 CARD_MEDICAID = 'Medicaid'
-CARD_OTHER = 'Insurance from work or another plan'
+# Says what it is not (2026-12-11): it is listed after the supplement and
+# the prescription card, and a patient can take it for either. The iPad has
+# no line under an option, so the words carry it.
+CARD_OTHER = 'Insurance from work or another plan (not a supplement or prescription card)'
 CARD_OPTIONS = {'medicare': CARD_MEDICARE, 'advantage': CARD_ADVANTAGE, 'rx': CARD_RX,
                 'supplement': CARD_SUPPLEMENT, 'medicaid': CARD_MEDICAID, 'other': CARD_OTHER}
 CARD_KINDS = ('medicare', 'advantage', 'rx', 'supplement', 'medicaid', 'other')
 TAKE_PICTURE = 'Take a picture'
 NOT_WITH_ME = "I don't have it with me"
+NO_LONGER = "I don't have this card anymore"
 
 _INSURED = {'key': 'has_insurance', 'equals': True}
 _UNCHANGED = {'all': [{'key': 'ctx.has_coverage', 'equals': True}, {'key': 'insurance_changed', 'equals': False}]}
@@ -267,19 +271,37 @@ def _card_page(kind, title, plan_label=None, plan_help=None, id_label='Member ID
     asked when nothing changed but the picture on file is missing or over a
     year old (`ctx.photo_due_<kind>`); then nothing else is.
 
+    The picture question is two questions in the same words (2026-12-11):
+    `card_<kind>_with_you` when the patient just ticked the card, and
+    `card_<kind>_on_file` when nothing changed and its picture is due. Only
+    the second offers "I don't have this card anymore", which marks the
+    card no longer held (`registration._cards_no_longer_held`); after a tick it
+    would contradict the tick. Both name the card on file in their help line
+    (`{card_line_<kind>}`: "We have: Blue Cross Blue Shield · ID ending in
+    1234"), because "Your insurance card" after Medicare and the supplement
+    read as "Insurance?" to a patient (owner 2026-12-11). With no card of
+    that kind on file the line is left out.
+
     Order matters: the iPad and the server decide what shows field by field
     in page order, so the card question must come before what depends on it."""
     has = _carries(kind)
+    due = {'all': [_UNCHANGED, {'key': 'ctx.photo_due_' + kind, 'equals': True}]}
     with_you = 'card_%s_with_you' % kind
+    on_file = 'card_%s_on_file' % kind
     in_hand = {'all': [has, {'key': with_you, 'equals': TAKE_PICTURE}]}
     not_here = {'all': [has, {'key': with_you, 'equals': NOT_WITH_ME}]}
+    named = '{card_line_%s}' % kind
     front = {'key': 'card_%s_front' % kind, 'type': 'card_photo', 'required': True, 'side': 'front',
-             'show_if': {'key': with_you, 'equals': TAKE_PICTURE},
+             'show_if': {'any': [{'key': with_you, 'equals': TAKE_PICTURE}, {'key': on_file, 'equals': TAKE_PICTURE}]},
              'label': 'The front of the card', 'help': 'Hold the front of the card up to the camera.'}
     if read_rx:
         front['read_rx'] = True
-    fields = [{'key': with_you, 'type': 'choice', 'required': True,
-               'label': "Let's take a picture of this card.", 'options': [TAKE_PICTURE, NOT_WITH_ME]}, front]
+    fields = [{'key': with_you, 'type': 'choice', 'required': True, 'show_if': has,
+               'label': "Let's take a picture of this card.", 'help': named, 'options': [TAKE_PICTURE, NOT_WITH_ME]},
+              {'key': on_file, 'type': 'choice', 'required': True, 'show_if': due,
+               'label': "Let's take a picture of this card.", 'help': named,
+               'options': [TAKE_PICTURE, NOT_WITH_ME, NO_LONGER]},
+              front]
     if back:
         fields.append({'key': 'card_%s_back' % kind, 'type': 'card_photo', 'required': False, 'side': 'back',
                        'show_if': _answered('card_%s_front' % kind), 'label': 'Now the back',
@@ -319,8 +341,7 @@ def _card_page(kind, title, plan_label=None, plan_help=None, id_label='Member ID
             {'key': kind + '_subscriber_relationship', 'type': 'choice', 'required': True, 'show_if': other,
              'label': 'They are your…', 'options': SUBSCRIBER_RELATIONSHIPS},
         ]
-    return {'title': title, 'fields': fields,
-            'show_if': {'any': [has, {'all': [_UNCHANGED, {'key': 'ctx.photo_due_' + kind, 'equals': True}]}]}}
+    return {'title': title, 'fields': fields, 'show_if': {'any': [has, due]}}
 
 
 def insurance_pages():

@@ -659,6 +659,11 @@ def send_extras(patient, profile, keys, now, recipient=None):
     known = bool(cards) and all(c.kind for c in cards)
     home = PatientAddress.objects.filter(patient=patient, kind='home').exclude(line1='').first()
     facts['coverage_line'] = coverage_lines(cards) if known else ''
+    # Each card page names the card on file of its kind (2026-12-11), so
+    # "Your insurance card" after Medicare and the supplement says which one.
+    for row in cards:
+        if row.kind:
+            facts.setdefault('card_line_' + row.kind, 'We have: ' + coverage_line(row))
     contact = ContactPreference.objects.filter(patient=patient).first()
     emergency, _ = emergency_contacts(contact)
     facts['emergency_line'] = '; '.join(
@@ -1119,10 +1124,28 @@ def _old_medicare_number(patient, values, notes):
                      'look up the current Medicare number')
 
 
+def _cards_no_longer_held(patient, answers, now, notes):
+    """"I don't have this card anymore" (2026-12-11), offered only when
+    nothing changed and a card's picture is due: the card is marked no
+    longer held, as a card left unticked is when something changed, and
+    staff are asked to check it and whether a new card replaced it. The
+    note names the plan, never a number."""
+    from emr.registration_forms import NO_LONGER
+    gone = [kind for kind in CARD_KINDS if answers.get('card_%s_on_file' % kind) == NO_LONGER]
+    if not gone:
+        return
+    for row in PatientCoverage.objects.filter(patient=patient, active=True, kind__in=gone).order_by('id'):
+        row.active, row.source, row.confirmed_at, row.updated_at, row.updated_by = False, 'check_in', now, now, None
+        row.save()
+        notes.append('%s: they no longer have %s, so it is marked no longer held; check, and ask whether a '
+                     'new card replaced it' % (card_title(row.kind), row.plan or row.payer or 'it'))
+    rerank(patient)
+
+
 def _record_coverage(session, definition, answers, now, notes):
     if any(key in answers for key in ('coverage_same', 'is_medicare', 'plan', 'insurance_card_front')):
         return _record_coverage_v1(session, definition, answers, now, notes)   # a form sent before 2026-12-05
-    from emr.registration_forms import CARD_OPTIONS
+    from emr.registration_forms import CARD_OPTIONS, NOT_WITH_ME
     kiosk = _dict(session.kiosk_data)
     patient = session.patient
     if answers.get('has_insurance') is False:
@@ -1145,6 +1168,7 @@ def _record_coverage(session, definition, answers, now, notes):
         if answers.get('supplement_ask') == 'Not sure':
             notes.append('Not sure whether they have a Medicare supplement')
     elif answers.get('insurance_changed') is False:
+        _cards_no_longer_held(patient, answers, now, notes)
         PatientCoverage.objects.filter(patient=patient, active=True).update(
             source='check_in', confirmed_at=now, updated_at=now)
 
@@ -1152,7 +1176,7 @@ def _record_coverage(session, definition, answers, now, notes):
     who = 'photographed %s on %s' % (local.strftime('%-m/%-d/%Y'), session.device.name if session.device_id else 'the iPad')
     for kind in CARD_KINDS:
         if not answers.get('card_%s_front' % kind):
-            if answers.get('card_%s_with_you' % kind) == "I don't have it with me":
+            if NOT_WITH_ME in (answers.get('card_%s_with_you' % kind), answers.get('card_%s_on_file' % kind)):
                 notes.append('%s: not with them today, no picture' % card_title(kind))
             continue
         row = PatientCoverage.objects.filter(patient=patient, kind=kind, active=True).first()
@@ -1998,6 +2022,8 @@ def blank_pdf(definition):
         for field in page['fields']:
             key, kind = field['key'], field['type']
             if key in _PAPER_SKIPPED or key.startswith(('add_person', 'add_parent', 'add_adult', 'copy')):
+                continue
+            if key.startswith('card_') and key.endswith('_on_file'):     # the iPad's "picture due" question
                 continue
             label = field.get('label') or ''
             if kind == 'card_photo':

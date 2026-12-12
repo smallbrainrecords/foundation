@@ -602,6 +602,10 @@ def personalize(definition, facts):
             for name in ('label', 'help', 'summary', 'document_text', 'lead_in'):
                 if field.get(name):
                     field[name] = _fill(field[name], facts)
+            if 'help' in field and not str(field['help'] or '').strip():
+                # A help line that is only a fact this chart doesn't have (no
+                # card of that kind on file, 2026-12-11): left out, not shown blank.
+                del field['help']
             if field.get('options_from'):
                 field['options'] = [str(o) for o in facts.get(field['options_from']) or []] + \
                     list(field.get('options_tail') or [])

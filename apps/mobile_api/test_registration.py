@@ -71,6 +71,46 @@ class RegistrationFormDefinitionTests(SimpleTestCase):
         blank = forms.personalize(forms.FORMS['registration'], {'practice_name': 'X'})
         self.assertNotIn('{', json.dumps(blank['pages'][0]['intro']))
 
+    def test_each_card_page_names_the_card_on_file(self):
+        """Owner 2026-12-11: after Medicare and the supplement, "Your
+        insurance card" read as "Insurance?". Each card's page names the card
+        of its kind on file; with none, no line is added, not a blank one."""
+        definition = forms.personalize(forms.FORMS['coverage'],
+                                       {'card_line_other': 'We have: Blue Cross · ID ending in 9876'})
+        by_key = {f['key']: f for f in forms.fields(definition)}
+        for key in ('card_other_with_you', 'card_other_on_file'):
+            self.assertEqual(by_key[key]['help'], 'We have: Blue Cross · ID ending in 9876')
+        for key in ('card_medicare_with_you', 'card_medicare_on_file', 'insurance_changed'):
+            self.assertNotIn('help', by_key[key])
+        self.assertIn('not a supplement or prescription card', registration_forms.CARD_OTHER)
+        pdf = registration.blank_pdf(forms.FORMS['coverage'])          # the paper form asks once a card
+        self.assertEqual(pdf.count(b"Let's take a picture of this card."), len(registration.CARD_KINDS))
+
+    def test_only_a_card_due_a_picture_offers_no_longer_having_it(self):
+        """"I don't have this card anymore" is offered when nothing changed
+        and the card's picture is due. After the patient ticks a card it
+        would contradict the tick, so it is not offered there."""
+        definition = forms.FORMS['coverage']
+        due = {'has_coverage': True, 'has_address': True, 'minor': False, 'photo_due_other': True}
+        shown = forms.visible(definition, {'insurance_changed': False}, due)[0]
+        self.assertIn('card_other_on_file', shown)
+        self.assertNotIn('card_other_with_you', shown)
+        self.assertNotIn('card_medicare_on_file', shown)                 # no Medicare picture due
+        by_key = {f['key']: f for f in forms.fields(definition)}
+        self.assertEqual(by_key['card_other_on_file']['options'],
+                         [registration_forms.TAKE_PICTURE, registration_forms.NOT_WITH_ME,
+                          registration_forms.NO_LONGER])
+        self.assertNotIn(registration_forms.NO_LONGER, by_key['card_other_with_you']['options'])
+        picture = forms.visible(definition, {'insurance_changed': False,
+                                             'card_other_on_file': registration_forms.TAKE_PICTURE}, due)[0]
+        self.assertIn('card_other_front', picture)
+        self.assertNotIn('other_plan', picture)                          # nothing changed: the picture only
+        ticked = forms.visible(definition, dict(self.BASE, cards=[CARDS['other']]), self.CONTEXT)[0]
+        self.assertIn('card_other_with_you', ticked)
+        self.assertNotIn('card_other_on_file', ticked)
+        with self.assertRaises(forms.AnswerError):
+            self._clean(cards=[CARDS['other']], card_other_with_you=registration_forms.NO_LONGER)
+
     BASE = {'has_insurance': True, 'injury': 'None of these', 'mail_elsewhere': False, 'address_same': 'Yes'}
     CONTEXT = {'has_coverage': False, 'has_address': True, 'minor': False}
 
@@ -640,12 +680,51 @@ class RegistrationSubmitTests(_RegistrationBase):
                                       state='MI', zip_code='49431')
         ids, opened = self._open(['coverage'])
         self.assertTrue(opened['context']['photo_due_other'])       # no picture on file
-        self._submit_ok(ids[0], {'insurance_changed': False, 'card_other_with_you': "I don't have it with me",
+        self._submit_ok(ids[0], {'insurance_changed': False, 'card_other_on_file': "I don't have it with me",
                                  'injury': 'None of these', 'id_kind': "I don't have it with me",
                                  'address_same': 'Yes', 'mail_elsewhere': False})
         row.refresh_from_db()
         self.assertEqual((row.source, row.active, row.rank), ('check_in', True, 'primary'))
         self.assertIsNotNone(row.confirmed_at)
+        self.assertIn('Insurance card: not with them today, no picture', self._flags())
+
+    def test_a_card_they_no_longer_have_is_marked_no_longer_held(self):
+        """Owner 2026-12-11: nothing changed, but a card's picture is due and
+        the patient no longer has that card. "I don't have this card anymore"
+        marks it no longer held, the cards after it move up, and staff are
+        asked to check it and whether a new card replaced it."""
+        on_file = {'medicare': ('primary', 'Medicare', '1EG4TE5MK73'),
+                   'other': ('secondary', 'Blue Cross', 'BC559876'),
+                   'supplement': ('third', 'AARP Medigap', 'AA1234')}
+        for kind, (rank, plan, number) in on_file.items():
+            PatientCoverage.objects.create(patient=self.patient, kind=kind, rank=rank, plan=plan, payer=plan,
+                                           member_id=number, source='staff')
+        PatientAddress.objects.create(patient=self.patient, kind='home', line1='12 Oak St', city='Ludington',
+                                      state='MI', zip_code='49431')
+        ids, opened = self._open(['coverage'])
+        sid = ids[0]
+        for kind in on_file:
+            self.assertTrue(opened['context']['photo_due_' + kind])     # no picture on file
+        by_key = {f['key']: f for page in opened['form']['pages'] for f in page['fields']}
+        self.assertEqual(by_key['card_other_on_file']['help'], 'We have: Blue Cross · ID ending in 9876')
+        self.assertEqual(by_key['card_medicare_on_file']['help'], 'We have: Medicare · ID ending in MK73')
+        self.assertNotIn('help', by_key['card_medicaid_on_file'])         # no Medicaid card on file
+        self._submit_ok(sid, {'insurance_changed': False, 'card_medicare_on_file': 'Take a picture',
+                              'card_medicare_front': {'ref': self._upload(sid, 'card_medicare_front')},
+                              'card_supplement_on_file': "I don't have it with me",
+                              'card_other_on_file': "I don't have this card anymore",
+                              'id_kind': "I don't have it with me", 'address_same': 'Yes', 'mail_elsewhere': False})
+        rows = {c.kind: c for c in PatientCoverage.objects.filter(patient=self.patient)}
+        self.assertEqual({k: r.rank for k, r in rows.items()},
+                         {'medicare': 'primary', 'supplement': 'secondary', 'other': 'x:1'})
+        self.assertEqual((rows['other'].active, rows['other'].source), (False, 'check_in'))
+        self.assertTrue(rows['supplement'].active and rows['medicare'].active)
+        self.assertIsNotNone(rows['medicare'].card_document_id)
+        flags = self._flags()
+        self.assertIn('Insurance card: they no longer have Blue Cross, so it is marked no longer held; check, '
+                      'and ask whether a new card replaced it', flags)
+        self.assertIn('Medicare supplement card: not with them today, no picture', flags)
+        self.assertNotIn('BC559876', json.dumps(flags))
 
     def test_check_in_records_the_insurance_and_files_no_registration_label(self):
         ids, opened = self._open(['checkin'])
