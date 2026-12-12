@@ -2258,6 +2258,10 @@ class CheckInSession(models.Model):
       * 'locked'    — the date of birth was wrong three times.
       * 'abandoned' — nobody touched the iPad for too long mid-form.
       * 'expired'   — nobody started it in time.
+      * 'paused'    — set aside to finish later (2026-12-11), from the Mac,
+        the iPad's Pause button, or because the patient walked away. Not on
+        any iPad; resumed on either one, date of birth first; ends
+        ('expired') at the close of the clinic day.
 
     `answers` is JSON keyed by the form's field keys. `submit_client_uuid`
     makes a retried submit return the first one instead of filing the form

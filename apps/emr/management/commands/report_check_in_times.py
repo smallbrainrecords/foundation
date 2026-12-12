@@ -79,7 +79,11 @@ def ending(status, verified, kiosk):
     if status == 'cancelled':
         return {'taken_back': 'taken_back', 'replaced': 'closed_for_another_patient',
                 'resent': 'sent_again'}.get(kiosk.get('closed_by'), 'cancelled')
+    if status == 'paused':
+        return 'paused'
     if status == 'expired':
+        if kiosk.get('closed_by') == 'paused':
+            return 'paused_not_resumed'
         return 'ran_out_of_time' if verified else 'never_started'
     if status == 'abandoned':
         return 'walked_away'
@@ -151,7 +155,7 @@ class Command(BaseCommand):
         by_form = defaultdict(lambda: {
             'sent': 0, 'started': 0, 'endings': Counter(), 'resumed': 0, 'fill': [], 'wait': [],
             'misses': 0, 'forms_with_misses': 0, 'review': [], 'stopped_at': Counter(),
-            'events': Counter(), 'forms_with': Counter()})
+            'events': Counter(), 'forms_with': Counter(), 'resumed_after_pause': 0})
         by_question = Counter()           # (form, kind, key) -> count, from the iPad's events
         for (sid, form_key, status, batch, created, verified, submitted, reviewed,
              attempts, kiosk_text, place_text) in rows:
@@ -162,6 +166,8 @@ class Command(BaseCommand):
             form['endings'][how] += 1
             if kiosk.get('resumed'):
                 form['resumed'] += 1
+            if kiosk.get('pauses'):
+                form['resumed_after_pause'] += 1
             if verified:
                 form['started'] += 1
                 if not batch or first_of_batch.get(batch) == sid:
@@ -182,7 +188,8 @@ class Command(BaseCommand):
                     if event.get('k'):
                         by_question[(form_key, event['e'], event['k'])] += 1
             form['forms_with'].update(kinds)
-            if how in ('walked_away', 'ran_out_of_time', 'taken_back', 'closed_for_another_patient'):
+            if how in ('walked_away', 'ran_out_of_time', 'taken_back', 'closed_for_another_patient',
+                       'paused', 'paused_not_resumed'):
                 place = _json(place_text)
                 form['stopped_at'][place.get('topic') or place.get('screen') or 'unknown'] += 1
 
@@ -194,6 +201,7 @@ class Command(BaseCommand):
             form = by_form[form_key]
             self.emit('form', form=form_key, sent=form['sent'], started=form['started'],
                       endings=dict(form['endings']), resumed=form['resumed'],
+                      resumed_after_pause=form['resumed_after_pause'],
                       minutes_to_send_in=spread(form['fill']), minutes_waiting=spread(form['wait']),
                       birth_date_misses=form['misses'], forms_with_birth_date_misses=form['forms_with_misses'],
                       hours_until_reviewed=spread(form['review']),

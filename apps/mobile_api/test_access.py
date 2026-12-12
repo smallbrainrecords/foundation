@@ -256,7 +256,7 @@ class SignedOutTests(Clinic):
     # Their own credential: a password, or the iPad's device token.
     OPEN = {'mobile_healthz', 'mobile_login', 'mobile_register', 'kiosk_pair', 'kiosk_current',
             'kiosk_verify', 'kiosk_photo', 'kiosk_submit', 'kiosk_abandon', 'kiosk_draft',
-            'kiosk_drawing'}
+            'kiosk_drawing', 'kiosk_pause', 'kiosk_resume'}
 
     def test_every_other_route_sends_signed_out_to_sign_in(self):
         for pattern, callback in api_routes():

@@ -101,6 +101,13 @@ OPEN = ('waiting', 'verified')
 # out. Answers saved on such a form are offered to the next one of the same
 # kind sent the same day (`_stopped_answers`).
 STOPPED = ('abandoned', 'cancelled', 'expired')
+# A hand-off set aside to finish later (2026-12-11, SBR1
+# PLAN_CHECKIN_IPAD_FLOW_2026-12.md 4b): staff pressed Pause on the Mac,
+# someone pressed Pause on the iPad, or the patient walked away. Its iPad is
+# free for other patients at once; its answers and the question the patient
+# was on are kept; it opens again on either iPad, date of birth first
+# (`_resume_hand_off`). It ends at the close of the clinic day (`_deadline`).
+PAUSED = 'paused'
 # Never carried into another form: a memory test is taken in one sitting,
 # with a word list chosen for that send, and a drawing belongs to the form
 # that stored it.
@@ -378,11 +385,26 @@ def _is_queued(session):
                                               id__lt=session.id, status__in=OPEN).exists())
 
 
+def _waiting_since(session):
+    """When a waiting form's time starts: when it was sent, or resumed."""
+    resumed = _parse_iso(_kiosk_data(session).get('resumed_at'))
+    return max(session.created_at, resumed) if resumed else session.created_at
+
+
+def _clinic_day_end(moment):
+    """The midnight after `moment`, the clinic's time."""
+    day = timezone.localtime(moment).date() + datetime.timedelta(days=1)
+    return timezone.make_aware(datetime.datetime.combine(day, datetime.time.min))
+
+
 def _deadline(session):
+    if session.status == PAUSED:
+        paused = _parse_iso((_kiosk_data(session).get('paused') or {}).get('at')) or session.created_at
+        return _clinic_day_end(paused)
     if session.status == 'waiting':
         if _is_queued(session):
             return None
-        return session.created_at + datetime.timedelta(minutes=WAIT_MINUTES)
+        return _waiting_since(session) + datetime.timedelta(minutes=WAIT_MINUTES)
     if session.status == 'verified':
         started = session.verified_at or session.created_at
         draft_at = _parse_iso(_kiosk_data(session).get('draft_at'))
@@ -392,14 +414,100 @@ def _deadline(session):
     return None
 
 
-def _close_rest(session, status, now):
-    """The forms queued behind `session` in its hand-off end with it."""
+def _close_rest(session, status, now, statuses=OPEN, later_only=True, closed_by=None):
+    """The forms of `session`'s hand-off still in `statuses` end with it: by
+    default the open ones queued behind it; with `later_only=False` the
+    earlier ones too (Take Back and a paused hand-off end whole). Each keeps
+    `closed_by` when given."""
     if not session.batch:
         return []
-    rest = list(CheckInSession.objects.filter(batch=session.batch, device_id=session.device_id,
-                                              id__gt=session.id, status__in=OPEN).values_list('id', flat=True))
-    CheckInSession.objects.filter(id__in=rest).update(status=status, closed_at=now)
+    rows = (CheckInSession.objects.filter(batch=session.batch, device_id=session.device_id, status__in=statuses)
+            .exclude(pk=session.pk))
+    if later_only:
+        rows = rows.filter(id__gt=session.id)
+    rest = list(rows.values_list('id', flat=True))
+    if closed_by is None:
+        CheckInSession.objects.filter(id__in=rest).update(status=status, closed_at=now)
+        return rest
+    for row in CheckInSession.objects.filter(id__in=rest):
+        kiosk = _kiosk_data(row)
+        kiosk['closed_by'] = closed_by
+        row.status, row.closed_at, row.kiosk_data = status, now, json.dumps(kiosk)
+        row.save(update_fields=['status', 'closed_at', 'kiosk_data'])
     return rest
+
+
+def _pause_hand_off(session, by, now, user=None):
+    """Pauses `session` and every form of its hand-off still open. Each
+    keeps its answers, its place (`place`, the question the patient was on)
+    and its iPad, offered first on resume; the iPad is free at once (it shows
+    only open forms). `by`: 'staff', 'ipad' or 'walked_away'. Returns the ids
+    paused."""
+    ids = [session.id]
+    if session.batch:
+        ids = list(CheckInSession.objects.filter(batch=session.batch, device_id=session.device_id,
+                                                 status__in=OPEN).values_list('id', flat=True))
+    stamp = {'at': now.isoformat(), 'by': by, 'device_id': session.device_id}
+    if user is not None:
+        stamp['user_id'] = user.id
+    rows = [session] + list(CheckInSession.objects.select_for_update().filter(id__in=ids).exclude(pk=session.pk))
+    for row in rows:
+        kiosk = _kiosk_data(row)
+        kiosk['paused'] = dict(stamp, was=row.status)
+        row.status = PAUSED
+        row.kiosk_data = json.dumps(kiosk)
+        row.save(update_fields=['status', 'kiosk_data'])
+    return sorted(row.id for row in rows)
+
+
+def _paused_rows(session):
+    """The paused forms of `session`'s hand-off, in the order they open."""
+    rows = CheckInSession.objects.filter(pk=session.pk)
+    if session.batch:
+        rows = CheckInSession.objects.filter(batch=session.batch, device_id=session.device_id)
+    return rows.filter(status=PAUSED).order_by('id')
+
+
+def _resume_needs_build(rows):
+    """The iPad build a resumed hand-off needs: what its send needed."""
+    needed = [MULTI_FORM_MIN_APP_BUILD] if len(rows) > 1 else []
+    for row in rows:
+        definition = _definition(row)
+        if definition is None:
+            continue
+        context = _kiosk_data(row).get('context') or {}
+        needed.append(definition.get('min_app_build') or 0)
+        if context.get('registration') is True:
+            needed.append(definition.get('visit_min_app_build') or 0)
+    return max(needed or [0])
+
+
+def _resume_hand_off(session, device, now):
+    """The paused forms of `session`'s hand-off open again on `device`,
+    waiting for the date of birth, with fresh tries and a fresh 30 minutes.
+    The whole hand-off moves with them, so "Form 2 of 3" and the photo-once
+    rule still see the forms already in. Whatever was open on `device`
+    closes, as a send closes it. Returns (the ids resumed, the ids closed)."""
+    paused = list(_paused_rows(session).select_for_update())
+    replaced = []
+    for row in CheckInSession.objects.select_for_update().filter(device=device, status__in=OPEN):
+        kiosk_row = _kiosk_data(row)
+        kiosk_row['closed_by'] = 'resent' if row.patient_id == session.patient_id else 'replaced'
+        row.status, row.closed_at, row.kiosk_data = 'cancelled', now, json.dumps(kiosk_row)
+        row.save(update_fields=['status', 'closed_at', 'kiosk_data'])
+        replaced.append(row.id)
+    if session.batch and session.device_id != device.id:
+        CheckInSession.objects.filter(batch=session.batch, device_id=session.device_id).update(device=device)
+    for row in paused:
+        kiosk = _kiosk_data(row)
+        kiosk.pop('paused', None)
+        kiosk['pauses'] = int(kiosk.get('pauses') or 0) + 1
+        kiosk['resumed_at'] = now.isoformat()
+        row.status, row.verify_attempts, row.device = 'waiting', 0, device
+        row.kiosk_data = json.dumps(kiosk)
+        row.save(update_fields=['status', 'verify_attempts', 'device', 'kiosk_data'])
+    session.refresh_from_db()
+    return [row.id for row in paused], replaced
 
 
 def _stopped_answers(patient, definition, kiosk, now):
@@ -552,6 +660,11 @@ def _takes_late_save(session, now):
     the iPad's last save (2026-12-04): the iPad hears of the closing at its
     next poll, up to 10 seconds later, and what the patient entered meanwhile
     used to be refused and lost. Never a filed form; the form stays closed."""
+    if session.status == PAUSED:
+        # Paused from the Mac (2026-12-11): the same two minutes.
+        paused = _parse_iso((_kiosk_data(session).get('paused') or {}).get('at'))
+        return (session.verified_at is not None and paused is not None
+                and now - paused <= datetime.timedelta(seconds=LATE_SAVE_SECONDS))
     return (session.status in STOPPED and session.verified_at is not None
             and session.document_id is None and session.closed_at is not None
             and now - session.closed_at <= datetime.timedelta(seconds=LATE_SAVE_SECONDS))
@@ -576,6 +689,9 @@ def _refresh_resume(session, now):
     of its own yet: one that was waiting for a date of birth, or the next
     form of a hand-off. True when the answers changed."""
     kiosk = _kiosk_data(session)
+    if kiosk.get('pauses'):
+        # Paused and resumed (2026-12-11): the form holds its own answers.
+        return False
     definition = _definition(session, kiosk)
     if definition is None:
         return False
@@ -593,6 +709,15 @@ def _expire_if_due(session, now=None):
     deadline = _deadline(session)
     if deadline is not None and (now or timezone.now()) >= deadline:
         now = now or timezone.now()
+        if session.status == PAUSED:
+            # Paused and not resumed the same day: the hand-off ends whole.
+            kiosk = _kiosk_data(session)
+            kiosk['closed_by'] = 'paused'
+            session.status, session.closed_at, session.kiosk_data = 'expired', now, json.dumps(kiosk)
+            session.save(update_fields=['status', 'closed_at', 'kiosk_data'])
+            rest = _close_rest(session, 'expired', now, statuses=(PAUSED,), later_only=False, closed_by='paused')
+            _log('checkin_expired', session_id=session.id, device_id=session.device_id, also=rest, paused=True)
+            return True
         session.status = 'expired'
         session.closed_at = now
         session.save(update_fields=['status', 'closed_at'])
@@ -657,6 +782,18 @@ def session_json(session, include_answers=False, viewer=None):
         # (`_stopped_answers`); 0 when it started empty.
         'resumed_answers': (_kiosk_data(session).get('resumed') or {}).get('answers', 0),
     }
+    if session.status == PAUSED:
+        # A paused hand-off (2026-12-11): who paused it and when, how much
+        # it holds, and the question the patient was on.
+        pause = _kiosk_data(session).get('paused') or {}
+        data['answered_count'] = len(_json_dict(session.answers))
+        data['paused'] = {'at': pause.get('at'), 'by': pause.get('by'),
+                          'by_name': _display(User.objects.filter(pk=pause['user_id']).first())
+                          if pause.get('user_id') else '',
+                          'ends_at': _iso(_deadline(session))}
+        last = paused_place_json(session)
+        if last is not None:
+            data['place'] = last
     if session.status in STOPPED:
         # How much a stopped form holds, so the Mac can offer "File What's
         # Answered" (2026-12-04); `unfinished_fileable` is false once filed.
@@ -1057,6 +1194,15 @@ def place_json(session, now=None):
     return out
 
 
+def paused_place_json(session):
+    """Where a paused form stopped: the place the iPad last said, without
+    the live parts (2026-12-11)."""
+    place = _json_dict(session.place)
+    if place.get('screen') not in PLACE_SCREENS:
+        return None
+    return {key: place[key] for key in ('screen', 'n', 'of', 'topic') if place.get(key)}
+
+
 def _device_for(request):
     header = request.META.get('HTTP_AUTHORIZATION', '')
     if not header.startswith('Bearer '):
@@ -1146,6 +1292,15 @@ def kiosk_current(request):
     payload = {'success': True, 'device_name': device.name, 'session': None}
     if session is not None:
         payload['session'] = _kiosk_session_json(session)
+    try:
+        asked = int(request.GET.get('session', ''))
+    except (TypeError, ValueError):
+        asked = None
+    if asked and (session is None or session.id != asked) and \
+            CheckInSession.objects.filter(pk=asked, device=device, status=PAUSED).exists():
+        # The form this iPad had open was paused at the front desk
+        # (2026-12-11), so the iPad can say so. Only a form of this iPad.
+        payload['paused'] = True
     return JsonResponse(payload)
 
 
@@ -1227,9 +1382,10 @@ def _kiosk_open_form(session, profile):
         'form': definition,
         'prefill': prefill,
         'carried': carried,
-        # Where a form picking up an earlier one opens (2026-12-11): the
-        # question the patient was on. Older iPads ignore it.
-        'resume_key': (kiosk.get('resumed') or {}).get('key') or '',
+        # Where the form opens (2026-12-11): the question the patient was
+        # on, in this form (paused and resumed, or an iPad started again
+        # mid-form) or in the one it picks up from. Older iPads ignore it.
+        'resume_key': _json_dict(session.place).get('key') or (kiosk.get('resumed') or {}).get('key') or '',
         'has_photo': bool(session.photo and session.photo.name),
         # Read by the form's show_if rules; never shown to the patient.
         'context': context,
@@ -1908,6 +2064,84 @@ def kiosk_abandon(request, session_id):
     return JsonResponse({'success': True, 'status': session.status})
 
 
+@csrf_exempt
+def kiosk_pause(request, session_id):
+    """POST {answers?, events?, reason?} -> the form and the rest of its
+    hand-off are paused (2026-12-11): someone pressed Pause on the iPad
+    (`reason` "ipad"), or the patient walked away ("walked_away"; an iPad
+    build from 2026-12-11, older ones call `abandon`, which ends the form).
+    What was on screen is kept. The iPad is free at once; staff resume the
+    hand-off from the Mac, or the iPad that paused it does (`kiosk_resume`)."""
+    if request.method != 'POST':
+        return _refuse('method_not_allowed', 405)
+    device = _device_for(request)
+    if device is None:
+        return _unpaired()
+    if not enabled():
+        return _disabled()
+    body = _body(request)
+    reason = 'walked_away' if body.get('reason') == 'walked_away' else 'ipad'
+    with transaction.atomic():
+        session = _device_session(device, session_id, lock=True)
+        if session is None:
+            return _not_found()
+        now = timezone.now()
+        if session.status == PAUSED:
+            return JsonResponse({'success': True, 'status': PAUSED, 'already': True})
+        if session.status not in OPEN or _expire_if_due(session, now):
+            return _refuse('not_open', 409, status=session.status)
+        kept = None
+        if session.status == 'verified':
+            kiosk = _kiosk_data(session)
+            definition = _definition(session, kiosk)
+            fields = []
+            if body.get('answers'):
+                try:
+                    kept, _ = _draft_answers(definition, body['answers'], kiosk)
+                except forms.AnswerError:
+                    kept = None
+                if kept:
+                    session.answers = json.dumps(kept)
+                    fields.append('answers')
+            if _note_events(kiosk, definition, body.get('events')):
+                session.kiosk_data = json.dumps(kiosk)
+                fields.append('kiosk_data')
+            if fields:
+                session.save(update_fields=fields)
+        ids = _pause_hand_off(session, reason, now)
+    _log('checkin_paused', session_id=session.id, by=reason, ids=ids, answers=len(kept or {}))
+    return JsonResponse({'success': True, 'status': PAUSED})
+
+
+@csrf_exempt
+def kiosk_resume(request, session_id):
+    """POST -> a hand-off this iPad paused with its Pause button opens again
+    here, waiting for the date of birth (2026-12-11). Refused while this
+    iPad has another form open (`busy`), and for a hand-off paused another
+    way (`not_paused_here`): staff resume those from the Mac."""
+    if request.method != 'POST':
+        return _refuse('method_not_allowed', 405)
+    device = _device_for(request)
+    if device is None:
+        return _unpaired()
+    if not enabled():
+        return _disabled()
+    with transaction.atomic():
+        session = _device_session(device, session_id, lock=True)
+        if session is None:
+            return _not_found()
+        now = timezone.now()
+        if session.status != PAUSED or _expire_if_due(session, now):
+            return _refuse('not_paused', 409, status=session.status)
+        if (_kiosk_data(session).get('paused') or {}).get('by') != 'ipad':
+            return _refuse('not_paused_here', 409)
+        if CheckInSession.objects.filter(device=device, status__in=OPEN).exists():
+            return _refuse('busy', 409)
+        resumed, _ = _resume_hand_off(session, device, now)
+    _log('checkin_unpaused', session_id=session.id, by='ipad', device_id=device.id, ids=resumed)
+    return JsonResponse({'success': True, 'status': 'waiting'})
+
+
 # ---------------------------------------------------------------------------
 # Staff routes (session auth)
 # ---------------------------------------------------------------------------
@@ -2224,6 +2458,14 @@ def mobile_check_in_send(request, patient_id):
                 row.status, row.closed_at, row.kiosk_data = 'cancelled', now, json.dumps(kiosk_row)
                 row.save(update_fields=['status', 'closed_at', 'kiosk_data'])
                 replaced.append(row.id)
+            # A hand-off this patient paused ends too (2026-12-11): new forms
+            # take its place, and Send Again's rule carries its answers.
+            for row in CheckInSession.objects.select_for_update().filter(patient=patient, status=PAUSED):
+                kiosk_row = _kiosk_data(row)
+                kiosk_row['closed_by'] = 'resent'
+                row.status, row.closed_at, row.kiosk_data = 'cancelled', now, json.dumps(kiosk_row)
+                row.save(update_fields=['status', 'closed_at', 'kiosk_data'])
+                replaced.append(row.id)
             sessions = []
             resumed = []
             for definition in definitions:
@@ -2293,6 +2535,12 @@ def mobile_check_in_sessions(request):
             recent_rows.append(session_json(session))
         else:
             open_rows.append(session_json(session))
+    paused_rows = []
+    for session in qs.filter(status=PAUSED).order_by('id')[:50]:
+        if _expire_if_due(session, now):
+            recent_rows.append(session_json(session))
+        elif session.status == PAUSED:
+            paused_rows.append(session_json(session))
     for session in qs.filter(status='submitted').order_by('-submitted_at')[:50]:
         review_rows.append(session_json(session, include_answers=True, viewer=request.user))
     since = now - datetime.timedelta(hours=RECENT_HOURS)
@@ -2300,7 +2548,9 @@ def mobile_check_in_sessions(request):
                               closed_at__gte=since).order_by('-closed_at')[:50]):
         recent_rows.append(session_json(session))
     payload = {'success': True, 'enabled': True, 'server_time': _iso(now),
-               'open': open_rows, 'to_review': review_rows, 'recent': recent_rows}
+               'open': open_rows, 'to_review': review_rows, 'recent': recent_rows,
+               # Paused hand-offs (2026-12-11); an older Mac ignores the key.
+               'paused': paused_rows}
     if patient_id:
         # When each form was last finished for this patient: the PCMH
         # partnership discussion is repeated at least every 2-3 years, and
@@ -2329,24 +2579,92 @@ def _staff_session(request, session_id, lock=False):
 @csrf_exempt
 @login_required
 def mobile_check_in_cancel(request, session_id):
-    """POST -> take a waiting or open form back (the iPad goes back to its
-    welcome screen within a few seconds)."""
+    """POST -> take a waiting, open or paused form back, with the rest of
+    its hand-off (the iPad goes back to its welcome screen within a few
+    seconds)."""
     if request.method != 'POST':
         return _refuse('method_not_allowed', 405)
     with transaction.atomic():
         session = _staff_session(request, session_id, lock=True)
         if session is None:
             return _not_found()
-        if session.status in OPEN:
+        if session.status in OPEN or session.status == PAUSED:
             kiosk = _kiosk_data(session)
             kiosk['closed_by'] = 'taken_back'
             session.status = 'cancelled'
             session.closed_at = timezone.now()
             session.kiosk_data = json.dumps(kiosk)
             session.save(update_fields=['status', 'closed_at', 'kiosk_data'])
-            rest = _close_rest(session, 'cancelled', session.closed_at)
+            # Every form of the hand-off still out, earlier ones too
+            # (2026-12-11: the Mac takes back the one it shows, which was
+            # the last of a hand-off, and the iPad kept the first).
+            rest = _close_rest(session, 'cancelled', session.closed_at, statuses=OPEN + (PAUSED,),
+                               later_only=False, closed_by='taken_back')
             _log('checkin_cancelled', session_id=session.id, actor_id=request.user.id, also=rest)
     return JsonResponse({'success': True, 'session': session_json(session)})
+
+
+@csrf_exempt
+@login_required
+def mobile_check_in_pause(request, session_id):
+    """POST -> pause a form that is out, with the rest of its hand-off
+    (2026-12-11, SBR1 PLAN_CHECKIN_IPAD_FLOW_2026-12.md 4b). The iPad goes
+    back to its welcome screen within seconds, free for other patients; what
+    the patient entered and the question they were on are kept, for Resume.
+    Ends at the close of the clinic day."""
+    if request.method != 'POST':
+        return _refuse('method_not_allowed', 405)
+    if not enabled():
+        return _disabled()
+    with transaction.atomic():
+        session = _staff_session(request, session_id, lock=True)
+        if session is None:
+            return _not_found()
+        now = timezone.now()
+        if session.status in OPEN and not _expire_if_due(session, now):
+            ids = _pause_hand_off(session, 'staff', now, user=request.user)
+            _log('checkin_paused', session_id=session.id, by='staff', actor_id=request.user.id, ids=ids)
+        elif session.status != PAUSED:
+            return _refuse('not_open', 409, status=session.status)
+    return JsonResponse({'success': True, 'session': session_json(session)})
+
+
+@csrf_exempt
+@login_required
+def mobile_check_in_resume(request, session_id):
+    """POST {device_id} -> a paused hand-off opens again on that iPad (either
+    one), waiting for the date of birth; the patient then lands on the
+    question they were on (2026-12-11). Whatever was open on that iPad
+    closes, as a send closes it: the Mac says so first."""
+    if request.method != 'POST':
+        return _refuse('method_not_allowed', 405)
+    if not enabled():
+        return _disabled()
+    try:
+        device_id = int(_body(request).get('device_id'))
+    except (TypeError, ValueError):
+        return _refuse('device_required', 400)
+    with transaction.atomic():
+        session = _staff_session(request, session_id, lock=True)
+        if session is None:
+            return _not_found()
+        now = timezone.now()
+        if session.status != PAUSED or _expire_if_due(session, now):
+            return _refuse('not_paused', 409, status=session.status)
+        device = CheckInDevice.objects.select_for_update().filter(pk=device_id, revoked_at__isnull=True).first()
+        if device is None:
+            return _refuse('unknown_device', 400)
+        if not device.token_hash:
+            return _refuse('device_not_paired', 409)
+        needed = _resume_needs_build(list(_paused_rows(session)))
+        if needed and (device.app_build or 0) < needed:
+            return _refuse('update_ipad', 409, min_app_build=needed, app_build=device.app_build)
+        resumed, replaced = _resume_hand_off(session, device, now)
+    _log('checkin_unpaused', session_id=session.id, by='staff', actor_id=request.user.id, device_id=device.id,
+         ids=resumed, replaced=replaced)
+    sessions = CheckInSession.objects.filter(id__in=resumed).select_related('patient', 'device', 'sent_by')
+    return JsonResponse({'success': True, 'session': session_json(session),
+                         'sessions': [session_json(row) for row in sessions.order_by('id')]})
 
 
 UNFINISHED_WHY = {
@@ -2361,6 +2679,8 @@ def _unfinished_why(session, kiosk):
     another patient."""
     if session.status == 'cancelled' and kiosk.get('closed_by') in ('replaced', 'resent'):
         return 'closed when new forms were sent to the iPad'
+    if session.status == 'expired' and kiosk.get('closed_by') == 'paused':
+        return 'paused and not finished the same day'
     return UNFINISHED_WHY.get(session.status, 'stopped')
 
 

@@ -3661,6 +3661,8 @@ class StampCoverageSweepTests(TestCase):
         'kiosk_verify': 'check-in session state; nothing reaches the chart until submit (which stamps)',
         'kiosk_photo': 'held on the check-in session; reaches the chart only through apply (which stamps)',
         'kiosk_abandon': 'check-in session state, nothing filed',
+        'kiosk_pause': 'check-in session state (paused, answers held on the session), nothing filed',
+        'kiosk_resume': 'check-in session state, nothing filed',
         'kiosk_draft': 'answers so far, held on the check-in session; nothing reaches the chart until submit (which stamps)',
         'kiosk_drawing': 'a drawing held on the check-in session; filed with the form at submit (which stamps)',
         'mobile_check_in_devices': 'check-in iPad list, not chart data',
@@ -3668,6 +3670,8 @@ class StampCoverageSweepTests(TestCase):
         'mobile_check_in_device_remove': 'check-in iPad state, not chart data',
         'mobile_check_in_send': 'check-in session state; nothing reaches the chart until submit (which stamps)',
         'mobile_check_in_cancel': 'check-in session state, nothing filed',
+        'mobile_check_in_pause': 'check-in session state, nothing filed',
+        'mobile_check_in_resume': 'check-in session state, nothing filed',
     }
 
     GET_ONLY = {
@@ -12106,6 +12110,218 @@ class CheckInCarryTests(_HandOffBase):
         notes = {q['key']: q['notes'] for section in described['sections'] for q in section['questions']}
         self.assertIn(help_words.CARRY_WORDS, notes['language'])
         self.assertNotIn(help_words.CARRY_WORDS, notes['partnership'])
+
+
+class CheckInPauseTests(_HandOffBase):
+    """Pause (2026-12-11, SBR1 PLAN_CHECKIN_IPAD_FLOW_2026-12.md 4b): a
+    hand-off set aside keeps its answers and place, frees its iPad, opens
+    again on either iPad after the date of birth, and ends at midnight."""
+
+    def _started(self, keys=('checkin', 'gad7'), client_uuid='pause-1'):
+        from emr import check_in_forms
+        ids = self._sent_ids(list(keys), client_uuid=client_uuid)
+        self.assertEqual(self._verify(ids[0]).status_code, 200)
+        second = check_in_forms.FORMS['checkin']['pages'][1]['fields'][0]['key']
+        self.assertEqual(self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % ids[0],
+                                          {'answers': {'reason': 'Cough for a week'}}).status_code, 200)
+        self._kiosk_get('/api/checkin/kiosk/current?session=%d&screen=page&key=%s&n=2&of=4' % (ids[0], second))
+        return ids, second
+
+    def _lists(self):
+        self._login(self.team_nurse)
+        return self.client.get('/api/checkin/sessions?patient_id=%d' % self.patient.id).json()
+
+    def _status(self, sid):
+        return CheckInSession.objects.get(pk=sid).status
+
+    def test_staff_pause_frees_the_ipad_and_keeps_answers_and_place(self):
+        ids, second = self._started()
+        self._login(self.team_nurse)
+        # The Mac pauses the form it shows: the last of the hand-off.
+        response = self._post('/api/checkin/session/%d/pause' % ids[1])
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual([self._status(i) for i in ids], ['paused', 'paused'])
+        self.assertIsNone(self._kiosk_get('/api/checkin/kiosk/current').json()['session'])
+        lists = self._lists()
+        self.assertEqual(lists['open'], [])
+        paused = {row['id']: row for row in lists['paused']}
+        self.assertEqual(set(paused), set(ids))
+        self.assertEqual(paused[ids[0]]['answered_count'], 1)
+        self.assertEqual(paused[ids[0]]['paused']['by'], 'staff')
+        self.assertEqual(paused[ids[0]]['place']['n'], 2)
+        self.assertNotIn('heard_ago', paused[ids[0]]['place'])
+        # The iPad is free: another patient's forms leave the paused ones be.
+        CheckInSession.objects.create(device_id=self.device_id, patient=self.other_patient, form_key='checkin',
+                                      client_uuid='other-patient', status='waiting')
+        self.assertEqual(self._kiosk_get('/api/checkin/kiosk/current').json()['session']['status'], 'waiting')
+        self.assertEqual([self._status(i) for i in ids], ['paused', 'paused'])
+        # A second press changes nothing.
+        self.assertEqual(self._post('/api/checkin/session/%d/pause' % ids[0]).status_code, 200)
+
+    def test_the_ipad_hears_its_form_was_paused(self):
+        ids, second = self._started(keys=('checkin',))
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[0])
+        answer = self._kiosk_get('/api/checkin/kiosk/current?session=%d&screen=page&key=%s&n=2&of=4'
+                                 % (ids[0], second)).json()
+        self.assertEqual((answer['session'], answer.get('paused')), (None, True))
+        # Another iPad can't ask about it.
+        gold, gold_token = self._pair('Gold iPad')
+        answer = self._kiosk_get('/api/checkin/kiosk/current?session=%d' % ids[0], token=gold_token).json()
+        self.assertNotIn('paused', answer)
+
+    def test_resume_opens_on_the_question_they_were_on_after_the_birth_date(self):
+        ids, second = self._started()
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[0])
+        response = self._post('/api/checkin/session/%d/resume' % ids[0], {'device_id': self.device_id})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual([self._status(i) for i in ids], ['waiting', 'waiting'])
+        current = self._kiosk_get('/api/checkin/kiosk/current').json()['session']
+        self.assertEqual((current['id'], current['status'], current['attempts_left']), (ids[0], 'waiting', 3))
+        self.assertNotIn('form', current)
+        opened = self._verify(ids[0]).json()['session']
+        self.assertEqual(opened['draft'], {'reason': 'Cough for a week'})
+        self.assertEqual(opened['resume_key'], second)
+        self.assertEqual(opened['batch']['count'], 2)
+        self.assertEqual(self._submit(ids[0]).status_code, 200)
+        self.assertEqual(self._kiosk_get('/api/checkin/kiosk/current').json()['session']['id'], ids[1])
+
+    def test_a_resumed_form_has_its_own_time_and_keeps_its_own_answers(self):
+        # An earlier stopped Check-in the same day must not replace the
+        # resumed form's own answers.
+        earlier = self._sent_ids(['checkin'], client_uuid='earlier')[0]
+        self._verify(earlier)
+        self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % earlier, {'answers': {'reason': 'Old reason'}})
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/cancel' % earlier)
+        ids, _ = self._started(keys=('checkin',), client_uuid='later')
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[0])
+        sent = timezone.now() - datetime.timedelta(minutes=45)
+        CheckInSession.objects.filter(pk=ids[0]).update(created_at=sent)
+        self._post('/api/checkin/session/%d/resume' % ids[0], {'device_id': self.device_id})
+        current = self._kiosk_get('/api/checkin/kiosk/current').json()['session']
+        self.assertEqual(current['id'], ids[0])
+        self.assertEqual(self._verify(ids[0]).json()['session']['draft'], {'reason': 'Cough for a week'})
+
+    def test_resume_on_the_other_ipad_moves_the_whole_hand_off(self):
+        ids, _ = self._started()
+        self.assertEqual(self._submit(ids[0]).status_code, 200)
+        gold, gold_token = self._pair('Gold iPad')
+        CheckInDevice.objects.filter(pk=gold).update(app_build=93)
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[1])
+        self.assertEqual(self._status(ids[0]), 'submitted')
+        response = self._post('/api/checkin/session/%d/resume' % ids[1], {'device_id': gold})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertIsNone(self._kiosk_get('/api/checkin/kiosk/current').json()['session'])
+        current = self._kiosk_get('/api/checkin/kiosk/current', token=gold_token).json()['session']
+        self.assertEqual(current['id'], ids[1])
+        opened = self._verify(ids[1], token=gold_token).json()['session']
+        self.assertEqual(opened['batch']['index'], 2)
+
+    def test_resume_closes_what_another_patient_had_open_there(self):
+        ids, _ = self._started(keys=('checkin',))
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[0])
+        other = CheckInSession.objects.create(device_id=self.device_id, patient=self.other_patient,
+                                              form_key='checkin', client_uuid='other', status='waiting')
+        self._post('/api/checkin/session/%d/resume' % ids[0], {'device_id': self.device_id})
+        other.refresh_from_db()
+        self.assertEqual(other.status, 'cancelled')
+        self.assertEqual(json.loads(other.kiosk_data)['closed_by'], 'replaced')
+
+    def test_resume_refuses_an_ipad_too_old_for_the_forms(self):
+        ids, _ = self._started()
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[0])
+        old, _ = self._pair('Old iPad')
+        response = self._post('/api/checkin/session/%d/resume' % ids[0], {'device_id': old})
+        self.assertEqual((response.status_code, response.json()['error']), (409, 'update_ipad'))
+        self.assertEqual(self._status(ids[0]), 'paused')
+
+    def test_the_ipads_pause_button_and_its_resume(self):
+        ids, _ = self._started()
+        response = self._kiosk_post('/api/checkin/kiosk/session/%d/pause' % ids[0],
+                                    {'answers': {'reason': 'Cough for two weeks'}})
+        self.assertEqual(response.status_code, 200, response.content)
+        session = CheckInSession.objects.get(pk=ids[0])
+        self.assertEqual(json.loads(session.answers), {'reason': 'Cough for two weeks'})
+        self.assertEqual(json.loads(session.kiosk_data)['paused']['by'], 'ipad')
+        self.assertEqual(self._kiosk_post('/api/checkin/kiosk/session/%d/resume' % ids[0]).status_code, 200)
+        self.assertEqual([self._status(i) for i in ids], ['waiting', 'waiting'])
+        # Walked away: only staff resume it.
+        self._verify(ids[0])
+        self._kiosk_post('/api/checkin/kiosk/session/%d/pause' % ids[0], {'reason': 'walked_away'})
+        refused = self._kiosk_post('/api/checkin/kiosk/session/%d/resume' % ids[0])
+        self.assertEqual((refused.status_code, refused.json()['error']), (409, 'not_paused_here'))
+        self.assertEqual(self._lists()['paused'][0]['paused']['by'], 'walked_away')
+
+    def test_the_ipads_resume_waits_for_a_free_ipad(self):
+        ids, _ = self._started(keys=('checkin',))
+        self._kiosk_post('/api/checkin/kiosk/session/%d/pause' % ids[0])
+        CheckInSession.objects.create(device_id=self.device_id, patient=self.other_patient, form_key='checkin',
+                                      client_uuid='other', status='waiting')
+        refused = self._kiosk_post('/api/checkin/kiosk/session/%d/resume' % ids[0])
+        self.assertEqual((refused.status_code, refused.json()['error']), (409, 'busy'))
+
+    def test_the_ipads_last_save_after_a_staff_pause_is_kept(self):
+        ids, _ = self._started(keys=('checkin',))
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[0])
+        response = self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % ids[0],
+                                    {'answers': {'reason': 'Cough and fever'}})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertTrue(response.json()['closed'])
+        self.assertEqual(json.loads(CheckInSession.objects.get(pk=ids[0]).answers), {'reason': 'Cough and fever'})
+        self.assertEqual(self._status(ids[0]), 'paused')
+
+    def test_a_paused_hand_off_ends_at_midnight(self):
+        ids, _ = self._started()
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[0])
+        for session in CheckInSession.objects.filter(pk__in=ids):
+            kiosk = json.loads(session.kiosk_data)
+            kiosk['paused']['at'] = (timezone.now() - datetime.timedelta(days=1)).isoformat()
+            session.kiosk_data = json.dumps(kiosk)
+            session.save(update_fields=['kiosk_data'])
+        lists = self._lists()
+        self.assertEqual(lists['paused'], [])
+        self.assertEqual([self._status(i) for i in ids], ['expired', 'expired'])
+        recent = {row['id']: row for row in lists['recent']}
+        self.assertEqual(recent[ids[0]]['closed_reason'], 'paused')
+        self.assertTrue(recent[ids[0]]['unfinished_fileable'])
+        self._post('/api/checkin/session/%d/file-unfinished' % ids[0])
+        from emr.models import Document
+        document = Document.objects.get(pk=CheckInSession.objects.get(pk=ids[0]).document_id)
+        self.assertIn('paused and not finished the same day', document.extracted_text)
+
+    def test_sending_again_ends_the_paused_hand_off_and_carries_its_answers(self):
+        ids, _ = self._started()
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[0])
+        again = self._sent_ids(['checkin'], client_uuid='again')
+        self.assertEqual([self._status(i) for i in ids], ['cancelled', 'cancelled'])
+        self.assertEqual(json.loads(CheckInSession.objects.get(pk=ids[0]).kiosk_data)['closed_by'], 'resent')
+        self.assertEqual(json.loads(CheckInSession.objects.get(pk=again[0]).answers),
+                         {'reason': 'Cough for a week'})
+
+    def test_take_back_takes_back_the_whole_hand_off(self):
+        # Before 2026-12-11 Take Back of the form the Mac shows (the last of
+        # a hand-off) left the earlier ones open on the iPad.
+        ids = self._sent_ids(['checkin', 'gad7'], client_uuid='take-back')
+        self._verify(ids[0])
+        self._login(self.team_nurse)
+        self.assertEqual(self._post('/api/checkin/session/%d/cancel' % ids[1]).status_code, 200)
+        self.assertEqual([self._status(i) for i in ids], ['cancelled', 'cancelled'])
+        self.assertIsNone(self._kiosk_get('/api/checkin/kiosk/current').json()['session'])
+        # A paused hand-off is taken back whole too.
+        ids, _ = self._started(client_uuid='take-back-paused')
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[0])
+        self._post('/api/checkin/session/%d/cancel' % ids[1])
+        self.assertEqual([self._status(i) for i in ids], ['cancelled', 'cancelled'])
 
 
 class CheckInEventTests(_HandOffBase):
