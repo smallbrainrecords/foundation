@@ -341,11 +341,11 @@ FORMS['annual'] = {
                 {'key': 'ethnicity', 'carry': True, 'type': 'choice', 'required': False,
                  'label': 'Are you Hispanic or Latino?',
                  'options': ['Yes', 'No', 'Prefer not to say']},
-                {'key': 'gender_identity', 'carry': True, 'type': 'choice', 'required': False,
+                {'key': 'gender_identity', 'type': 'choice', 'required': False,
                  'label': 'What is your gender identity?',
                  'options': ['Woman', 'Man', 'Transgender woman', 'Transgender man', 'Nonbinary',
                              'Another identity', 'Prefer not to say']},
-                {'key': 'sexual_orientation', 'carry': True, 'type': 'choice', 'required': False,
+                {'key': 'sexual_orientation', 'type': 'choice', 'required': False,
                  'label': 'What is your sexual orientation?',
                  'options': ['Straight', 'Gay or lesbian', 'Bisexual', 'Another orientation',
                              'Prefer not to say']},
@@ -769,6 +769,8 @@ def validate_form(definition):
                     problems.append('%s: carry on a %s question' % (key, field['type']))
                 if 'scores' in field or field.get('options_from') or field.get('prefill'):
                     problems.append('%s: carry on a scored, chart-filled or fact-built question' % key)
+                if key in CARRY_NEVER:
+                    problems.append('%s: never carried (shown to whoever holds the iPad)' % key)
             check_rule(field.get('show_if'), key)
             by_key[key] = field
             seen.add(key)
@@ -815,6 +817,11 @@ def validate_form(definition):
 CARRY_DAYS = 456   # about fifteen months
 CARRY_TYPES = ('text', 'multiline', 'phone', 'choice', 'multichoice', 'yesno', 'date', 'number')
 CARRY_AS_PREFILL = ('text', 'multiline', 'phone', 'choice')
+# Never carried (2026-12-11 review): a carried answer opens already filled in
+# for whoever holds the iPad, and a family member or caregiver may be the
+# one answering ("Who is answering" comes after the form opens). These say
+# what a patient may not want them to see.
+CARRY_NEVER = ('gender_identity', 'sexual_orientation', 'other_providers', 'past_history', 'family_history')
 
 
 def carried_value(field, value):

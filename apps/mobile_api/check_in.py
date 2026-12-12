@@ -108,6 +108,8 @@ STOPPED = ('abandoned', 'cancelled', 'expired')
 # was on are kept; it opens again on either iPad, date of birth first
 # (`_resume_hand_off`). It ends at the close of the clinic day (`_deadline`).
 PAUSED = 'paused'
+# The iPad screens that mean a form is open on it (its place report).
+FORM_SCREENS = ('intro', 'photo', 'page', 'question', 'review')
 # Never carried into another form: a memory test is taken in one sitting,
 # with a word list chosen for that send, and a drawing belongs to the form
 # that stored it.
@@ -503,9 +505,28 @@ def _resume_hand_off(session, device, now):
         kiosk.pop('paused', None)
         kiosk['pauses'] = int(kiosk.get('pauses') or 0) + 1
         kiosk['resumed_at'] = now.isoformat()
+        answers = _json_dict(row.answers)
+        definition = _definition(row, kiosk)
+        # The question the patient was on, kept here: the iPad's first poll
+        # from the date-of-birth screen replaces the place (2026-12-11 review).
+        key = _resume_key(definition, _json_dict(row.place).get('key'))
+        fields = forms.fields(definition) if definition else []
+        tested = [f['key'] for f in fields if f['type'] in MEMORY_TEST]
+        recall = [f['key'] for f in fields if f['type'] == 'word_recall']
+        if tested and any(k in answers for k in tested) and not any(answers.get(k) for k in recall):
+            # Paused in the middle of the memory test: it is taken in one
+            # sitting, so it starts again, with a new word list.
+            for k in tested:
+                answers.pop(k, None)
+                (kiosk.get('drawings') or {}).pop(k, None)
+            kiosk['minicog_list'] = _next_word_list(row.patient)
+            key = tested[0]
+            row.answers = json.dumps(answers)
+        if key:
+            kiosk['resume_key'] = key
         row.status, row.verify_attempts, row.device = 'waiting', 0, device
         row.kiosk_data = json.dumps(kiosk)
-        row.save(update_fields=['status', 'verify_attempts', 'device', 'kiosk_data'])
+        row.save(update_fields=['status', 'verify_attempts', 'device', 'kiosk_data', 'answers'])
     session.refresh_from_db()
     return [row.id for row in paused], replaced
 
@@ -589,6 +610,12 @@ def _carried(session, definition, now):
                 if (carried.get(key) or {}).get('value') is True:
                     del carried[key]
                 continue
+            prior = carried.get(key) or {}
+            if prior.get('from') == 'answer' and day and prior.get('on', '') >= day:
+                # The patient answered since the record last changed (2026-12-11
+                # review: a "No" to "mail somewhere else?" left the old
+                # mailing address on file, which then said "Yes").
+                continue
             if forms.carried_value(dict(asked[key], carry=True), value) is not None:
                 carried[key] = {'value': value, 'on': day, 'from': 'record'}
     return carried
@@ -660,6 +687,14 @@ def _takes_late_save(session, now):
     the iPad's last save (2026-12-04): the iPad hears of the closing at its
     next poll, up to 10 seconds later, and what the patient entered meanwhile
     used to be refused and lost. Never a filed form; the form stays closed."""
+    if session.status == 'waiting':
+        # Paused and resumed between two of the iPad's polls (2026-12-11
+        # review): what it entered meanwhile is still its form's, for the
+        # same two minutes after the resume.
+        kiosk = _kiosk_data(session)
+        resumed = _parse_iso(kiosk.get('resumed_at'))
+        return (bool(kiosk.get('pauses')) and session.verified_at is not None and resumed is not None
+                and now - resumed <= datetime.timedelta(seconds=LATE_SAVE_SECONDS))
     if session.status == PAUSED:
         # Paused from the Mac (2026-12-11): the same two minutes.
         paused = _parse_iso((_kiosk_data(session).get('paused') or {}).get('at'))
@@ -670,13 +705,40 @@ def _takes_late_save(session, now):
             and now - session.closed_at <= datetime.timedelta(seconds=LATE_SAVE_SECONDS))
 
 
-def _resumed(source, answers):
+MEMORY_TEST = ('word_registration', 'drawing', 'word_recall')
+
+
+def _resume_key(definition, key, dropped=()):
+    """Where a picked-up form opens (2026-12-11): the question the patient
+    was on, except that a question whose answer didn't come along (a memory
+    test, a signature, a card picture: `_NOT_RESUMED`; `dropped`) is asked
+    again rather than skipped, so the form opens at the first one before
+    `key`. Inside the memory test it opens at the test's start: a new word
+    list has to be given. '' when the form no longer has the question."""
+    if not key or definition is None:
+        return key or ''
+    fields = forms.fields(definition)
+    order = [field['key'] for field in fields]
+    if key not in order:
+        return ''
+    kinds = {field['key']: field['type'] for field in fields}
+    if kinds[key] in MEMORY_TEST:
+        return next(k for k in order if kinds[k] in MEMORY_TEST)
+    for candidate in order[:order.index(key)]:
+        if candidate in dropped:
+            return candidate
+    return key
+
+
+def _resumed(source, answers, definition=None):
     """What a form picking up an earlier one keeps about it: which form, how
     many answers, and (2026-12-11) the question the patient was on when it
     stopped, from the iPad's last place, so an iPad build that reads it
-    opens right there."""
+    opens right there (`_resume_key`)."""
     out = {'from': source.id, 'answers': len(answers)}
-    key = _json_dict(source.place).get('key')
+    kinds = {field['key']: field['type'] for field in forms.fields(definition)} if definition else {}
+    dropped = {k for k in set(_json_dict(source.answers)) - set(answers) if kinds.get(k) in _NOT_RESUMED}
+    key = _resume_key(definition, _json_dict(source.place).get('key'), dropped)
     if key:
         out['key'] = key
     return out
@@ -698,7 +760,7 @@ def _refresh_resume(session, now):
     source, answers = _stopped_answers(session.patient, definition, kiosk, now)
     if source is None or source.id >= session.id or answers == _json_dict(session.answers):
         return False
-    kiosk['resumed'] = _resumed(source, answers)
+    kiosk['resumed'] = _resumed(source, answers, definition)
     session.answers = json.dumps(answers)
     session.kiosk_data = json.dumps(kiosk)
     _log('checkin_resumed', session_id=session.id, from_session=source.id, answers=len(answers), at='start')
@@ -1301,6 +1363,14 @@ def kiosk_current(request):
         # The form this iPad had open was paused at the front desk
         # (2026-12-11), so the iPad can say so. Only a form of this iPad.
         payload['paused'] = True
+    elif asked and session is not None and session.id == asked and session.status == 'waiting' and \
+            request.GET.get('screen') in FORM_SCREENS and _kiosk_data(session).get('pauses'):
+        # Paused and resumed between two polls while this iPad kept the form
+        # open (2026-12-11 review): it hands back, sends what it has (kept,
+        # `_takes_late_save`), and picks the form up again at the date of
+        # birth on its next poll.
+        payload['session'] = None
+        payload['paused'] = True
     return JsonResponse(payload)
 
 
@@ -1385,7 +1455,8 @@ def _kiosk_open_form(session, profile):
         # Where the form opens (2026-12-11): the question the patient was
         # on, in this form (paused and resumed, or an iPad started again
         # mid-form) or in the one it picks up from. Older iPads ignore it.
-        'resume_key': _json_dict(session.place).get('key') or (kiosk.get('resumed') or {}).get('key') or '',
+        'resume_key': (_json_dict(session.place).get('key') or kiosk.get('resume_key')
+                       or (kiosk.get('resumed') or {}).get('key') or ''),
         'has_photo': bool(session.photo and session.photo.name),
         # Read by the form's show_if rules; never shown to the patient.
         'context': context,
@@ -2088,7 +2159,10 @@ def kiosk_pause(request, session_id):
         now = timezone.now()
         if session.status == PAUSED:
             return JsonResponse({'success': True, 'status': PAUSED, 'already': True})
-        if session.status not in OPEN or _expire_if_due(session, now):
+        # Only a form the patient opened: pausing one still waiting for the
+        # date of birth, then resuming it, would start the three tries again
+        # (2026-12-11 review).
+        if session.status != 'verified' or _expire_if_due(session, now):
             return _refuse('not_open', 409, status=session.status)
         kept = None
         if session.status == 'verified':
@@ -2487,7 +2561,7 @@ def mobile_check_in_send(request, patient_id):
                 # iPad for the same patient is picked up too.
                 source, answers = _stopped_answers(patient, definition, kiosk, now)
                 if source is not None:
-                    kiosk['resumed'] = _resumed(source, answers)
+                    kiosk['resumed'] = _resumed(source, answers, definition)
                 sessions.append(CheckInSession.objects.create(
                     device=device, patient=patient, sent_by=request.user,
                     form_key=definition['key'], form_version=definition['version'],

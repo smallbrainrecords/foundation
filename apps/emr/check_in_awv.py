@@ -287,14 +287,14 @@ AWV = {
                  'label': 'Where, when, and what for?'},
                 {'key': 'new_diagnoses', 'type': 'multiline', 'required': False,
                  'label': 'Have you had any new illnesses, diagnoses or surgeries in the past year that we may not know about?'},
-                {'key': 'other_providers', 'carry': True, 'type': 'multiline', 'required': False,
+                {'key': 'other_providers', 'type': 'multiline', 'required': False,
                  'label': 'Which other doctors, specialists, therapists, home health agencies or medical supply '
                           'companies take care of you?',
                  'help': 'For example: eye doctor, heart doctor, physical therapy, oxygen company.'},
-                {'key': 'past_history', 'carry': True, 'type': 'multiline', 'required': False,
+                {'key': 'past_history', 'type': 'multiline', 'required': False,
                  'show_if': {'key': 'ctx.first_awv', 'equals': True},
                  'label': 'Please list past surgeries and serious illnesses, with the year if you know it.'},
-                {'key': 'family_history', 'carry': True, 'type': 'multiline', 'required': False,
+                {'key': 'family_history', 'type': 'multiline', 'required': False,
                  'show_if': {'key': 'ctx.first_awv', 'equals': True},
                  'label': 'Have your parents, brothers, sisters or children had heart disease, stroke, '
                           'cancer, diabetes, dementia or other serious illnesses? Who, and which?'},

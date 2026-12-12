@@ -11999,7 +11999,9 @@ class CheckInCarryTests(_HandOffBase):
         # Text and choice answers go out as ordinary filled-in answers, which
         # every iPad build already shows.
         self.assertEqual(session['prefill'].get('language'), 'Spanish')
-        self.assertEqual(session['prefill'].get('gender_identity'), 'Woman')
+        # Never what a helper holding the iPad shouldn't see (2026-12-11 review).
+        self.assertNotIn('gender_identity', session['prefill'])
+        self.assertNotIn('gender_identity', session['carried'])
         self.assertNotIn('race', session['prefill'])
         self.assertNotIn('interpreter', session['prefill'])
         # Every one, typed and dated, for the iPad that says "Last time you said".
@@ -12061,6 +12063,27 @@ class CheckInCarryTests(_HandOffBase):
             for field in forms.fields(definition):
                 if field.get('carry'):
                     self.assertNotIn('scores', field, (key, field['key']))
+
+    def test_what_a_helper_must_not_see_is_never_carried(self):
+        from emr import check_in_forms as forms
+        for key, definition in forms.FORMS.items():
+            for field in forms.fields(definition):
+                if field['key'] in forms.CARRY_NEVER:
+                    self.assertFalse(field.get('carry'), (key, field['key']))
+        bad = {'key': 'x', 'version': 1, 'title': 'X', 'intro': '', 'photo': None, 'done': '',
+               'pages': [{'title': 'P', 'fields': [{'key': 'sexual_orientation', 'type': 'choice', 'carry': True,
+                                                     'required': False, 'label': 'Q', 'options': ['A', 'B']}]}]}
+        self.assertTrue(any('never carried' in p for p in forms.validate_form(bad)))
+
+    def test_a_later_no_outranks_an_older_address_on_file(self):
+        from emr.models import PatientAddress
+        PatientAddress.objects.create(patient=self.patient, kind='mailing', line1='PO Box 12',
+                                      city='Ludington', state='MI', zip_code='49431')
+        PatientAddress.objects.filter(patient=self.patient).update(
+            updated_at=timezone.now() - datetime.timedelta(days=200))
+        said_no = self._filed('checkin', {'mail_elsewhere': False}, 30)
+        self.assertEqual(self._carried('checkin')['mail_elsewhere'],
+                         {'value': False, 'on': self._day(said_no), 'from': 'answer'})
 
     def test_records_outrank_past_answers(self):
         from emr.models import ContactPreference, PatientAddress, SharingContact
@@ -12180,6 +12203,8 @@ class CheckInPauseTests(_HandOffBase):
         current = self._kiosk_get('/api/checkin/kiosk/current').json()['session']
         self.assertEqual((current['id'], current['status'], current['attempts_left']), (ids[0], 'waiting', 3))
         self.assertNotIn('form', current)
+        # The iPad's poll from the date-of-birth screen replaces the place.
+        self._kiosk_get('/api/checkin/kiosk/current?session=%d&screen=verify&idle=4' % ids[0])
         opened = self._verify(ids[0]).json()['session']
         self.assertEqual(opened['draft'], {'reason': 'Cough for a week'})
         self.assertEqual(opened['resume_key'], second)
@@ -12265,6 +12290,29 @@ class CheckInPauseTests(_HandOffBase):
                                       client_uuid='other', status='waiting')
         refused = self._kiosk_post('/api/checkin/kiosk/session/%d/resume' % ids[0])
         self.assertEqual((refused.status_code, refused.json()['error']), (409, 'busy'))
+
+    def test_an_ipad_that_missed_a_quick_pause_and_resume_hands_back_and_keeps_its_answers(self):
+        ids, second = self._started(keys=('checkin',))
+        self._login(self.team_nurse)
+        self._post('/api/checkin/session/%d/pause' % ids[0])
+        self._post('/api/checkin/session/%d/resume' % ids[0], {'device_id': self.device_id})
+        # The iPad never saw either: it still shows the form.
+        answer = self._kiosk_get('/api/checkin/kiosk/current?session=%d&screen=page&key=%s&n=2&of=4'
+                                 % (ids[0], second)).json()
+        self.assertEqual((answer['session'], answer.get('paused')), (None, True))
+        saved = self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % ids[0],
+                                 {'answers': {'reason': 'Cough for a week', 'phone': '(231) 555-0199'}})
+        self.assertEqual(saved.status_code, 200, saved.content)
+        self.assertEqual(json.loads(CheckInSession.objects.get(pk=ids[0]).answers)['phone'], '231-555-0199')
+        # Back on its welcome screen it picks the form up at the birth date.
+        current = self._kiosk_get('/api/checkin/kiosk/current').json()['session']
+        self.assertEqual((current['id'], current['status']), (ids[0], 'waiting'))
+
+    def test_the_ipad_cannot_pause_a_form_before_the_birth_date(self):
+        sid = self._sent_ids(['checkin'], client_uuid='not-yet')[0]
+        refused = self._kiosk_post('/api/checkin/kiosk/session/%d/pause' % sid)
+        self.assertEqual((refused.status_code, refused.json()['error']), (409, 'not_open'))
+        self.assertEqual(self._status(sid), 'waiting')
 
     def test_the_ipads_last_save_after_a_staff_pause_is_kept(self):
         ids, _ = self._started(keys=('checkin',))
@@ -12736,6 +12784,42 @@ class CheckInAwvTests(_HandOffBase):
             'image': SimpleUploadedFile('clock.png', out.getvalue(), content_type='image/png'),
             'strokes': json.dumps([{'t': 0, 'points': [[1, 2], [3, 4]]}]), 'duration_ms': '48000',
             'pause_count': '2'}, **self._auth())
+
+    def test_send_again_starts_the_memory_test_over_rather_than_skipping_it(self):
+        with override_settings(CHECK_IN_MINICOG_ENABLED=True):
+            sid = self._awv()
+            self._verify(sid)
+            self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid, {'answers': dict(
+                self.ANSWERS, minicog_register={'tries': 1, 'repeated': True, 'shown': False})})
+            self._kiosk_get('/api/checkin/kiosk/current?session=%d&screen=question&key=minicog_recall&n=40&of=60'
+                            % sid)
+            self._kiosk_post('/api/checkin/kiosk/session/%d/abandon' % sid)
+            again = self._awv(client_uuid='awv-again')
+            kiosk = json.loads(CheckInSession.objects.get(pk=again).kiosk_data)
+            self.assertEqual(kiosk['resumed']['key'], 'minicog_register')
+            self.assertNotEqual(kiosk['minicog_list'], json.loads(
+                CheckInSession.objects.get(pk=sid).kiosk_data)['minicog_list'])
+
+    def test_a_pause_in_the_middle_of_the_memory_test_gives_it_again(self):
+        with override_settings(CHECK_IN_MINICOG_ENABLED=True):
+            sid = self._awv()
+            self._verify(sid)
+            self.assertEqual(self._draw(sid).status_code, 200)
+            self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid, {'answers': dict(
+                self.ANSWERS, minicog_register={'tries': 1, 'repeated': True, 'shown': False})})
+            self._kiosk_get('/api/checkin/kiosk/current?session=%d&screen=question&key=minicog_clock&n=39&of=60'
+                            % sid)
+            before = json.loads(CheckInSession.objects.get(pk=sid).kiosk_data)['minicog_list']
+            self._login(self.team_nurse)
+            self._post('/api/checkin/session/%d/pause' % sid)
+            self._post('/api/checkin/session/%d/resume' % sid, {'device_id': self.device_id})
+            session = CheckInSession.objects.get(pk=sid)
+            kiosk = json.loads(session.kiosk_data)
+            self.assertNotIn('minicog_register', json.loads(session.answers))
+            self.assertNotIn('minicog_clock', kiosk.get('drawings') or {})
+            self.assertNotEqual(kiosk['minicog_list'], before)
+            self.assertEqual(kiosk['resume_key'], 'minicog_register')
+            self.assertEqual(json.loads(session.answers)['general_health'], 'Good')
 
     def test_the_mini_cog_with_the_switch_on(self):
         with override_settings(CHECK_IN_MINICOG_ENABLED=True):
