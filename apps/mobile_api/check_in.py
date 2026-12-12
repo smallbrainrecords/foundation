@@ -436,6 +436,74 @@ def _stopped_answers(patient, definition, kiosk, now):
     return None, {}
 
 
+def _carried(session, definition, now):
+    """{key: {"value", "on"}} for the form's `carry` questions (2026-12-11,
+    SBR1 PLAN_CHECKIN_IPAD_FLOW_2026-12.md section 2): each the patient's
+    newest filed answer, from any form that has the question, filed in the
+    last `forms.CARRY_DAYS`. The newest form that has the question decides:
+    skipped there (or hidden by its own rules), nothing is carried. `on` is
+    the clinic's day the answer was sent in."""
+    asked = {field['key']: field for field in forms.fields(definition)}
+    wanted = {key: field for key, field in asked.items() if field.get('carry')}
+    from_records = set(asked) & registration.RECORD_ANSWER_KEYS
+    if not wanted and not from_records:
+        return {}
+    since = now - datetime.timedelta(days=forms.CARRY_DAYS)
+    filed = (CheckInSession.objects
+             .filter(patient_id=session.patient_id, status__in=('submitted', 'reviewed'),
+                     submitted_at__gte=since)
+             .exclude(pk=session.pk).order_by('-submitted_at', '-id')
+             .values_list('form_key', 'answers', 'submitted_at'))
+    carried = {}
+    for form_key, answers_text, submitted_at in filed[:40]:
+        source = forms.FORMS.get(form_key)
+        if not source:
+            continue
+        has = {field['key'] for field in forms.fields(source)} & set(wanted)
+        if not has:
+            continue
+        answers = _json_dict(answers_text)
+        for key in has:
+            value = forms.carried_value(wanted.pop(key), answers.get(key))
+            if value is not None:
+                carried[key] = {'value': value, 'on': timezone.localdate(submitted_at).isoformat(),
+                                'from': 'answer'}
+        if not wanted:
+            break
+    if from_records:
+        # What the chart's records say (a mailing address on file, the
+        # people we may talk with, a staff member's change to the contact
+        # permissions) outranks a past answer.
+        for key, (value, day) in registration.record_answers(session.patient, now).items():
+            if key not in from_records:
+                continue
+            if value is None:
+                if (carried.get(key) or {}).get('value') is True:
+                    del carried[key]
+                continue
+            if forms.carried_value(dict(asked[key], carry=True), value) is not None:
+                carried[key] = {'value': value, 'on': day, 'from': 'record'}
+    return carried
+
+
+def _refresh_carried(session, now):
+    """The carried answers read as the form opens, so a form filed earlier in
+    the same hand-off counts. True when they changed."""
+    kiosk = _kiosk_data(session)
+    definition = _definition(session, kiosk)
+    if definition is None:
+        return False
+    carried = _carried(session, definition, now)
+    if carried == (kiosk.get('carried') or {}):
+        return False
+    if carried:
+        kiosk['carried'] = carried
+    else:
+        kiosk.pop('carried', None)
+    session.kiosk_data = json.dumps(kiosk)
+    return True
+
+
 def _resumable(definition, raw, kiosk):
     """The answers of a stopped form that still fit `definition` as it is
     being sent now: cleaned as a draft is, with any answer that fails taken
@@ -489,6 +557,18 @@ def _takes_late_save(session, now):
             and now - session.closed_at <= datetime.timedelta(seconds=LATE_SAVE_SECONDS))
 
 
+def _resumed(source, answers):
+    """What a form picking up an earlier one keeps about it: which form, how
+    many answers, and (2026-12-11) the question the patient was on when it
+    stopped, from the iPad's last place, so an iPad build that reads it
+    opens right there."""
+    out = {'from': source.id, 'answers': len(answers)}
+    key = _json_dict(source.place).get('key')
+    if key:
+        out['key'] = key
+    return out
+
+
 def _refresh_resume(session, now):
     """Send Again's answers read again as the patient starts (2026-12-04):
     the form it picks up from may have taken the iPad's last save after this
@@ -502,7 +582,7 @@ def _refresh_resume(session, now):
     source, answers = _stopped_answers(session.patient, definition, kiosk, now)
     if source is None or source.id >= session.id or answers == _json_dict(session.answers):
         return False
-    kiosk['resumed'] = {'from': source.id, 'answers': len(answers)}
+    kiosk['resumed'] = _resumed(source, answers)
     session.answers = json.dumps(answers)
     session.kiosk_data = json.dumps(kiosk)
     _log('checkin_resumed', session_id=session.id, from_session=source.id, answers=len(answers), at='start')
@@ -1131,12 +1211,25 @@ def _kiosk_open_form(session, profile):
             # What Small Brain holds (from OpenEMR or the last check-in), for
             # the patient to confirm or correct.
             prefill[field['key']] = str(offered[field['key']])
+    # Carried answers (2026-12-11): text and choice ones go out as ordinary
+    # filled-in answers, which every iPad build shows; every carried answer,
+    # typed, with the day it was given, goes out as `carried` for the iPad
+    # build that says "Last time you said".
+    carried = {key: item for key, item in (kiosk.get('carried') or {}).items() if isinstance(item, dict)}
+    for field in forms.fields(definition):
+        item = carried.get(field['key'])
+        if item and field['type'] in forms.CARRY_AS_PREFILL and field['key'] not in prefill:
+            prefill[field['key']] = str(item['value'])
     context = kiosk.get('context') or {}
     version, words = forms.word_list(kiosk)
     return {
         'first_name': session.patient.first_name or '',
         'form': definition,
         'prefill': prefill,
+        'carried': carried,
+        # Where a form picking up an earlier one opens (2026-12-11): the
+        # question the patient was on. Older iPads ignore it.
+        'resume_key': (kiosk.get('resumed') or {}).get('key') or '',
         'has_photo': bool(session.photo and session.photo.name),
         # Read by the form's show_if rules; never shown to the patient.
         'context': context,
@@ -1240,6 +1333,8 @@ def kiosk_verify(request, session_id):
             fields += ['kiosk_data']
         if _refresh_resume(session, session.verified_at):
             fields += ['answers', 'kiosk_data']
+        if _refresh_carried(session, session.verified_at):
+            fields += ['kiosk_data']
         session.save(update_fields=fields)
     _log('checkin_verified', session_id=session.id, one_day_off=near)
     return JsonResponse(dict(success=True, session=_kiosk_session_json(session)))
@@ -1581,6 +1676,8 @@ def _open_next(session, now):
         fields += ['kiosk_data']
     if _refresh_resume(nxt, now):
         fields += ['answers', 'kiosk_data']
+    if _refresh_carried(nxt, now):
+        fields += ['kiosk_data']
     nxt.save(update_fields=fields)
     return nxt.id
 
@@ -2109,7 +2206,7 @@ def mobile_check_in_send(request, patient_id):
                 # iPad for the same patient is picked up too.
                 source, answers = _stopped_answers(patient, definition, kiosk, now)
                 if source is not None:
-                    kiosk['resumed'] = {'from': source.id, 'answers': len(answers)}
+                    kiosk['resumed'] = _resumed(source, answers)
                 sessions.append(CheckInSession.objects.create(
                     device=device, patient=patient, sent_by=request.user,
                     form_key=definition['key'], form_version=definition['version'],

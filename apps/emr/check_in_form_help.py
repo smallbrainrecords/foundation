@@ -110,6 +110,10 @@ PREFILL_WORDS = {
     'reg': "What's on file is filled in for the patient to confirm or change.",
 }
 
+# A question marked `carry` (2026-12-11).
+CARRY_WORDS = ("Starts with the patient's last answer to it (up to 15 months old, from any form) for them "
+               "to confirm or change; the filed form marks an answer kept as it was.")
+
 # Context the server adds when the form is sent (`ctx.<name>`): what it
 # means when it holds, and when it doesn't.
 CONTEXT_WORDS = {
@@ -189,7 +193,7 @@ NOT_SHOWN_FORM = {
 }
 NOT_SHOWN_PAGE = {'title', 'fields', 'intro', 'show_if', 'patient_only'}   # all shown
 NOT_SHOWN_FIELD = {
-    'key', 'type', 'label', 'help', 'required', 'options', 'show_if', 'prefill', 'flag_if',
+    'key', 'type', 'label', 'help', 'required', 'options', 'show_if', 'prefill', 'flag_if', 'carry',
     'flag_label', 'urgent_if', 'urgent_label', 'flag_if_hidden', 'flag_if_hidden_label',
     'patient_only', 'format', 'format_if', 'min', 'max', 'unit', 'max_choices', 'side',
     'barcode', 'summary', 'document_text', 'time_limit_seconds', 'options_from',
@@ -491,6 +495,8 @@ def _question(field, number, page_rule, definition, words):
     notes = []
     if field.get('prefill') in PREFILL_WORDS:
         notes.append(PREFILL_WORDS[field['prefill']])
+    if field.get('carry'):
+        notes.append(CARRY_WORDS)
     flags = []
     if field.get('flag_if'):
         flags.append('Flags %s for the care team when %s.' % (

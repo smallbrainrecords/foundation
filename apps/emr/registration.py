@@ -750,6 +750,52 @@ def send_extras(patient, profile, keys, now, recipient=None):
     return facts, context, prefill
 
 
+# Answers the chart's records already give (2026-12-11, SBR1
+# PLAN_CHECKIN_IPAD_FLOW_2026-12.md section 2): carried into the forms, typed,
+# for the patient to confirm (`check_in._carried`). A record outranks a past
+# answer: staff may have changed it since.
+RECORD_ANSWER_KEYS = frozenset(
+    ['mail_elsewhere', 'home2', 'successor', 'voicemail', 'texts', 'email_ok'] +
+    ['person%d_%s' % (n, what) for n in range(1, 5) for what in ('voicemail', 'pickup')] +
+    ['add_person%d' % n for n in range(2, 5)])
+
+
+def _record_day(when):
+    return timezone.localdate(when).isoformat() if when else None
+
+
+def record_answers(patient, now):
+    """{key: (value, day)} from the records. A value of None means the record
+    says nothing, and a past "Yes" to that question is not carried: the
+    address or person it named is no longer on file."""
+    from emr.registration_forms import MAX_PEOPLE
+    out = {}
+    for kind, key in (('mailing', 'mail_elsewhere'), ('home2', 'home2')):
+        row = PatientAddress.objects.filter(patient=patient, kind=kind).exclude(line1='').first()
+        out[key] = (True, _record_day(row.updated_at)) if row is not None else (None, None)
+    advocate = PatientAdvocate.objects.filter(patient=patient).first()
+    if advocate is not None:
+        out['successor'] = ((True, _record_day(advocate.confirmed_at)) if successor_of(advocate)
+                            else (None, None))
+    people = list(_active(SharingContact.objects.filter(patient=patient), now)
+                  .select_related('consent').order_by('id'))[:MAX_PEOPLE]
+    for n, person in enumerate(people, start=1):
+        day = _record_day(person.consent.signed_at if person.consent_id else None)
+        out['person%d_voicemail' % n] = (person.voicemail, day)
+        out['person%d_pickup' % n] = (person.pickup, day)
+        if n > 1:
+            out['add_person%d' % n] = (True, day)
+    if people and len(people) < MAX_PEOPLE:
+        out['add_person%d' % (len(people) + 1)] = (False, out['person1_voicemail'][1])
+    contact = ContactPreference.objects.filter(patient=patient).first()
+    if contact is not None and contact.source == 'staff' and contact.confirmed_at:
+        day = _record_day(contact.confirmed_at)
+        out['voicemail'] = ('Yes' if contact.detailed_voicemail else 'Only ask me to call back', day)
+        out['texts'] = (contact.texts, day)
+        out['email_ok'] = (contact.email_ok, day)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # What a submitted form writes
 # ---------------------------------------------------------------------------

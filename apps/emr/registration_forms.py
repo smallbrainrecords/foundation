@@ -446,10 +446,10 @@ def visit_pages():
                  'label': 'Is this where you live now?', 'help': '{address_line}',
                  'options': ['Yes', 'No, it changed']},
             ] + _address_fields('', _ADDRESS_NEW) + [
-                {'key': 'home2', 'type': 'yesno', 'required': True, 'show_if': MINOR,
+                {'key': 'home2', 'carry': True, 'type': 'yesno', 'required': True, 'show_if': MINOR,
                  'label': 'Does {first_name} live in a second home part of the time?'},
             ] + _address_fields('home2_', {'key': 'home2', 'equals': True}, ' of the second home') + [
-                {'key': 'mail_elsewhere', 'type': 'yesno', 'required': True,
+                {'key': 'mail_elsewhere', 'carry': True, 'type': 'yesno', 'required': True,
                  'label': 'Do you get mail somewhere else?'},
             ] + _address_fields('mail_', {'key': 'mail_elsewhere', 'equals': True}, ' for mail'),
         },
@@ -564,13 +564,13 @@ REGISTRATION = {
         {
             'title': 'How we contact you',
             'fields': [
-                {'key': 'voicemail', 'type': 'choice', 'required': True,
+                {'key': 'voicemail', 'carry': True, 'type': 'choice', 'required': True,
                  'label': 'May we leave a detailed message (results, instructions) on your phone?',
                  'options': ['Yes', 'Only ask me to call back']},
-                {'key': 'texts', 'type': 'yesno', 'required': True,
+                {'key': 'texts', 'carry': True, 'type': 'yesno', 'required': True,
                  'label': 'May we send appointment reminders and messages by text?',
                  'help': 'Message and data rates may apply. Reply STOP to stop.'},
-                {'key': 'email_ok', 'type': 'yesno', 'required': True, 'label': 'May we email you?',
+                {'key': 'email_ok', 'carry': True, 'type': 'yesno', 'required': True, 'label': 'May we email you?',
                  'help': 'Email may not be private.'},
             ],
         },
@@ -578,16 +578,16 @@ REGISTRATION = {
             'title': 'Paying for care',
             'show_if': NOT_MINOR,
             'fields': [
-                {'key': 'guarantor', 'type': 'yesno', 'required': True,
+                {'key': 'guarantor', 'carry': True, 'type': 'yesno', 'required': True,
                  'label': 'Does someone else pay your medical bills?'},
-                {'key': 'guarantor_name', 'type': 'text', 'required': True, 'max_length': 200,
+                {'key': 'guarantor_name', 'carry': True, 'type': 'text', 'required': True, 'max_length': 200,
                  'show_if': {'key': 'guarantor', 'equals': True}, 'label': 'Their name'},
-                {'key': 'guarantor_relationship', 'type': 'choice', 'required': True,
+                {'key': 'guarantor_relationship', 'carry': True, 'type': 'choice', 'required': True,
                  'show_if': {'key': 'guarantor', 'equals': True}, 'label': 'Their relationship to you',
                  'options': RELATIONSHIPS},
-                {'key': 'guarantor_phone', 'type': 'phone', 'required': False,
+                {'key': 'guarantor_phone', 'carry': True, 'type': 'phone', 'required': False,
                  'show_if': {'key': 'guarantor', 'equals': True}, 'label': 'Their phone number'},
-                {'key': 'guarantor_address', 'type': 'text', 'required': False, 'max_length': 300,
+                {'key': 'guarantor_address', 'carry': True, 'type': 'text', 'required': False, 'max_length': 300,
                  'show_if': {'key': 'guarantor', 'equals': True}, 'label': 'Their mailing address'},
             ],
         },
@@ -658,14 +658,16 @@ def _people_fields():
              'label': 'Their phone number'},
             {'key': 'person%d_hears' % n, 'type': 'choice', 'required': True, 'show_if': rule, 'prefill': 'reg',
              'label': 'They may hear', 'options': ['Everything', 'Only appointments and billing']},
+            # From the record only (2026-12-11): last year's first person may
+            # not be this year's, so a past answer is never carried here.
             {'key': 'person%d_voicemail' % n, 'type': 'yesno', 'required': True, 'show_if': rule,
-             'label': 'May we leave detailed messages for them?'},
+             'prefill': 'reg', 'label': 'May we leave detailed messages for them?'},
             {'key': 'person%d_pickup' % n, 'type': 'yesno', 'required': True, 'show_if': rule,
-             'label': 'May they pick up prescriptions or records for you?'},
+             'prefill': 'reg', 'label': 'May they pick up prescriptions or records for you?'},
         ]
         if n < MAX_PEOPLE:
             out.append({'key': 'add_person%d' % (n + 1), 'type': 'yesno', 'required': True, 'show_if': rule,
-                        'label': 'Add another person?'})
+                        'prefill': 'reg', 'label': 'Add another person?'})
     for field in out:
         if field.get('show_if') is None:
             field.pop('show_if', None)
@@ -1086,7 +1088,7 @@ ADVOCATE = {
                  'show_if': _HAS_ADVOCATE, 'label': 'They are your…', 'options': RELATIONSHIPS},
                 {'key': 'advocate_phone', 'type': 'phone', 'required': False, 'prefill': 'reg',
                  'show_if': _HAS_ADVOCATE, 'label': 'Their phone number'},
-                {'key': 'successor', 'type': 'yesno', 'required': True, 'show_if': _HAS_ADVOCATE,
+                {'key': 'successor', 'carry': True, 'type': 'yesno', 'required': True, 'show_if': _HAS_ADVOCATE,
                  'label': 'Did you also name a second person, in case the first can’t do it?',
                  'help': 'Sometimes called a successor advocate.'},
                 {'key': 'successor_name', 'type': 'text', 'required': True, 'max_length': 200, 'prefill': 'reg',
@@ -1167,7 +1169,7 @@ PHARMACY = {
          'show_if': {'key': 'ctx.has_mail_pharmacy', 'equals': True},
          'label': 'Do you still get medicines by mail from this pharmacy?', 'help': '{mail_pharmacy_line}',
          'options': ['Yes', 'No']},
-        {'key': 'mail_order', 'type': 'yesno', 'required': True, 'show_if': _MAIL_ORDER_ASK,
+        {'key': 'mail_order', 'carry': True, 'type': 'yesno', 'required': True, 'show_if': _MAIL_ORDER_ASK,
          'label': 'Do you get any of your medicines by mail?'},
         {'key': 'mail_order_pick', 'type': 'choice', 'required': True,
          'show_if': {'key': 'mail_order', 'equals': True}, 'label': 'Which mail-order pharmacy?',

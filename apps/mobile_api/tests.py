@@ -11963,6 +11963,151 @@ class CheckInLateSaveTests(_HandOffBase):
         self.assertNotIn(self.other_patient.username, text)
 
 
+class CheckInCarryTests(_HandOffBase):
+    """Answers carried from earlier forms (2026-12-11, SBR1
+    PLAN_CHECKIN_IPAD_FLOW_2026-12.md section 2): a question marked `carry`
+    starts with the patient's newest filed answer, up to about 15 months old,
+    for them to confirm; records outrank past answers; the filed form marks
+    an answer kept as it was."""
+
+    def _filed(self, form_key, answers, days_ago):
+        when = timezone.now() - datetime.timedelta(days=days_ago)
+        session = CheckInSession.objects.create(
+            patient=self.patient, form_key=form_key, status='submitted', answers=json.dumps(answers),
+            client_uuid='past-%s-%d' % (form_key, days_ago), submitted_at=when)
+        CheckInSession.objects.filter(pk=session.pk).update(created_at=when)
+        return session
+
+    @staticmethod
+    def _day(session):
+        return timezone.localdate(session.submitted_at).isoformat()
+
+    def _carried(self, form_key):
+        from emr import check_in_forms as forms
+        from apps.mobile_api import check_in
+        session = CheckInSession(patient=self.patient, form_key=form_key)
+        return check_in._carried(session, forms.form(form_key), timezone.now())
+
+    def test_a_carried_answer_starts_the_form(self):
+        past = self._filed('annual', {'partnership': True, 'language': 'Spanish', 'interpreter': True,
+                                      'race': ['White'], 'gender_identity': 'Woman', 'support': False}, 90)
+        session = self._verify(self._sent_session_id(form_key='annual')).json()['session']
+        # Text and choice answers go out as ordinary filled-in answers, which
+        # every iPad build already shows.
+        self.assertEqual(session['prefill'].get('language'), 'Spanish')
+        self.assertEqual(session['prefill'].get('gender_identity'), 'Woman')
+        self.assertNotIn('race', session['prefill'])
+        self.assertNotIn('interpreter', session['prefill'])
+        # Every one, typed and dated, for the iPad that says "Last time you said".
+        self.assertEqual(session['carried']['interpreter'],
+                         {'value': True, 'on': self._day(past), 'from': 'answer'})
+        self.assertEqual(session['carried']['race']['value'], ['White'])
+        # Only questions marked to carry: never how the patient is now.
+        self.assertNotIn('support', session['carried'])
+        self.assertNotIn('partnership', session['carried'])
+
+    def test_the_newest_form_that_asked_decides(self):
+        self._filed('annual', {'partnership': True, 'language': 'Spanish', 'ethnicity': 'No'}, 200)
+        newest = self._filed('annual', {'partnership': True, 'language': 'English'}, 30)   # ethnicity skipped
+        self._filed('annual', {'partnership': True, 'caregiver': True}, 500)                # too old
+        self._filed('phq9', {'language': 'Arabic'}, 5)                                      # never asks it
+        carried = self._carried('annual')
+        self.assertEqual(carried['language'], {'value': 'English', 'on': self._day(newest), 'from': 'answer'})
+        self.assertNotIn('ethnicity', carried)
+        self.assertNotIn('caregiver', carried)
+
+    def test_the_filed_form_marks_an_answer_kept_as_it_was(self):
+        past = self._filed('annual', {'partnership': True, 'language': 'Spanish', 'interpreter': True}, 90)
+        when = timezone.localdate(past.submitted_at)
+        sid = self._sent_session_id(form_key='annual')
+        self._verify(sid)
+        self.assertEqual(self._submit(sid, {'partnership': True, 'language': 'Spanish',
+                                            'interpreter': False}).status_code, 200)
+        text = CheckInSession.objects.get(pk=sid).document.extracted_text
+        self.assertIn('Spanish (same as %d/%d)' % (when.month, when.year), text)
+        self.assertNotIn('No (same as', text)
+        self._login(self.team_nurse)
+        review = self.client.get('/api/checkin/sessions').json()['to_review'][0]
+        answers = dict((a['question'], a['answer']) for a in review['answers'])
+        self.assertEqual(answers['What language do you prefer for your health care?'],
+                         'Spanish (same as %d/%d)' % (when.month, when.year))
+
+    def test_carry_only_where_it_can_mean_the_same_as_last_time(self):
+        from emr import check_in_forms as forms
+
+        def form_with(field):
+            return {'key': 'x', 'version': 1, 'title': 'X', 'pages': [{'title': 'A', 'fields': [field]}]}
+
+        ok = {'key': 'q', 'carry': True, 'type': 'choice', 'label': 'Q', 'options': ['A', 'B']}
+        self.assertEqual(forms.validate_form(form_with(ok)), [])
+        for bad in (dict(ok, type='drawing'), dict(ok, scores=[0, 1]), dict(ok, prefill='reg'),
+                    dict(ok, options_from='facts')):
+            self.assertTrue(forms.validate_form(form_with(bad)), bad)
+        self.assertEqual(forms.carried_value(ok, 'A'), 'A')
+        self.assertIsNone(forms.carried_value(ok, 'C'))                     # no longer an option
+        self.assertIsNone(forms.carried_value(dict(ok, carry=False), 'A'))
+        text = {'key': 't', 'carry': True, 'type': 'text', 'label': 'T'}
+        self.assertIsNone(forms.carried_value(text, 'n/a'))
+        self.assertEqual(forms.carried_value(text, ' Dr. Lee '), 'Dr. Lee')
+        carried = {'q': {'value': 'A', 'on': '2025-12-03', 'from': 'answer'}}
+        self.assertEqual(forms.carried_mark(carried, 'q', 'A'), ' (same as 12/2025)')
+        self.assertEqual(forms.carried_mark(carried, 'q', 'B'), '')
+        # Every carried question on the real forms is a plain one, never scored.
+        for key, definition in forms.FORMS.items():
+            for field in forms.fields(definition):
+                if field.get('carry'):
+                    self.assertNotIn('scores', field, (key, field['key']))
+
+    def test_records_outrank_past_answers(self):
+        from emr.models import ContactPreference, PatientAddress, SharingContact
+        checkin = self._filed('checkin', {'mail_elsewhere': True, 'mail_order': False}, 60)
+        self._filed('registration', {'voicemail': 'Yes', 'texts': False, 'email_ok': True}, 60)
+        got = self._carried('checkin')
+        # A past "yes, somewhere else" with no mailing address on file now.
+        self.assertNotIn('mail_elsewhere', got)
+        self.assertEqual(got['mail_order'], {'value': False, 'on': self._day(checkin), 'from': 'answer'})
+        PatientAddress.objects.create(patient=self.patient, kind='mailing', line1='PO Box 12',
+                                      city='Ludington', state='MI', zip_code='49431')
+        self.assertEqual(self._carried('checkin')['mail_elsewhere']['from'], 'record')
+        self.assertEqual(self._carried('registration')['voicemail']['value'], 'Yes')
+        # A staff member changed the permissions since: the record wins.
+        ContactPreference.objects.create(patient=self.patient, detailed_voicemail=False, texts=True,
+                                         email_ok=True, source='staff', confirmed_at=timezone.now())
+        reg = self._carried('registration')
+        self.assertEqual((reg['voicemail']['value'], reg['texts']['value'], reg['voicemail']['from']),
+                         ('Only ask me to call back', True, 'record'))
+        # The people we may talk with: from the record only, never a past answer.
+        self._filed('sharing', {'person1_name': 'Old Friend', 'person1_voicemail': True}, 40)
+        self.assertNotIn('person1_voicemail', self._carried('sharing'))
+        SharingContact.objects.create(patient=self.patient, name='Ann Vance', relationship='Daughter',
+                                      voicemail=False, pickup=True)
+        sharing = self._carried('sharing')
+        self.assertEqual((sharing['person1_voicemail']['value'], sharing['person1_pickup']['value'],
+                          sharing['add_person2']['value']), (False, True, False))
+
+    def test_send_again_opens_on_the_question_the_patient_was_on(self):
+        from emr import check_in_forms as forms
+        key = forms.form('checkin')['pages'][1]['fields'][0]['key']
+        sid = self._sent_ids(['checkin'], client_uuid='resume-1')[0]
+        self.assertEqual(self._verify(sid).status_code, 200)
+        self.assertEqual(self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid,
+                                          {'answers': {'reason': 'Cough for a week'}}).status_code, 200)
+        self._kiosk_get('/api/checkin/kiosk/current?session=%d&screen=page&key=%s&n=2&of=4' % (sid, key))
+        self.assertEqual(self._kiosk_post('/api/checkin/kiosk/session/%d/abandon' % sid).status_code, 200)
+        again = self._sent_ids(['checkin'], client_uuid='resume-2')[0]
+        session = self._verify(again).json()['session']
+        self.assertEqual(session['draft'].get('reason'), 'Cough for a week')
+        self.assertEqual(session['resume_key'], key)
+
+    def test_help_says_which_questions_start_with_the_last_answer(self):
+        from emr import check_in_form_help as help_words
+        from emr import check_in_forms as forms
+        described = help_words.describe(forms.form('annual'))
+        notes = {q['key']: q['notes'] for section in described['sections'] for q in section['questions']}
+        self.assertIn(help_words.CARRY_WORDS, notes['language'])
+        self.assertNotIn(help_words.CARRY_WORDS, notes['partnership'])
+
+
 class CheckInTimesReportTests(_HandOffBase):
     """`report_check_in_times` (2026-12-11, form metrics): how long the forms
     take, how they end and where patients stop. Totals only."""

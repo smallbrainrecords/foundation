@@ -299,13 +299,13 @@ FORMS['annual'] = {
         {
             'title': 'Your language',
             'fields': [
-                {'key': 'language', 'type': 'choice', 'required': False,
+                {'key': 'language', 'carry': True, 'type': 'choice', 'required': False,
                  'label': 'What language do you prefer for your health care?',
                  'options': ['English', 'Spanish', 'Arabic', 'American Sign Language', 'Other']},
-                {'key': 'language_other', 'type': 'text', 'required': False,
+                {'key': 'language_other', 'carry': True, 'type': 'text', 'required': False,
                  'show_if': {'key': 'language', 'equals': 'Other'},
                  'label': 'Which language?', 'max_length': 80},
-                {'key': 'interpreter', 'type': 'yesno', 'required': False,
+                {'key': 'interpreter', 'carry': True, 'type': 'yesno', 'required': False,
                  'label': 'Would you like an interpreter at your visits?',
                  'flag_if': {'equals': True}, 'flag_label': 'Wants an interpreter'},
             ],
@@ -326,26 +326,26 @@ FORMS['annual'] = {
                  'options': ['Very sure', 'Somewhat sure', 'A little sure', 'Not sure at all'],
                  'flag_if': {'any_of': ['A little sure', 'Not sure at all']},
                  'flag_label': 'May need help with forms (health literacy)'},
-                {'key': 'disability', 'type': 'yesno', 'required': False,
+                {'key': 'disability', 'carry': True, 'type': 'yesno', 'required': False,
                  'label': 'Do you have a disability that makes it hard to do everyday activities?'},
                 {'key': 'support', 'type': 'yesno', 'required': False,
                  'label': 'Do you have someone you can count on to help you if you are sick?',
                  'flag_if': {'equals': False}, 'flag_label': 'No one to help when sick'},
-                {'key': 'caregiver', 'type': 'yesno', 'required': False,
+                {'key': 'caregiver', 'carry': True, 'type': 'yesno', 'required': False,
                  'label': 'Do you take care of someone with an illness or disability?'},
-                {'key': 'race', 'type': 'multichoice', 'required': False,
+                {'key': 'race', 'carry': True, 'type': 'multichoice', 'required': False,
                  'label': 'What is your race? (Choose all that apply)',
                  'options': ['American Indian or Alaska Native', 'Asian', 'Black or African American',
                              'Middle Eastern or North African', 'Native Hawaiian or Pacific Islander',
                              'White', 'Another race', 'Prefer not to say']},
-                {'key': 'ethnicity', 'type': 'choice', 'required': False,
+                {'key': 'ethnicity', 'carry': True, 'type': 'choice', 'required': False,
                  'label': 'Are you Hispanic or Latino?',
                  'options': ['Yes', 'No', 'Prefer not to say']},
-                {'key': 'gender_identity', 'type': 'choice', 'required': False,
+                {'key': 'gender_identity', 'carry': True, 'type': 'choice', 'required': False,
                  'label': 'What is your gender identity?',
                  'options': ['Woman', 'Man', 'Transgender woman', 'Transgender man', 'Nonbinary',
                              'Another identity', 'Prefer not to say']},
-                {'key': 'sexual_orientation', 'type': 'choice', 'required': False,
+                {'key': 'sexual_orientation', 'carry': True, 'type': 'choice', 'required': False,
                  'label': 'What is your sexual orientation?',
                  'options': ['Straight', 'Gay or lesbian', 'Bisexual', 'Another orientation',
                              'Prefer not to say']},
@@ -388,11 +388,11 @@ FORMS['annual'] = {
         {
             'title': 'Planning ahead',
             'fields': [
-                {'key': 'advance_directive', 'type': 'choice', 'required': False,
+                {'key': 'advance_directive', 'carry': True, 'type': 'choice', 'required': False,
                  'label': 'Do you have an advance directive or living will (written wishes about your '
                           'care if you could not speak for yourself)?',
                  'options': ['Yes', 'No', 'Not sure']},
-                {'key': 'advance_directive_copy', 'type': 'yesno', 'required': False,
+                {'key': 'advance_directive_copy', 'carry': True, 'type': 'yesno', 'required': False,
                  'show_if': {'key': 'advance_directive', 'equals': 'Yes'},
                  'label': 'Do we have a copy?', 'flag_if': {'equals': False},
                  'flag_label': 'Has an advance directive we may not have a copy of'},
@@ -764,6 +764,11 @@ def validate_form(definition):
                 problems.append('%s: a consent needs its document_text' % key)
             if 'scores' in field and len(field['scores']) != len(field.get('options', [])):
                 problems.append('%s: scores and options differ in length' % key)
+            if field.get('carry'):
+                if field['type'] not in CARRY_TYPES:
+                    problems.append('%s: carry on a %s question' % (key, field['type']))
+                if 'scores' in field or field.get('options_from') or field.get('prefill'):
+                    problems.append('%s: carry on a scored, chart-filled or fact-built question' % key)
             check_rule(field.get('show_if'), key)
             by_key[key] = field
             seen.add(key)
@@ -787,6 +792,57 @@ def validate_form(definition):
         if definition.get('layout') != 'one_per_screen':
             problems.append('photo.after_topic needs the one_per_screen layout')
     return problems
+
+
+# ---------------------------------------------------------------------------
+# Carried answers (2026-12-11, SBR1 PLAN_CHECKIN_IPAD_FLOW_2026-12.md section 2)
+# ---------------------------------------------------------------------------
+#
+# A question marked `carry: True` starts with the patient's newest filed
+# answer to it, from any form that asked it, no older than CARRY_DAYS, for
+# them to confirm or change. Skipped the last time it was asked: nothing is
+# carried. The filed form marks an answer kept as it was ("same as
+# 12/2025"), so the doctor can tell a confirmed answer from a new one.
+#
+# Never on a question that measures how the patient is now: `validate_form`
+# refuses `carry` on a scored question, one the chart fills in (`prefill`)
+# and one whose options come from facts.
+#
+# The iPads take carried text and choice answers as ordinary filled-in
+# answers (CARRY_AS_PREFILL), with no iPad build; a yes/no, several-choice,
+# date or number answer needs the iPad build that reads `carried`.
+
+CARRY_DAYS = 456   # about fifteen months
+CARRY_TYPES = ('text', 'multiline', 'phone', 'choice', 'multichoice', 'yesno', 'date', 'number')
+CARRY_AS_PREFILL = ('text', 'multiline', 'phone', 'choice')
+
+
+def carried_value(field, value):
+    """A past answer, cleaned for `field` as it is now; None when it is empty,
+    filler ("n/a"), or no longer fits (an option renamed, a shorter limit)."""
+    if value is None or not field.get('carry') or field['type'] not in CARRY_TYPES:
+        return None
+    try:
+        value = _typed(field, value)
+    except AnswerError:
+        return None
+    if value in ('', None, []):
+        return None
+    if field['type'] in ('text', 'multiline') and filler_answer(value):
+        return None
+    return value
+
+
+def carried_mark(carried, key, value):
+    """" (same as 12/2025)" when `value` is the answer carried in for `key`."""
+    item = (carried or {}).get(key)
+    if not isinstance(item, dict) or item.get('value') != value:
+        return ''
+    try:
+        day = datetime.date.fromisoformat(str(item.get('on')))
+    except ValueError:
+        return ' (same as before)'
+    return ' (same as %d/%d)' % (day.month, day.year)
 
 
 # ---------------------------------------------------------------------------
@@ -1113,12 +1169,15 @@ def answered_items(definition, answers, context=None, prefill=None):
     """[(field, question, answer text)] in the form's order, for shown
     questions only; an unanswered optional question reads "(not answered)"."""
     shown, kept = visible(definition, answers, context)
+    carried = (prefill or {}).get('carried')
     items = []
     for field in fields(definition):
         if field['key'] not in shown:
             continue
         if field['key'] in kept:
-            items.append((field, field['label'], answer_text(field, kept[field['key']], prefill)))
+            value = kept[field['key']]
+            items.append((field, field['label'],
+                          answer_text(field, value, prefill) + carried_mark(carried, field['key'], value)))
         else:
             items.append((field, field['label'], '(not answered)'))
     return items
