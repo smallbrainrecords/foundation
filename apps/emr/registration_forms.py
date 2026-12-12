@@ -1161,7 +1161,10 @@ PHARMACY = {
          'options': ['Yes', 'No, it changed']},
         {'key': 'pharmacy_pick', 'type': 'choice', 'required': True, 'show_if': _PHARMACY_PICK,
          'label': 'Which pharmacy do you use?', 'help': 'The nearest are first.',
-         'options_from': 'nearby_pharmacies', 'options_tail': [pharmacies.SOMEWHERE_ELSE, pharmacies.NO_LOCAL]},
+         'options_from': 'nearby_pharmacies', 'options_tail': [pharmacies.SOMEWHERE_ELSE, pharmacies.NO_LOCAL],
+         # The iPad shows the six nearest, then "Show More Choices"
+         # (2026-12-11, no "More below"); older iPads show all of them.
+         'short_list': 6},
         {'key': 'pharmacy_other', 'type': 'text', 'required': True, 'max_length': 200,
          'show_if': {'key': 'pharmacy_pick', 'equals': pharmacies.SOMEWHERE_ELSE},
          'label': 'Which pharmacy?', 'help': 'Its name and town are enough.'},
@@ -1173,7 +1176,7 @@ PHARMACY = {
          'label': 'Do you get any of your medicines by mail?'},
         {'key': 'mail_order_pick', 'type': 'choice', 'required': True,
          'show_if': {'key': 'mail_order', 'equals': True}, 'label': 'Which mail-order pharmacy?',
-         'options_from': 'mail_pharmacies', 'options_tail': [pharmacies.ANOTHER_MAIL]},
+         'options_from': 'mail_pharmacies', 'options_tail': [pharmacies.ANOTHER_MAIL], 'short_list': 6},
         {'key': 'mail_order_other', 'type': 'text', 'required': True, 'max_length': 200,
          'show_if': {'key': 'mail_order_pick', 'equals': pharmacies.ANOTHER_MAIL},
          'label': 'Which one?', 'help': 'Its name is enough.'},

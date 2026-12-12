@@ -1448,7 +1448,11 @@ def kiosk_submit(request, session_id):
         # the photo itself is what staff apply.
         if forms.fields(definition):
             session.document = _file_form(session, definition, answers, now)
-        session.save(update_fields=['answers', 'status', 'submitted_at', 'submit_client_uuid', 'document'])
+        saved = ['answers', 'status', 'submitted_at', 'submit_client_uuid', 'document']
+        if _note_events(kiosk, definition, body.get('events')):
+            session.kiosk_data = json.dumps(kiosk)
+            saved.append('kiosk_data')
+        session.save(update_fields=saved)
         _write_results(session, definition, answers, context, now)
         _record_screening_history(session, answers, now)
         _file_value(session, definition, answers, now)
@@ -1719,8 +1723,10 @@ def kiosk_draft(request, session_id):
             return JsonResponse({'success': True, 'saved': 0, 'closed': True, 'dropped': dropped})
         session.answers = json.dumps(answers)
         fields = ['answers']
+        events = _note_events(kiosk, definition, body.get('events'))
         if not late:
             kiosk['draft_at'] = now.isoformat()
+        if not late or events:
             session.kiosk_data = json.dumps(kiosk)
             fields.append('kiosk_data')
         session.save(update_fields=fields)
@@ -1728,6 +1734,39 @@ def kiosk_draft(request, session_id):
         _log('checkin_late_save', session_id=session.id, status=session.status, answers=len(answers),
              dropped=len(dropped))
     return JsonResponse({'success': True, 'saved': len(answers), 'closed': late, 'dropped': dropped})
+
+
+# The iPad's event list (2026-12-11, form metrics step 2): what happened on
+# screen, never an answer. Each {t: seconds since the form opened, e: what,
+# k: a question key the form itself has}. Kept with the form, the newest
+# EVENTS_KEPT, and counted by `report_check_in_times`.
+EVENT_KINDS = ('shown', 'back', 'edit', 'problem', 'part', 'still_there', 'camera_retry', 'card_read',
+               'more_choices', 'scrolled', 'read_aloud')
+EVENTS_KEPT = 600
+
+
+def _note_events(kiosk, definition, raw):
+    """Adds what the iPad sent to `kiosk['events']`; True when anything was
+    added. Anything that isn't a known event is left out, quietly."""
+    if not isinstance(raw, list) or not raw:
+        return False
+    keys = {field['key'] for field in forms.fields(definition)} if definition else set()
+    kept = kiosk.get('events') if isinstance(kiosk.get('events'), list) else []
+    added = 0
+    for item in raw[:200]:
+        if not isinstance(item, dict) or item.get('e') not in EVENT_KINDS:
+            continue
+        seconds = item.get('t')
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds <= 86400:
+            continue
+        event = {'t': int(seconds), 'e': item['e']}
+        if isinstance(item.get('k'), str) and item['k'] in keys:
+            event['k'] = item['k']
+        kept.append(event)
+        added += 1
+    if added:
+        kiosk['events'] = kept[-EVENTS_KEPT:]
+    return bool(added)
 
 
 def _clean_drawing(raw):

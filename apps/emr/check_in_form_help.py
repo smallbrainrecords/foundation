@@ -205,6 +205,7 @@ NOT_SHOWN_FIELD = {
     'lead_in',       # repeats the topic's intro on a one-question screen
     'print_text',    # whether the paper copy prints the full text
     'read_rx',       # the iPad's hint for a pharmacy card
+    'short_list',    # how many of a long list the iPad shows before "Show More Choices"
 }
 RULE_KEYS = {'key', 'equals', 'not_equals', 'any_of', 'at_least', 'answered', 'score', 'all', 'any', 'not'}
 ANSWER_RULE_KEYS = {'equals', 'any_of', 'at_least'}

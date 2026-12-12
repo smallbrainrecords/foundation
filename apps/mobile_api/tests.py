@@ -12108,6 +12108,52 @@ class CheckInCarryTests(_HandOffBase):
         self.assertNotIn(help_words.CARRY_WORDS, notes['partnership'])
 
 
+class CheckInEventTests(_HandOffBase):
+    """The iPad's event list (2026-12-11, form metrics step 2): what happened
+    on screen rides on the saves and the submit, never an answer."""
+
+    def _kept(self, sid):
+        return json.loads(CheckInSession.objects.get(pk=sid).kiosk_data).get('events')
+
+    def test_events_ride_on_saves_and_never_hold_an_answer(self):
+        from emr import check_in_forms
+        sid = self._sent_ids(['checkin'])[0]
+        self.assertEqual(self._verify(sid).status_code, 200)
+        key = check_in_forms.FORMS['checkin']['pages'][0]['fields'][0]['key']
+        events = [{'t': 3, 'e': 'shown', 'k': key}, {'t': 9, 'e': 'problem', 'k': key},
+                  {'t': 12, 'e': 'typed', 'k': key}, {'t': 15, 'e': 'back', 'k': 'Cough for a week'},
+                  {'t': -1, 'e': 'back'}, {'t': True, 'e': 'back'}, 'nonsense']
+        response = self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid,
+                                    {'answers': {'reason': 'Cough for a week'}, 'events': events})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(self._kept(sid), [{'t': 3, 'e': 'shown', 'k': key}, {'t': 9, 'e': 'problem', 'k': key},
+                                           {'t': 15, 'e': 'back'}])
+        self.assertNotIn('Cough', json.dumps(self._kept(sid)))
+        # A save from an older iPad, with none, leaves them as they are.
+        self._kiosk_post('/api/checkin/kiosk/session/%d/draft' % sid, {'answers': {'reason': 'Cough'}})
+        self.assertEqual(len(self._kept(sid)), 3)
+        response = self._kiosk_post('/api/checkin/kiosk/session/%d/submit' % sid,
+                                    {'client_uuid': 'sub-events', 'answers': self.GOOD,
+                                     'events': [{'t': 40, 'e': 'edit', 'k': key}]})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(self._kept(sid)[-1], {'t': 40, 'e': 'edit', 'k': key})
+
+        from io import StringIO
+        from django.core.management import call_command
+        out = StringIO()
+        call_command('report_check_in_times', '--since', '2020-01-01', stdout=out)
+        form = next(json.loads(line) for line in out.getvalue().splitlines()
+                    if '"kind": "form"' in line and '"form": "checkin"' in line)
+        self.assertEqual(form['events'], {'shown': 1, 'problem': 1, 'back': 1, 'edit': 1})
+        self.assertEqual(form['forms_with_event']['problem'], 1)
+
+    def test_the_pharmacy_lists_show_the_nearest_first(self):
+        from emr import check_in_forms
+        fields = {f['key']: f for f in check_in_forms.fields(check_in_forms.form('checkin'))}
+        self.assertEqual(fields['pharmacy_pick']['short_list'], 6)
+        self.assertEqual(fields['mail_order_pick']['short_list'], 6)
+
+
 class CheckInTimesReportTests(_HandOffBase):
     """`report_check_in_times` (2026-12-11, form metrics): how long the forms
     take, how they end and where patients stop. Totals only."""

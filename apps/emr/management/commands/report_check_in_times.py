@@ -20,7 +20,10 @@ Logging as `jsonPayload`):
                    stopped; going back.
   kind "question"  the slowest questions of each form, from the steps: how
                    often seen, median and slowest-tenth seconds, and how
-                   often the iPad asked "Are you still there?" there.
+                   often the iPad asked "Are you still there?" there; from
+                   the iPad's event list (2026-12-11 builds), how often a
+                   problem was shown there and how often it was changed from
+                   "Check your answers".
   kind "summary"
 
 Totals only: no patient, no form id, no name and no answer appears.
@@ -147,7 +150,9 @@ class Command(BaseCommand):
 
         by_form = defaultdict(lambda: {
             'sent': 0, 'started': 0, 'endings': Counter(), 'resumed': 0, 'fill': [], 'wait': [],
-            'misses': 0, 'forms_with_misses': 0, 'review': [], 'stopped_at': Counter()})
+            'misses': 0, 'forms_with_misses': 0, 'review': [], 'stopped_at': Counter(),
+            'events': Counter(), 'forms_with': Counter()})
+        by_question = Counter()           # (form, kind, key) -> count, from the iPad's events
         for (sid, form_key, status, batch, created, verified, submitted, reviewed,
              attempts, kiosk_text, place_text) in rows:
             kiosk = _json(kiosk_text)
@@ -168,6 +173,15 @@ class Command(BaseCommand):
                 form['forms_with_misses'] += 1
             if reviewed and submitted:
                 form['review'].append((reviewed - submitted).total_seconds() / 3600)
+            events = kiosk.get('events') if isinstance(kiosk.get('events'), list) else []
+            kinds = set()
+            for event in events:
+                if isinstance(event, dict) and isinstance(event.get('e'), str):
+                    form['events'][event['e']] += 1
+                    kinds.add(event['e'])
+                    if event.get('k'):
+                        by_question[(form_key, event['e'], event['k'])] += 1
+            form['forms_with'].update(kinds)
             if how in ('walked_away', 'ran_out_of_time', 'taken_back', 'closed_for_another_patient'):
                 place = _json(place_text)
                 form['stopped_at'][place.get('topic') or place.get('screen') or 'unknown'] += 1
@@ -184,7 +198,8 @@ class Command(BaseCommand):
                       birth_date_misses=form['misses'], forms_with_birth_date_misses=form['forms_with_misses'],
                       hours_until_reviewed=spread(form['review']),
                       stopped_at=dict(form['stopped_at'].most_common(10)),
-                      moves_back=back_moves.get(form_key, 0), forms_with_a_move_back=went_back.get(form_key, 0))
+                      moves_back=back_moves.get(form_key, 0), forms_with_a_move_back=went_back.get(form_key, 0),
+                      events=dict(form['events']), forms_with_event=dict(form['forms_with']))
 
         ranked = defaultdict(list)
         for (form_key, key), values in seconds.items():
@@ -193,7 +208,9 @@ class Command(BaseCommand):
         for form_key in sorted(ranked):
             for median, key, values in sorted(ranked[form_key], reverse=True)[:max(0, options['questions'])]:
                 self.emit('question', form=form_key, question=key, seconds=spread(values, digits=0),
-                          asked_are_you_still_there=asked.get((form_key, key), 0))
+                          asked_are_you_still_there=asked.get((form_key, key), 0),
+                          problems_shown=by_question[(form_key, 'problem', key)],
+                          changed_from_review=by_question[(form_key, 'edit', key)])
 
         self.emit('summary', since=day, form=options['form'] or None, forms_sent=len(rows),
                   place_steps=steps.count(), questions_timed=len(seconds))
