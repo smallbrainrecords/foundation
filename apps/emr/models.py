@@ -2593,7 +2593,8 @@ class ScreeningPlan(models.Model):
 
 class ScreeningRiskChange(models.Model):
     """Every change of a screening's risk, and every yearly review of it
-    (2026-12-15). Never edited or deleted by the app.
+    (2026-12-15). Never deleted; one person's choices within ten minutes are
+    one 'set' row, since the app saves each as it is made.
 
     `kind` is 'set' (high risk set or its schedule changed), 'lowered' (back
     to average, with the reason the owner requires in `note`) or 'reviewed'

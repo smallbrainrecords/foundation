@@ -15,7 +15,7 @@ from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from emr import screening as rules
-from emr import screening_risk, screening_todos
+from emr import screening_orders, screening_risk, screening_todos
 from emr.models import (PatientController, PatientMutationStamp, PhysicianTeam, Problem, ProblemActivity,
                         ScreeningEvent, ScreeningPlan, ScreeningRiskChange, ScreeningTodo, TaggedToDoOrder, ToDo,
                         TodoActivity, UserProfile)
@@ -367,6 +367,90 @@ class ScreeningRiskRouteTests(TestCase):
         self.send(self.nurse, 'screening/colon/event',
                   {'test_type': 'colonoscopy', 'performed_on': self.today.isoformat(), 'result': 'normal'})
         self.assertEqual(self.day(todo), before)
+
+    # -- Mark as Ordered makes the order ----------------------------------
+
+    def order(self, screening='colon', test='colonoscopy', user=None):
+        return self.send(user or self.nurse, 'screening/%s/ordered' % screening, {'ordered': True, 'test_type': test})
+
+    def test_marking_ordered_makes_the_order_todo(self):
+        made = self.order().json()
+        todo = ToDo.objects.get(id=made['todo_id'])
+        first = screening_todos.order_due(self.today)
+        self.assertEqual((made['todo_outcome'], todo.todo, self.day(todo), todo.problem_id),
+                         ('made', 'Screening colonoscopy', first, self.home.id))
+        self.assertEqual((first.day, first > self.today), (1, True))
+        self.assertEqual([label.name for label in todo.labels.all()], ['screening'])
+        self.assertEqual((made['screening']['status'], made['screening']['plan_state']), ('ordered', 'planned'))
+        again = self.order().json()
+        self.assertEqual((again['todo_outcome'], again['todo_id']), ('already', todo.id))
+        self.assertEqual(ToDo.objects.count(), 1)
+
+    def test_the_check_off_and_older_apps_make_no_todo(self):
+        self.assertNotIn('todo_id', self.send(self.nurse, 'screening/colon/ordered', {'ordered': True}).json())
+        self.assertFalse(ToDo.objects.exists())
+
+    def test_a_planned_reminder_becomes_the_order(self):
+        todo = self.planned()
+        made = self.order().json()
+        self.assertEqual((made['todo_outcome'], made['todo_id']), ('brought_forward', todo.id))
+        self.assertEqual(self.day(todo), screening_todos.order_due(self.today))
+        self.assertEqual(todo.todo, 'Screening colonoscopy')
+        texts = list(TodoActivity.objects.filter(todo=todo).values_list('activity', flat=True))
+        self.assertIn('Todo name changed from "Colon cancer screening due" to "Screening colonoscopy"', texts)
+        self.assertEqual(ToDo.objects.count(), 1)
+
+    def test_a_persons_todo_is_left_alone(self):
+        theirs = ToDo.objects.create(patient=self.patient, problem=self.home, todo='mammogram',
+                                     due_date=timezone.now() + datetime.timedelta(days=30))
+        made = self.order('breast', 'mammogram').json()
+        self.assertEqual((made['todo_outcome'], made['todo_id']), ('already', theirs.id))
+        ToDo.objects.filter(id=theirs.id).update(due_date=timezone.now() + datetime.timedelta(days=900))
+        self.send(self.nurse, 'screening/breast/ordered', {'ordered': False})
+        made = self.order('breast', 'mammogram').json()
+        self.assertEqual(made['todo_outcome'], 'made')
+        theirs.refresh_from_db()
+        self.assertEqual(theirs.todo, 'mammogram')
+
+    def test_a_colonoscopy_after_an_own_adenoma_is_surveillance(self):
+        self.high(risk_reason='adenoma', risk_interval_years=3)
+        todo = ToDo.objects.get(id=self.order().json()['todo_id'])
+        self.assertEqual(todo.todo, 'Surveillance colonoscopy')
+
+    def test_an_order_is_neither_moved_nor_tagged_by_the_job(self):
+        todo = ToDo.objects.get(id=self.order().json()['todo_id'])
+        before = self.day(todo)
+        self.assertEqual(self.high().json()['moved_todo_ids'], [])
+        self.assertEqual(self.day(todo), before)
+        self.assertEqual(screening_todos.tag_coming_due(before, apply=True), 0)
+
+    def test_what_mark_as_ordered_refuses(self):
+        self.assertEqual(self.order('colon', 'mammogram').json(), {'error': 'bad_test_type'})
+        self.assertEqual(self.order('colon', ['fit']).status_code, 400)
+        self.home.delete()
+        self.assertEqual(self.order().json(), {'error': 'no_fit_and_well'})
+        self.assertFalse(ScreeningPlan.objects.filter(ordered_on__isnull=False).exists())
+
+    def test_every_order_title_reads_back_as_its_test(self):
+        for key in rules.RULES:
+            tests = screening_orders.order_tests(key)
+            self.assertTrue(tests, key)
+            for test in tests:
+                title = screening_orders.order_title(test)
+                self.assertEqual(screening_orders.match(title), (key, test), title)
+                if key != 'diabetic_eye':
+                    self.assertIn('screening', title.lower())
+        self.assertEqual(screening_orders.match('Surveillance colonoscopy'), ('colon', 'colonoscopy'))
+
+    def test_choices_saved_one_by_one_are_one_entry(self):
+        self.high(risk_factors='')
+        self.high(risk_factors='father dx 58')
+        row = ScreeningRiskChange.objects.get()
+        self.assertEqual(row.risk_factors, 'father dx 58')
+        ScreeningRiskChange.objects.update(changed_at=timezone.now() - datetime.timedelta(minutes=11))
+        self.high(risk_factors='father dx 59')
+        self.high(self.np, risk_factors='father dx 60')
+        self.assertEqual(ScreeningRiskChange.objects.count(), 3)
 
     # -- the nightly job ---------------------------------------------------
 

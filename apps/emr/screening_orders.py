@@ -125,5 +125,41 @@ def todo_title(screening):
     return '%s due' % rules.RULES[screening].title
 
 
+#: An order's title by test (2026-12-15, Mark as Ordered). Each says
+#: "screening", so its requisition prints the screening code, and names the
+#: test, so `match` reads it back. The eye exam has no screening code.
+ORDER_TITLES = {
+    'colonoscopy': 'Screening colonoscopy',
+    'stool_dna': 'Screening Cologuard',
+    'fit': 'Screening FIT test',
+    'ct_colonography': 'Screening CT colonography',
+    'mammogram': 'Screening mammogram',
+    'cotest': 'Screening Pap with HPV',
+    'cytology': 'Screening Pap smear',
+    'hpv': 'Screening HPV test',
+    'ldct': 'Screening low dose CT chest',
+    'dexa': 'Screening bone density, axial, with VFA if indicated',
+    'aaa_ultrasound': 'Screening AAA ultrasound',
+    'psa': 'PSA screening',
+    'eye_exam': 'Diabetic eye exam',
+    'retinal_photo': 'Retinal photos',
+}
+
+#: A colonoscopy that follows the patient's own disease is surveillance, not
+#: screening: the word "screening" would print a screening code on it.
+SURVEILLANCE_REASONS = ('adenoma', 'ibd', 'cancer')
+
+
+def order_tests(screening):
+    """The tests Mark as Ordered offers for a screening, the usual first."""
+    return [test for test in ORDER_TITLES if rules.TEST_SCREENING.get(test) == screening]
+
+
+def order_title(test_type, risk_reason=''):
+    if test_type == 'colonoscopy' and risk_reason in SURVEILLANCE_REASONS:
+        return 'Surveillance colonoscopy'
+    return ORDER_TITLES[test_type]
+
+
 #: The app's ghost row uses the same words (`ScreeningGhostRules.orderTitle`).
 BONE_DENSITY_TITLE = 'Screening bone density, axial, with VFA if indicated'

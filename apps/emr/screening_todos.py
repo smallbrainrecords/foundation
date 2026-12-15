@@ -203,6 +203,8 @@ def open_orders(patient_ids, today):
 # ---------------------------------------------------------------------------
 
 PLANNED, NO_PLAN, NOT_NEEDED = 'planned', 'none', 'not_needed'
+ORDER_CYCLE = 'order|'     # a ScreeningTodo that is an order out, not a reminder
+ORDER_NEAR_DAYS = 90       # an open todo dated within this stands for the order being placed
 DIFFERS_DAYS = 31          # people date a todo to a month; less than this is the same plan
 
 
@@ -475,7 +477,7 @@ def _free_cycle(patient_id, screening, cycle):
     return key
 
 
-def add_planned(patient_id, screening, due_on, plan, problem_id, actor):
+def add_planned(patient_id, screening, due_on, plan, problem_id, actor, title=None, cycle=None):
     """The screening's next todo, made because a person planned it: linked to
     the screening, dated its due date, labelled, tagged to no one. The caller
     has checked that no open todo stands for it already."""
@@ -483,16 +485,63 @@ def add_planned(patient_id, screening, due_on, plan, problem_id, actor):
 
     from .models import ScreeningTodo, ToDo
 
-    title = screening_orders.todo_title(screening)
+    title = title or screening_orders.todo_title(screening)
     with transaction.atomic():
         todo = ToDo.objects.create(todo=title, patient_id=patient_id, problem_id=problem_id,
                                    due_date=_due_moment(due_on))
         ScreeningTodo.objects.create(
             patient_id=patient_id, screening=screening, due_on=due_on, todo=todo,
-            cycle=_free_cycle(patient_id, screening, cycle_key(due_on, plan)))
+            cycle=_free_cycle(patient_id, screening, cycle or cycle_key(due_on, plan)))
         todo.labels.add(screening_label())
         add_todo_activity(todo, actor, 'Added todo: %s' % title)
     return todo
+
+
+def order_due(today):
+    """An order's date: the 1st of next month, as the ghost rows fill in."""
+    return (today.replace(day=1) + datetime.timedelta(days=32)).replace(day=1)
+
+
+def place_order(patient_id, screening, title, plan, problem_id, actor, today):
+    """The todo for an order placed today (2026-12-15, Mark as Ordered).
+    -> (todo id, what was done: 'made', 'brought_forward' or 'already').
+
+    One open todo per screening: a reminder the screening made, whose date
+    nobody changed, becomes the order (its new name and date are on its
+    Activity list). A todo a person made or dated for the next three months
+    already is the order and is left alone; one they dated further off is
+    left alone too, and the order gets its own."""
+    from todo_app.operations import add_todo_activity
+
+    from .models import ScreeningTodo
+
+    due, near = order_due(today), today + datetime.timedelta(days=ORDER_NEAR_DAYS)
+    cycle = ORDER_CYCLE + today.isoformat()
+    with transaction.atomic():
+        links = {link.todo_id: link for link in ScreeningTodo.objects.select_for_update().filter(
+            patient_id=patient_id, screening=screening, todo__isnull=False, todo__accomplished=False)
+            .select_related('todo')}
+        held = [o for o in open_orders([patient_id], today)[int(patient_id)][screening] if o.blocks]
+        for order in held:
+            link = links.get(order.todo_id)
+            if link is None or link.cycle.startswith(ORDER_CYCLE) or order.due_on != link.due_on:
+                continue
+            todo = link.todo
+            if todo.todo != title:
+                add_todo_activity(todo, actor, 'Todo name changed from "%s" to "%s"' % (todo.todo, title))
+                todo.todo = title
+            if order.due_on != due:
+                todo.due_date = _due_moment(due)
+                add_todo_activity(todo, actor, f'Changed due date to {due:%b} {due.day}, {due.year}')
+            todo.save(update_fields=['todo', 'due_date'])
+            link.due_on, link.cycle = due, _free_cycle(patient_id, screening, cycle)
+            link.save(update_fields=['due_on', 'cycle'])
+            return todo.id, 'brought_forward'
+        for order in held:
+            if order.due_on is None or order.due_on <= near:
+                return order.todo_id, 'already'
+        todo = add_planned(patient_id, screening, due, plan, problem_id, actor, title=title, cycle=cycle)
+        return todo.id, 'made'
 
 
 def follow(patient_id, screening, due_on, plan, actor, today, why=''):
@@ -511,7 +560,7 @@ def follow(patient_id, screening, due_on, plan, actor, today, why=''):
     with transaction.atomic():
         links = (ScreeningTodo.objects.select_for_update()
                  .filter(patient_id=patient_id, screening=screening, todo__isnull=False, todo__accomplished=False)
-                 .select_related('todo').order_by('id'))
+                 .exclude(cycle__startswith=ORDER_CYCLE).select_related('todo').order_by('id'))
         for link in links:
             todo = link.todo
             if past and link.due_on <= today:
@@ -539,7 +588,7 @@ def coming_due_untagged(today):
     by = _due_moment(today + datetime.timedelta(days=WINDOW_DAYS + 1))
     links = list(ScreeningTodo.objects.filter(todo__isnull=False, todo__accomplished=False, todo__due_date__lt=by,
                                               patient__is_active=True)
-                 .select_related('todo').order_by('id'))
+                 .exclude(cycle__startswith=ORDER_CYCLE).select_related('todo').order_by('id'))
     tagged = set(TodoActivity.objects.filter(todo_id__in=[link.todo_id for link in links],
                                              activity__startswith='Tagged ').values_list('todo_id', flat=True))
     return [(link.todo, link.patient_id) for link in links

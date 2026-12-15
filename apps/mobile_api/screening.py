@@ -11,7 +11,7 @@ PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B).
     POST   patient/<pid>/screening-risk-review             {screenings: [key, ...]}                  *
     POST   patient/<pid>/screening/<s>/todo                the next todo, dated the screening's due date
     POST   patient/<pid>/screening/<s>/note                {text, client_uuid?}
-    POST   patient/<pid>/screening/<s>/ordered             {ordered: true|false, ordered_on?}
+    POST   patient/<pid>/screening/<s>/ordered             {ordered: true|false, ordered_on?, test_type?}
     POST   patient/<pid>/screening-event/<id>/document     {document_id, performed_on?, result?, result_detail?}
     DELETE patient/<pid>/screening-event/<id>/document     unlinks the report
     POST   patient/<pid>/screening/<s>/records-request     {recipient_id, event_id?, client_uuid?, remember_for_id?}
@@ -83,7 +83,7 @@ from django.views.decorators.csrf import csrf_exempt
 
 from emr import records_requests
 from emr import screening as rules
-from emr import screening_check_in, screening_diabetes, screening_risk, screening_todos
+from emr import screening_check_in, screening_diabetes, screening_orders, screening_risk, screening_todos
 from emr import smoking as smoking_record
 from emr.models import (Document, FaxRecipient, Problem, ScreeningEvent, ScreeningNote, ScreeningPlan,
                         ScreeningRecordsRequest, ScreeningRiskChange, UserProfile)
@@ -350,6 +350,9 @@ def rule_json(rule):
         'result_words': dict(rule.result_words or {}),
         'normal_years': rule.normal_years,
         'abnormal_years': rule.abnormal_years,
+        # What Mark as Ordered offers, with the todo it makes (2026-12-15).
+        'order_tests': [{'test_type': test, 'title': screening_orders.ORDER_TITLES[test]}
+                        for test in screening_orders.order_tests(rule.key)],
         'risk_reasons': [{'key': r.key, 'label': r.label, 'start_age': r.start_age, 'years': r.years,
                           'ask_years': r.ask_years, 'hint': r.hint}
                          for r in screening_risk.REASONS.get(rule.key, ())],
@@ -444,7 +447,7 @@ def patient_screenings(patient_id, only=None, today=None):
 
 
 def _verdict(patient_id, key):
-    """-> (status, plan, the diabetes problems) of one screening, now."""
+    """-> (status, plan) of one screening, now."""
     birth_date, sex = _patient_facts(patient_id)
     diabetes = (screening_diabetes.diabetes_problems([patient_id]).get(int(patient_id), [])
                 if key == rules.DIABETIC_EYE else [])
@@ -452,7 +455,32 @@ def _verdict(patient_id, key):
     return rules.status(
         key, _today(), birth_date=birth_date, sex=sex, smoking=screening_check_in.smoking_history(patient_id),
         plan=plan, events=list(ScreeningEvent.objects.filter(patient_id=patient_id, screening=key)),
-        diabetes=screening_diabetes.since(diabetes)), plan, diabetes
+        diabetes=screening_diabetes.since(diabetes)), plan
+
+
+def _host_problem(patient_id, key):
+    """The problem a screening's todo goes on: the diabetes problem for the
+    eye exam, Fit and well for the rest."""
+    if key == rules.DIABETIC_EYE:
+        found = screening_diabetes.diabetes_problems([patient_id]).get(int(patient_id), [])
+        return found[0].problem_id if found else None
+    return (Problem.objects.filter(patient_id=patient_id, concept_id=screening_todos.FIT_AND_WELL)
+            .order_by('-is_active', 'id').values_list('id', flat=True).first())
+
+
+#: The app saves each choice as it is made; the pieces of one sitting by one
+#: person ("close relative", then "father dx 58") are one entry in the history.
+SAME_SITTING = datetime.timedelta(minutes=10)
+
+
+def _save_risk_row(row):
+    """Keep a 'set' row, in place of the same person's of minutes ago."""
+    last = (ScreeningRiskChange.objects.filter(patient_id=row.patient_id, screening=row.screening)
+            .order_by('-changed_at', '-id').first())
+    if (row.kind == 'set' and last is not None and last.kind == 'set'
+            and last.changed_by_id == row.changed_by_id and row.changed_at - last.changed_at < SAME_SITTING):
+        row.id = last.id
+    row.save()
 
 
 def _risk_row(patient_id, key, plan, kind, user, now, note=''):
@@ -755,8 +783,8 @@ def mobile_screening_plan(request, patient_id, screening):
         after = (plan.risk, plan.risk_reason, plan.risk_factors, plan.risk_start_age, plan.risk_interval_years)
         if screening_risk.has_control(key) and after != before and (was_high or plan.risk == screening_risk.HIGH):
             note = lower_reason.strip() or 'No reason asked (older app).' if lowering else ''
-            _risk_row(patient_id, key, plan, 'lowered' if lowering else 'set', request.user, now, note).save()
-        verdict, _, _ = _verdict(patient_id, key)
+            _save_risk_row(_risk_row(patient_id, key, plan, 'lowered' if lowering else 'set', request.user, now, note))
+        verdict, _ = _verdict(patient_id, key)
         moved = screening_todos.follow(patient_id, key, verdict.due_on, plan, request.user, _today(),
                                        why=verdict.reason.rstrip('.'))
     _log('screening_plan_changed', request, patient_id=int(patient_id), screening=key, fields=sorted(changes),
@@ -814,17 +842,13 @@ def mobile_screening_todo(request, patient_id, screening):
     today = _today()
     with transaction.atomic():
         _plan_for_update(patient_id, key)       # one press at a time
-        verdict, plan, diabetes = _verdict(patient_id, key)
+        verdict, plan = _verdict(patient_id, key)
         held = [o for o in screening_todos.open_orders([patient_id], today)[int(patient_id)][key] if o.blocks]
         if held:
             return _one(patient_id, key, already=True, todo_id=held[0].todo_id)
         if verdict.due_on is None or verdict.applies is False:
             return _refuse('no_due_date', 409)
-        if key == rules.DIABETIC_EYE:
-            problem_id = diabetes[0].problem_id if diabetes else None
-        else:
-            problem_id = (Problem.objects.filter(patient_id=patient_id, concept_id=screening_todos.FIT_AND_WELL)
-                          .order_by('-is_active', 'id').values_list('id', flat=True).first())
+        problem_id = _host_problem(patient_id, key)
         if problem_id is None:
             return _refuse('no_fit_and_well', 409)
         todo = screening_todos.add_planned(patient_id, key, max(verdict.due_on, today), plan, problem_id,
@@ -878,7 +902,11 @@ def mobile_screening_ordered(request, patient_id, screening):
     shows "ordered", and no new reminder comes until a result arrives or 90
     days pass; {ordered: false} takes it back. Any staff role: the person who
     checks off a screening todo with "ordered" is often not the one who
-    signed the order (SBR1 plan, "Todos")."""
+    signed the order (SBR1 plan, "Todos").
+
+    With `test_type` (Mark as Ordered on the screening's row, 2026-12-15) the
+    order's own todo is made too (`screening_todos.place_order`). Without it
+    (the check-off, whose todo was the order; an older app) nothing is made."""
     refusal = _gate(request, ('POST',))
     if refusal:
         return refusal
@@ -892,10 +920,18 @@ def mobile_screening_ordered(request, patient_id, screening):
         if ordered:
             raw = body.get('ordered_on')
             day = _date(raw, 'ordered_on', latest=_today()) if raw not in (None, '') else _today()
+        test_type = body.get('test_type') if ordered else None
+        if test_type is not None and test_type not in screening_orders.order_tests(key):
+            raise _Refusal('bad_test_type')
     except _Refusal as refused:
         return refused.response
 
+    problem_id, todo_id, todo_outcome = None, None, None
     with transaction.atomic():
+        if test_type:
+            problem_id = _host_problem(patient_id, key)
+            if problem_id is None:
+                return _refuse('no_fit_and_well', 409)
         if not ordered and not ScreeningPlan.objects.filter(patient_id=patient_id, screening=key).exists():
             return _one(patient_id, key, changed=False)
         plan = _plan_for_update(patient_id, key)
@@ -903,9 +939,20 @@ def mobile_screening_ordered(request, patient_id, screening):
         plan.ordered_by = request.user if ordered else None
         plan.rule_version = rules.RULE_VERSION
         plan.save()
+        if test_type:
+            title = screening_orders.order_title(
+                test_type, plan.risk_reason if plan.risk == screening_risk.HIGH else '')
+            todo_id, todo_outcome = screening_todos.place_order(
+                patient_id, key, title, plan, problem_id, request.user, _today())
+            if todo_outcome == 'made':
+                problem = Problem.objects.get(id=problem_id)
+                add_problem_activity(problem, request.user, 'Added todo: %s' % title)
+                apply_problem_authentication(request, problem, non_physician_clears=True)
     _log('screening_ordered' if ordered else 'screening_order_undone', request,
-         patient_id=int(patient_id), screening=key)
-    return _one(patient_id, key, changed=True)
+         patient_id=int(patient_id), screening=key, todo_id=todo_id, todo=todo_outcome)
+    if todo_id is None:
+        return _one(patient_id, key, changed=True)
+    return _one(patient_id, key, changed=True, todo_id=todo_id, todo_outcome=todo_outcome)
 
 
 @csrf_exempt
