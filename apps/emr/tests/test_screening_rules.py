@@ -41,7 +41,7 @@ def at(day):
 class RuleTableTests(SimpleTestCase):
 
     def test_version_three_covers_the_six_screenings_the_eye_exam_and_prostate(self):
-        self.assertEqual(s.RULE_VERSION, 3)
+        self.assertEqual(s.RULE_VERSION, 4)
         self.assertEqual(set(s.SCREENINGS), {'colon', 'breast', 'cervix', 'lung', 'bone_density', 'aaa'})
         self.assertEqual(set(s.RULES), set(s.SCREENINGS) | {'diabetic_eye', 'prostate'})
 

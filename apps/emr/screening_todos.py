@@ -41,6 +41,13 @@ Load-bearing rules:
   * Only `due` and `coming_due` act: nothing for declined, not appropriate,
     ordered, abnormal (waiting for a physician's date), not yet due, up to
     date, does not apply or needs information.
+  * **Todos a person planned** (2026-12-15, `add_planned`): Add Todo on a
+    screening's row makes the next todo at once, whatever the interval, so a
+    visit can show there is a plan. It is tagged to no one; each night the
+    job tags the physicians of those whose date is 30 days away or less
+    (`tag_coming_due`), once, however often a person untags.
+  * **A todo follows its screening** (`follow`) while its date is still the
+    one the screening gave it. A date a person set is never moved.
   * Active patients only, and only on a Fit and well problem: a chart
     without one gets no todo, and is counted.
   * A cap per run (`DEFAULT_MAX`): the rest wait for the next night, oldest
@@ -133,7 +140,7 @@ class OpenOrder:
     title: str
     due_on: datetime.date | None
     created_on: datetime.date | None
-    kind: str          # AUTOMATIC, MATCHED or LEGACY
+    kind: str          # AUTOMATIC (linked to the screening), MATCHED or LEGACY
     blocks: bool       # stops a new reminder (job todo) and the ghost row
 
     def as_json(self):
@@ -189,6 +196,50 @@ def open_orders(patient_ids, today):
             todo_id=todo_id, screening=screening, title=title or '', due_on=due_on, created_on=created_on,
             kind=kind, blocks=blocks(kind, created_on, due_on, today)))
     return found
+
+
+# ---------------------------------------------------------------------------
+# Is there a plan? (2026-12-15)
+# ---------------------------------------------------------------------------
+
+PLANNED, NO_PLAN, NOT_NEEDED = 'planned', 'none', 'not_needed'
+DIFFERS_DAYS = 31          # people date a todo to a month; less than this is the same plan
+
+
+def plan_state(verdict, orders=(), report_requested=False):
+    """Whether a screening that applies has its next action arranged: an open
+    todo for it, an order out, a report asked for, or the patient's refusal
+    (asked again in 12 months). Nothing is needed where the screening doesn't
+    apply, was stopped, is done for good, waits for a fact, or starts at an
+    age the patient hasn't reached."""
+    if verdict.status in (rules.DOES_NOT_APPLY, rules.NOT_APPROPRIATE, rules.NEEDS_INFO):
+        return NOT_NEEDED
+    if verdict.status in (rules.ORDERED, rules.DECLINED) or report_requested:
+        return PLANNED
+    if any(order.blocks for order in orders):
+        return PLANNED
+    if verdict.status == rules.UP_TO_DATE and verdict.due_on is None:
+        return NOT_NEEDED
+    if verdict.status == rules.NOT_YET_DUE and verdict.basis in ('start', 'high_risk') and verdict.last is None:
+        return NOT_NEEDED
+    return NO_PLAN
+
+
+def differing_order(verdict, orders, today):
+    """The open todo whose date disagrees with the screening's, or None: its
+    date was set by a person, so it is shown, never moved. More than a month
+    apart; for a screening already due, more than a year ahead (arranging an
+    overdue test for this spring is a plan, not a disagreement)."""
+    if verdict.due_on is None or verdict.status in (rules.ORDERED, rules.DECLINED):
+        return None
+    dated = [o for o in orders if o.blocks and o.due_on is not None]
+    if verdict.due_on <= today:
+        agrees = [o for o in dated if o.due_on <= today + datetime.timedelta(days=OPEN_ORDER_FRESH_DAYS)]
+    else:
+        agrees = [o for o in dated if abs((o.due_on - verdict.due_on).days) <= DIFFERS_DAYS]
+    if not dated or agrees:
+        return None
+    return dated[0]
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +462,113 @@ def make_todo(candidate, label):
     return todo
 
 
+def _free_cycle(patient_id, screening, cycle):
+    """A cycle key no row holds yet: a person may plan a cycle again after
+    its first todo was checked off or deleted."""
+    from .models import ScreeningTodo
+
+    held = set(ScreeningTodo.objects.filter(patient_id=patient_id, screening=screening)
+               .values_list('cycle', flat=True))
+    key, n = cycle, 2
+    while key in held:
+        key, n = '%s|%d' % (cycle, n), n + 1
+    return key
+
+
+def add_planned(patient_id, screening, due_on, plan, problem_id, actor):
+    """The screening's next todo, made because a person planned it: linked to
+    the screening, dated its due date, labelled, tagged to no one. The caller
+    has checked that no open todo stands for it already."""
+    from todo_app.operations import add_todo_activity
+
+    from .models import ScreeningTodo, ToDo
+
+    title = screening_orders.todo_title(screening)
+    with transaction.atomic():
+        todo = ToDo.objects.create(todo=title, patient_id=patient_id, problem_id=problem_id,
+                                   due_date=_due_moment(due_on))
+        ScreeningTodo.objects.create(
+            patient_id=patient_id, screening=screening, due_on=due_on, todo=todo,
+            cycle=_free_cycle(patient_id, screening, cycle_key(due_on, plan)))
+        todo.labels.add(screening_label())
+        add_todo_activity(todo, actor, 'Added todo: %s' % title)
+    return todo
+
+
+def follow(patient_id, screening, due_on, plan, actor, today, why=''):
+    """Move the screening's open todos to its new due date, where their date
+    is still the one the screening gave them. A due date already past moves a
+    future todo to today, and leaves one that is already due alone. -> the
+    ids moved."""
+    from todo_app.operations import add_todo_activity
+
+    from .models import ScreeningTodo
+
+    if due_on is None:
+        return []
+    past, due_on = due_on < today, max(due_on, today)
+    moved = []
+    with transaction.atomic():
+        links = (ScreeningTodo.objects.select_for_update()
+                 .filter(patient_id=patient_id, screening=screening, todo__isnull=False, todo__accomplished=False)
+                 .select_related('todo').order_by('id'))
+        for link in links:
+            todo = link.todo
+            if past and link.due_on <= today:
+                continue
+            if link.due_on == due_on or rules._local_date(todo.due_date) != link.due_on:
+                continue
+            todo.due_date = _due_moment(due_on)
+            todo.save(update_fields=['due_date'])
+            link.due_on = due_on
+            link.cycle = _free_cycle(patient_id, screening, cycle_key(due_on, plan))
+            link.save(update_fields=['due_on', 'cycle'])
+            # The wording the todo endpoint writes; the suggestion statistics read it.
+            add_todo_activity(todo, actor, f'Changed due date to {due_on:%b} {due_on.day}, {due_on.year}')
+            if why:
+                add_todo_activity(todo, actor, 'Moved with the screening: %s' % why)
+            moved.append(todo.id)
+    return moved
+
+
+def coming_due_untagged(today):
+    """-> [(todo, patient_id)]: planned todos now within 30 days of their date
+    (or past it) that were never tagged to anyone."""
+    from .models import ScreeningTodo, TodoActivity
+
+    by = _due_moment(today + datetime.timedelta(days=WINDOW_DAYS + 1))
+    links = list(ScreeningTodo.objects.filter(todo__isnull=False, todo__accomplished=False, todo__due_date__lt=by,
+                                              patient__is_active=True)
+                 .select_related('todo').order_by('id'))
+    tagged = set(TodoActivity.objects.filter(todo_id__in=[link.todo_id for link in links],
+                                             activity__startswith='Tagged ').values_list('todo_id', flat=True))
+    return [(link.todo, link.patient_id) for link in links
+            if link.todo_id not in tagged and not link.todo.taggedtodoorder_set.exists()]
+
+
+def tag_coming_due(today, apply=False):
+    """Tag each chart's physicians on the planned todos coming due. -> count."""
+    from todo_app.operations import add_todo_activity
+
+    from .models import PatientController, TaggedToDoOrder
+
+    count = 0
+    for todo, patient_id in coming_due_untagged(today):
+        people = [row.physician for row in PatientController.objects
+                  .filter(patient_id=patient_id, physician__is_active=True)
+                  .select_related('physician').order_by('physician_id')]
+        if not people:
+            continue
+        count += 1
+        if not apply:
+            continue
+        with transaction.atomic():
+            for person in {p.id: p for p in people}.values():
+                TaggedToDoOrder.objects.create(todo=todo, user=person)
+                add_todo_activity(todo, None, 'Tagged %s' % (person.get_full_name() or person.username))
+    return count
+
+
 def run(*, today=None, launched=None, apply=False, limit=DEFAULT_MAX, patient_ids=None):
     """One night's work. -> a summary dict (ids and counts only)."""
     today = today or timezone.localdate()
@@ -425,6 +583,7 @@ def run(*, today=None, launched=None, apply=False, limit=DEFAULT_MAX, patient_id
                 raced += 1
             else:
                 made.append((candidate, todo))
+    planned = tag_coming_due(today, apply=apply) if patient_ids is None else 0
     by_screening = defaultdict(int)
     for candidate in chosen:
         by_screening[candidate.screening] += 1
@@ -435,6 +594,7 @@ def run(*, today=None, launched=None, apply=False, limit=DEFAULT_MAX, patient_id
         'launched_on': launched.isoformat() if launched else None,
         'patients': found.patients,
         'made' if apply else 'would_make': len(made) if apply else len(chosen),
+        'planned_tagged' if apply else 'planned_would_tag': planned,
         'waiting_for_cap': len(waiting),
         'already_made_by_another_run': raced,
         'untagged': sum(1 for c in chosen if not c.physician_ids),

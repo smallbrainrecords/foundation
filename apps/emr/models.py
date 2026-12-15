@@ -2566,6 +2566,11 @@ class ScreeningPlan(models.Model):
     risk_set_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
     risk_set_at = models.DateTimeField(null=True, blank=True)
     risk_factors = models.TextField(blank=True, default='')
+    # High risk's schedule (2026-12-15, emr.screening_risk): the reason's key,
+    # and a start age / interval only where a person set one by hand.
+    risk_reason = models.CharField(max_length=20, blank=True, default='')
+    risk_start_age = models.PositiveSmallIntegerField(null=True, blank=True)
+    risk_interval_years = models.PositiveSmallIntegerField(null=True, blank=True)
     next_due = models.DateField(null=True, blank=True)
     next_due_set_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
     next_due_set_at = models.DateTimeField(null=True, blank=True)
@@ -2582,6 +2587,32 @@ class ScreeningPlan(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['patient', 'screening'], name='emr_screeningplan_one')]
+
+
+class ScreeningRiskChange(models.Model):
+    """Every change of a screening's risk, and every yearly review of it
+    (2026-12-15). Never edited or deleted by the app.
+
+    `kind` is 'set' (high risk set or its schedule changed), 'lowered' (back
+    to average, with the reason the owner requires in `note`) or 'reviewed'
+    (a physician or mid-level looked at it and left it as it is). The risk
+    fields are the plan's after the change. One row per screening, so each
+    organ carries its own time.
+    """
+    patient = models.ForeignKey(User, related_name='screening_risk_changes', on_delete=models.CASCADE)
+    screening = models.CharField(max_length=20)
+    kind = models.CharField(max_length=10)
+    risk = models.CharField(max_length=10)
+    risk_reason = models.CharField(max_length=20, blank=True, default='')
+    risk_factors = models.TextField(blank=True, default='')
+    start_age = models.PositiveSmallIntegerField(null=True, blank=True)
+    interval_years = models.PositiveSmallIntegerField(null=True, blank=True)
+    note = models.CharField(max_length=255, blank=True, default='')
+    changed_by = models.ForeignKey(User, null=True, blank=True, related_name='+', on_delete=models.SET_NULL)
+    changed_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        indexes = [models.Index(fields=['patient', 'screening', 'changed_at'], name='emr_screenrisk_pat')]
 
 
 class ScreeningEvent(models.Model):
@@ -2672,8 +2703,12 @@ class SmokingHistory(models.Model):
 
 
 class ScreeningTodo(models.Model):
-    """A screening todo the nightly job made (2026-12-02; SBR1
-    PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B, "Todos").
+    """A todo that stands for one screening: made by the nightly job
+    (2026-12-02; SBR1 PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B,
+    "Todos"), or by a person pressing Add Todo on the screening's row
+    (2026-12-15). `due_on` is the date the screening gave it: while the
+    todo's own date still equals it, the todo follows the screening
+    (`screening_todos.follow`); once a person dates it, it is theirs.
 
     One row per screening per due cycle, made in the same transaction as the
     todo, so the job never makes a second todo for one cycle, whatever

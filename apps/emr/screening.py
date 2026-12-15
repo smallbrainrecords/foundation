@@ -11,6 +11,10 @@ stands. The models (`emr.models.ScreeningPlan`, `ScreeningEvent`) fit its
 arguments as they are; so does any object with the same attributes, which is
 how the tests and the import's dry run call it.
 
+**Rules version 4** (2026-12-15, owner decisions) gives high risk a schedule
+of its own: a start age and a repeat interval, from the owner's table by
+reason or set by hand (`emr.screening_risk`).
+
 **Rules version 3** (2026-12-07, owner decisions) adds prostate cancer
 screening (`PROSTATE`): a decision each man makes with his physician, not a
 test that falls due on its own. Men 55 to 69 are offered the conversation; a
@@ -71,6 +75,9 @@ Load-bearing rules:
     screened group whatever the age, sex or smoking rules say. The date holds
     until a test performed after the day it was set (a test of that same day
     is the one the physician was answering).
+  * A high-risk interval replaces the screening's longest one (a colonoscopy's
+    ten years, a one-time DEXA) and never stretches a shorter test: a FIT
+    still covers one year on an "every 5 years" schedule.
   * "Ordered" and "declined" count only when they are no older than the last
     test: a test performed after them answers them.
   * Tests dated after today are ignored (they cannot have been done).
@@ -80,7 +87,9 @@ from dataclasses import dataclass
 
 from django.conf import settings
 
-RULE_VERSION = 3
+from . import screening_risk
+
+RULE_VERSION = 4
 
 COMING_DUE_DAYS = 30
 DECLINED_YEARS = 1          # due again 12 months after declining (decision 8)
@@ -384,6 +393,7 @@ class Status:
     covering: object = None      # the test the due date comes from
     interval: object = None      # years (or ONCE) the covering test carries
     start: datetime.date | None = None
+    schedule: object = None      # screening_risk.Schedule while at high risk
 
 
 def interval_for(screening, test_type, birth_date=None, performed_on=None):
@@ -397,12 +407,24 @@ def interval_for(screening, test_type, birth_date=None, performed_on=None):
     return rule.intervals.get(test_type or '', rule.shortest())
 
 
-def _covered_until(rule, event, birth_date):
+def _high_risk_years(rule, test_type, years, risk_years):
+    """The interval a test carries on a high-risk schedule."""
+    if risk_years is None:
+        return years
+    own = rule.intervals.get(test_type or '')
+    longest = [y for y in rule.intervals.values() if y != ONCE]
+    if own == ONCE or (own is not None and longest and own == max(longest)):
+        return risk_years
+    return risk_years if years == ONCE else min(years, risk_years)
+
+
+def _covered_until(rule, event, birth_date, risk_years=None):
     years = interval_for(rule.key, event.test_type, birth_date, event.performed_on)
     if rule.normal_years and event.result == NORMAL:
         years = rule.normal_years
     elif rule.abnormal_years and event.result == ABNORMAL:
         years = rule.abnormal_years
+    years = _high_risk_years(rule, event.test_type, years, risk_years)
     return (None if years == ONCE else add_years(event.performed_on, years)), years
 
 
@@ -500,7 +522,8 @@ def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=No
                       reason='Not appropriate%s.' % (': %s' % why.rstrip('.') if why else ''))
 
     physician_due = _physician_due(plan, tests)
-    high_risk = plan is not None and getattr(plan, 'risk', 'normal') == 'high'
+    schedule = screening_risk.schedule(screening, plan)
+    high_risk = schedule is not None
     age = age_on(birth_date, today)
     start = None
     if physician_due is None and not high_risk:
@@ -514,7 +537,8 @@ def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=No
     for test in tests:
         if test.result == ABNORMAL and not rule.abnormal_years:
             continue
-        until, test_years = _covered_until(rule, test, birth_date)
+        until, test_years = _covered_until(
+            rule, test, birth_date, schedule.years if high_risk else None)
         if until is None:
             covering, covered, years, forever = test, None, test_years, True
         elif not forever and (covered is None or until >= covered):
@@ -532,9 +556,12 @@ def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=No
         due, basis = covered, 'routine'
     elif high_risk:
         due, basis = _local_date(getattr(plan, 'risk_set_at', None)) or today, 'high_risk'
-        if rule.high_risk_min_age is not None and birth_date is not None:
+        start_age = schedule.start_age
+        if start_age is None and schedule.reason is None:
+            start_age = rule.high_risk_min_age
+        if start_age is not None and birth_date is not None:
             # High risk starts at an age of its own (prostate at 40).
-            start = add_years(birth_date, rule.high_risk_min_age)
+            start = add_years(birth_date, start_age)
             due = max(due, start)
     else:
         due, basis = start, 'start'
@@ -552,7 +579,7 @@ def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=No
             decline_open = False
 
     result = Status(screening, '', True, due_on=due, basis=basis, last=last, covering=covering,
-                    interval=years, start=start)
+                    interval=years, start=start, schedule=schedule)
     if order_open:
         lapse = plan.ordered_on + datetime.timedelta(days=ORDERED_DAYS)
         result.status = ORDERED
@@ -585,7 +612,7 @@ def status(screening, today, *, birth_date=None, sex=None, smoking=None, plan=No
         result.status = NOT_YET_DUE
         result.due_on = max(start, due) if due else start
         result.start = start
-        result.reason = ('High risk: starts at %d (%s).' % (rule.high_risk_min_age, fmt(start))
+        result.reason = ('High risk: starts at %d (%s).' % (age_on(birth_date, start), fmt(start))
                          if basis == 'high_risk' else 'Starts at %d (%s).' % (rule.min_age, fmt(start)))
         return result
 
@@ -608,7 +635,8 @@ def _due_reason(result, rule, plan, due, basis, covering, years, today):
             UP_TO_DATE: 'Next due %s' % fmt(due),
             NOT_YET_DUE: 'Next due %s' % fmt(due)}[result.status]
     if basis == 'routine':
-        why = 'last %s, %s' % (_test_words(covering), _every(years))
+        why = 'last %s, %s%s' % (_test_words(covering), _every(years),
+                                 ' (high risk)' if result.schedule is not None and result.schedule.years else '')
     elif basis == 'physician':
         why = 'the date a physician set'
     elif basis == 'declined':

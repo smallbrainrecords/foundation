@@ -5,7 +5,11 @@ PLAN_YEARLY_PHYSICAL_SCREENING_2026-11.md, part B).
     POST   patient/<pid>/screening/<s>/event               record a result, or "done elsewhere"
     POST   patient/<pid>/screening/<s>/declined            {declined: true|false, declined_on?}
     POST   patient/<pid>/screening/<s>/not-appropriate     {not_appropriate: true|false, reason?}   *
-    POST   patient/<pid>/screening/<s>/plan                {next_due?, risk?, risk_factors?}         *
+    POST   patient/<pid>/screening/<s>/plan                {next_due?, risk?, risk_factors?, risk_reason?,
+                                                            risk_start_age?, risk_interval_years?,
+                                                            lower_reason?}                           *
+    POST   patient/<pid>/screening-risk-review             {screenings: [key, ...]}                  *
+    POST   patient/<pid>/screening/<s>/todo                the next todo, dated the screening's due date
     POST   patient/<pid>/screening/<s>/note                {text, client_uuid?}
     POST   patient/<pid>/screening/<s>/ordered             {ordered: true|false, ordered_on?}
     POST   patient/<pid>/screening-event/<id>/document     {document_id, performed_on?, result?, result_detail?}
@@ -47,6 +51,17 @@ Rules, each load-bearing:
     problems (`diabetes_problem_ids`, the one its todo goes on first), so the
     app can show the same row on the diabetes problem's page. Switched off,
     its routes answer 404 `unknown_screening`, as for any key not in use.
+  * **Risk** (2026-12-15, `emr.screening_risk`): the plan route takes the
+    reason and any hand-set start age or interval; every change and every
+    yearly review is a `ScreeningRiskChange` row of its own per screening.
+    Lowering high risk needs `lower_reason`. A body without `risk_reason` at
+    all is an app from before this: it may still set and lower risk as it
+    did, and the history says no reason was asked.
+  * **A plan for every screening** (2026-12-15): `plan_state` says whether
+    the next action is arranged (`screening_todos.plan_state`). Changing the
+    risk or the next due date moves the screening's own open todo with it;
+    recording a test does not (the todo it answers is about to be checked
+    off).
   * Each screening carries a **records** section (2026-12-03,
     `emr.records_requests`): whether the test that counts needs a report,
     a chart document that may be it, where to ask, and the requests sent.
@@ -68,10 +83,12 @@ from django.views.decorators.csrf import csrf_exempt
 
 from emr import records_requests
 from emr import screening as rules
-from emr import screening_check_in, screening_diabetes, screening_todos
+from emr import screening_check_in, screening_diabetes, screening_risk, screening_todos
 from emr import smoking as smoking_record
-from emr.models import (Document, FaxRecipient, ScreeningEvent, ScreeningNote, ScreeningPlan,
-                        ScreeningRecordsRequest, UserProfile)
+from emr.models import (Document, FaxRecipient, Problem, ScreeningEvent, ScreeningNote, ScreeningPlan,
+                        ScreeningRecordsRequest, ScreeningRiskChange, UserProfile)
+from emr.problem_authentication import apply_problem_authentication
+from problems_app.operations import add_problem_activity
 
 from . import views as api
 from .views import requires_patient_access, touches_patient_stamp
@@ -259,6 +276,11 @@ def plan_json(plan):
         'risk_set_by_name': _name(plan.risk_set_by),
         'risk_set_at': _iso(plan.risk_set_at),
         'risk_factors': plan.risk_factors,
+        'risk_reason': plan.risk_reason,
+        # What a person set by hand; null means "from the table". The numbers
+        # in force are the screening's `risk` section.
+        'risk_start_age': plan.risk_start_age,
+        'risk_interval_years': plan.risk_interval_years,
         'next_due': _iso(plan.next_due),
         'next_due_set_by_name': _name(plan.next_due_set_by),
         'next_due_set_at': _iso(plan.next_due_set_at),
@@ -272,6 +294,37 @@ def plan_json(plan):
         'ordered_by_name': _name(plan.ordered_by),
         'rule_version': plan.rule_version,
         'updated_at': _iso(plan.updated_at),
+    }
+
+
+def risk_change_json(row):
+    why = screening_risk.reason(row.screening, row.risk_reason)
+    return {'id': row.id, 'kind': row.kind, 'risk': row.risk, 'reason': row.risk_reason,
+            'reason_label': why.label if why else '', 'risk_factors': row.risk_factors,
+            'start_age': row.start_age, 'interval_years': row.interval_years, 'note': row.note,
+            'by_name': _name(row.changed_by), 'at': _iso(row.changed_at)}
+
+
+def risk_json(key, plan, changes):
+    """The screening's risk as it stands, or None where there is none to set
+    (lung: smoking history decides it)."""
+    if not screening_risk.has_control(key):
+        return None
+    schedule = screening_risk.schedule(key, plan)
+    why = schedule.reason if schedule else None
+    start = schedule.start_age if schedule else None
+    if schedule and start is None and why is None:
+        start = rules.RULES[key].high_risk_min_age
+    return {
+        'level': screening_risk.HIGH if schedule else screening_risk.AVERAGE,
+        'reason': why.key if why else '',
+        'reason_label': why.label if why else '',
+        'detail': plan.risk_factors if schedule else '',
+        'start_age': start,
+        'start_by_hand': bool(schedule and schedule.start_by_hand),
+        'interval_years': schedule.years if schedule else None,
+        'interval_by_hand': bool(schedule and schedule.years_by_hand),
+        'changes': [risk_change_json(row) for row in changes[:5]],
     }
 
 
@@ -297,12 +350,19 @@ def rule_json(rule):
         'result_words': dict(rule.result_words or {}),
         'normal_years': rule.normal_years,
         'abnormal_years': rule.abnormal_years,
+        'risk_reasons': [{'key': r.key, 'label': r.label, 'start_age': r.start_age, 'years': r.years,
+                          'ask_years': r.ask_years, 'hint': r.hint}
+                         for r in screening_risk.REASONS.get(rule.key, ())],
     }
 
 
-def _screening_json(key, verdict, plan, events, notes, patient_id, today, orders=(), records=None):
+def _screening_json(key, verdict, plan, events, notes, patient_id, today, orders=(), records=None,
+                     risk_changes=()):
     rule = rules.RULES[key]
     due = verdict.due_on
+    asked = bool(records) and any(r.get('status') in (ScreeningRecordsRequest.SENDING, ScreeningRecordsRequest.SENT)
+                                  for r in records.get('requests', ()))
+    differs = screening_todos.differing_order(verdict, orders, today)
     return {
         'screening': key,
         'title': rule.title,
@@ -316,6 +376,10 @@ def _screening_json(key, verdict, plan, events, notes, patient_id, today, orders
         'last_event_id': verdict.last.id if verdict.last is not None else None,
         'covering_event_id': verdict.covering.id if verdict.covering is not None else None,
         'plan': plan_json(plan),
+        'plan_state': screening_todos.plan_state(verdict, orders, asked),
+        # An open todo a person dated well away from the due date, or null.
+        'differing_todo_id': differs.todo_id if differs else None,
+        'risk': risk_json(key, plan, list(risk_changes)),
         'events': [event_json(e, patient_id) for e in events],
         'notes': [note_json(n) for n in notes],
         'open_todos': [order.as_json() for order in orders],
@@ -342,6 +406,10 @@ def patient_screenings(patient_id, only=None, today=None):
     for note in (ScreeningNote.objects.filter(patient_id=patient_id, screening__in=keys)
                  .select_related('author').order_by('-created_at', '-id')):
         notes[note.screening].append(note)
+    changes = {k: [] for k in keys}
+    for row in (ScreeningRiskChange.objects.filter(patient_id=patient_id, screening__in=keys)
+                .select_related('changed_by').order_by('-changed_at', '-id')):
+        changes[row.screening].append(row)
     orders = screening_todos.open_orders([patient_id], today).get(int(patient_id), {})
     with_records = records_requests.enabled()
     asked = {k: [] for k in keys}
@@ -360,7 +428,7 @@ def patient_screenings(patient_id, only=None, today=None):
         records = (records_requests.records_json(patient_id, key, verdict.covering, asked[key])
                    if with_records else None)
         rows.append(_screening_json(key, verdict, plans.get(key), events[key], notes[key], patient_id, today,
-                                    orders=orders.get(key, ()), records=records))
+                                    orders=orders.get(key, ()), records=records, risk_changes=changes[key]))
     facts = {
         'age': rules.age_on(birth_date, today),
         'sex': sex,
@@ -373,6 +441,36 @@ def patient_screenings(patient_id, only=None, today=None):
         'diabetes_problem_ids': [p.problem_id for p in diabetes],
     }
     return rows, facts
+
+
+def _verdict(patient_id, key):
+    """-> (status, plan, the diabetes problems) of one screening, now."""
+    birth_date, sex = _patient_facts(patient_id)
+    diabetes = (screening_diabetes.diabetes_problems([patient_id]).get(int(patient_id), [])
+                if key == rules.DIABETIC_EYE else [])
+    plan = ScreeningPlan.objects.filter(patient_id=patient_id, screening=key).first()
+    return rules.status(
+        key, _today(), birth_date=birth_date, sex=sex, smoking=screening_check_in.smoking_history(patient_id),
+        plan=plan, events=list(ScreeningEvent.objects.filter(patient_id=patient_id, screening=key)),
+        diabetes=screening_diabetes.since(diabetes)), plan, diabetes
+
+
+def _risk_row(patient_id, key, plan, kind, user, now, note=''):
+    schedule = screening_risk.schedule(key, plan)
+    return ScreeningRiskChange(
+        patient_id=patient_id, screening=key, kind=kind, risk=plan.risk if plan else screening_risk.AVERAGE,
+        risk_reason=plan.risk_reason if plan else '', risk_factors=plan.risk_factors if schedule else '',
+        start_age=schedule.start_age if schedule else None, interval_years=schedule.years if schedule else None,
+        note=note, changed_by=user, changed_at=now)
+
+
+def _whole(value, field, low, high):
+    """A whole number in range, or None for an empty one (back to the table)."""
+    if value in (None, ''):
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise _Refusal('bad_value', field=field)
+    return value
 
 
 def _one(patient_id, key, **extra):
@@ -574,16 +672,19 @@ def mobile_screening_not_appropriate(request, patient_id, screening):
 @touches_patient_stamp
 def mobile_screening_plan(request, patient_id, screening):
     """POST any of {next_due: date or null, risk: 'normal'|'high',
-    risk_factors: text} -> the physician's decisions. A next due date holds
-    until a test performed after today; null takes it back.
-    Physicians and mid-levels only."""
+    risk_factors: text, risk_reason: key, risk_start_age / risk_interval_years:
+    whole number or null, lower_reason: text} -> the physician's decisions. A
+    next due date holds until a test performed after today; null takes it
+    back. Lowering high risk needs a reason. The screening's own open todo
+    moves with the new due date. Physicians and mid-levels only."""
     refusal = _gate(request, ('POST',), deciders=True)
     if refusal:
         return refusal
     try:
         key = _screening(screening)
         body = _body(request)
-        if not any(k in body for k in ('next_due', 'risk', 'risk_factors')):
+        if not any(k in body for k in ('next_due', 'risk', 'risk_factors', 'risk_reason', 'risk_start_age',
+                                       'risk_interval_years')):
             raise _Refusal('nothing_to_change')
         changes = {}
         if 'next_due' in body:
@@ -599,26 +700,139 @@ def mobile_screening_plan(request, patient_id, screening):
             if not isinstance(text, str) or len(text) > MAX_RISK_FACTORS:
                 raise _Refusal('bad_text', field='risk_factors')
             changes['risk_factors'] = text.strip()
+        if 'risk_reason' in body:
+            why = body['risk_reason'] or ''
+            if not isinstance(why, str) or (why and screening_risk.reason(key, why) is None):
+                raise _Refusal('bad_value', field='risk_reason')
+            changes['risk_reason'] = why
+        if 'risk_start_age' in body:
+            changes['risk_start_age'] = _whole(body['risk_start_age'], 'risk_start_age',
+                                               screening_risk.MIN_START_AGE, screening_risk.MAX_START_AGE)
+        if 'risk_interval_years' in body:
+            changes['risk_interval_years'] = _whole(body['risk_interval_years'], 'risk_interval_years',
+                                                    screening_risk.MIN_YEARS, screening_risk.MAX_YEARS)
+        lower_reason = body.get('lower_reason') or ''
+        if not isinstance(lower_reason, str) or len(lower_reason) > 255:
+            raise _Refusal('bad_text', field='lower_reason')
+        if changes.get('risk') == 'high' and 'risk_reason' in body:
+            why = screening_risk.reason(key, changes['risk_reason'])
+            if why is None:
+                raise _Refusal('risk_reason_required', field='risk_reason')
+            if why.key == screening_risk.OTHER and not changes.get('risk_factors'):
+                raise _Refusal('risk_detail_required', field='risk_factors')
+            if why.ask_years and not changes.get('risk_interval_years') and not changes.get('next_due'):
+                raise _Refusal('interval_required', field='risk_interval_years')
     except _Refusal as refused:
         return refused.response
 
     now = timezone.now()
     with transaction.atomic():
         plan = _plan_for_update(patient_id, key)
+        was_high = plan.risk == screening_risk.HIGH
+        lowering = was_high and changes.get('risk') == screening_risk.AVERAGE
+        if lowering and 'risk_reason' in body and not lower_reason.strip():
+            return _refuse('lower_reason_required', 400, field='lower_reason')
+        before = (plan.risk, plan.risk_reason, plan.risk_factors, plan.risk_start_age, plan.risk_interval_years)
         if 'next_due' in changes:
             plan.next_due = changes['next_due']
             plan.next_due_set_by = request.user if changes['next_due'] else None
             plan.next_due_set_at = now if changes['next_due'] else None
         if 'risk' in changes:
+            # Editing the schedule of a patient already at high risk keeps the
+            # day it was set: that day is their due date while no test is on
+            # record, and an edit must not make an overdue screening due today.
+            if changes['risk'] != plan.risk or plan.risk_set_at is None:
+                plan.risk_set_at = now
             plan.risk = changes['risk']
             plan.risk_set_by = request.user
-            plan.risk_set_at = now
-        if 'risk_factors' in changes:
-            plan.risk_factors = changes['risk_factors']
+        for field in ('risk_factors', 'risk_reason', 'risk_start_age', 'risk_interval_years'):
+            if field in changes:
+                setattr(plan, field, changes[field])
+        if plan.risk != screening_risk.HIGH:
+            plan.risk_reason, plan.risk_start_age, plan.risk_interval_years = '', None, None
         plan.rule_version = rules.RULE_VERSION
         plan.save()
-    _log('screening_plan_changed', request, patient_id=int(patient_id), screening=key, fields=sorted(changes))
-    return _one(patient_id, key, changed=True)
+        after = (plan.risk, plan.risk_reason, plan.risk_factors, plan.risk_start_age, plan.risk_interval_years)
+        if screening_risk.has_control(key) and after != before and (was_high or plan.risk == screening_risk.HIGH):
+            note = lower_reason.strip() or 'No reason asked (older app).' if lowering else ''
+            _risk_row(patient_id, key, plan, 'lowered' if lowering else 'set', request.user, now, note).save()
+        verdict, _, _ = _verdict(patient_id, key)
+        moved = screening_todos.follow(patient_id, key, verdict.due_on, plan, request.user, _today(),
+                                       why=verdict.reason.rstrip('.'))
+    _log('screening_plan_changed', request, patient_id=int(patient_id), screening=key, fields=sorted(changes),
+         todos_moved=len(moved))
+    return _one(patient_id, key, changed=True, moved_todo_ids=moved)
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_screening_risk_review(request, patient_id):
+    """POST {screenings: [key, ...]} -> the caller looked at these risks and
+    left them as they are: one dated row per screening. Answers with the whole
+    list. Physicians and mid-levels only."""
+    refusal = _gate(request, ('POST',), deciders=True)
+    if refusal:
+        return refusal
+    try:
+        keys = _body(request).get('screenings')
+        if not isinstance(keys, list) or not keys or len(keys) > len(rules.RULES):
+            raise _Refusal('screenings_required')
+        for key in keys:
+            if not isinstance(key, str) or not screening_risk.has_control(_screening(key)):
+                raise _Refusal('unknown_screening', 404)
+    except _Refusal as refused:
+        return refused.response
+    keys, now = list(dict.fromkeys(keys)), timezone.now()
+    with transaction.atomic():
+        plans = {p.screening: p for p in ScreeningPlan.objects.filter(patient_id=patient_id, screening__in=keys)}
+        ScreeningRiskChange.objects.bulk_create(
+            [_risk_row(patient_id, key, plans.get(key), 'reviewed', request.user, now) for key in keys])
+    _log('screening_risk_reviewed', request, patient_id=int(patient_id), screenings=keys)
+    rows, facts = patient_screenings(patient_id)
+    return JsonResponse({'success': True, 'patient': facts, 'screenings': rows})
+
+
+@csrf_exempt
+@login_required
+@requires_patient_access
+@touches_patient_stamp
+def mobile_screening_todo(request, patient_id, screening):
+    """POST -> the screening's next todo, dated its due date (today when that
+    has passed), on Fit and well (the eye exam: the diabetes problem), tagged
+    to no one until the nightly job tags it 30 days ahead. One open todo per
+    screening: a second press answers `already` with the one there is. Any
+    staff role."""
+    refusal = _gate(request, ('POST',))
+    if refusal:
+        return refusal
+    try:
+        key = _screening(screening)
+    except _Refusal as refused:
+        return refused.response
+    today = _today()
+    with transaction.atomic():
+        _plan_for_update(patient_id, key)       # one press at a time
+        verdict, plan, diabetes = _verdict(patient_id, key)
+        held = [o for o in screening_todos.open_orders([patient_id], today)[int(patient_id)][key] if o.blocks]
+        if held:
+            return _one(patient_id, key, already=True, todo_id=held[0].todo_id)
+        if verdict.due_on is None or verdict.applies is False:
+            return _refuse('no_due_date', 409)
+        if key == rules.DIABETIC_EYE:
+            problem_id = diabetes[0].problem_id if diabetes else None
+        else:
+            problem_id = (Problem.objects.filter(patient_id=patient_id, concept_id=screening_todos.FIT_AND_WELL)
+                          .order_by('-is_active', 'id').values_list('id', flat=True).first())
+        if problem_id is None:
+            return _refuse('no_fit_and_well', 409)
+        todo = screening_todos.add_planned(patient_id, key, max(verdict.due_on, today), plan, problem_id,
+                                           request.user)
+        add_problem_activity(todo.problem, request.user, 'Added todo: %s' % todo.todo)
+        apply_problem_authentication(request, todo.problem, non_physician_clears=True)
+    _log('screening_todo_planned', request, patient_id=int(patient_id), screening=key, todo_id=todo.id)
+    return _one(patient_id, key, already=False, todo_id=todo.id)
 
 
 @csrf_exempt

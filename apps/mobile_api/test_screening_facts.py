@@ -69,7 +69,7 @@ class ProstateRuleTests(SimpleTestCase):
         self.assertEqual((rule.sex, rule.min_age, rule.max_age, rule.intervals), ('male', 55, 69, {'psa': 2}))
         self.assertEqual((rule.high_risk_min_age, rule.shared_decision, rule.automatic_todo), (40, True, False))
         self.assertEqual(rule.code, 'Z12.5')
-        self.assertEqual(rules.RULE_VERSION, 3)
+        self.assertEqual(rules.RULE_VERSION, 4)
         # Every other screening still gets its todo.
         self.assertTrue(all(r.automatic_todo for k, r in rules.RULES.items() if k != rules.PROSTATE))
 

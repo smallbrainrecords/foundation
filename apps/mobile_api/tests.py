@@ -15784,7 +15784,7 @@ class MobileScreeningRouteTests(TestCase):
 
     def test_the_list_has_the_six_screenings_worked_out_today(self):
         response = self.send(self.secretary, 'GET', self.url('screenings')).json()
-        self.assertEqual(response['rule_version'], 3)
+        self.assertEqual(response['rule_version'], 4)
         self.assertEqual([r['screening'] for r in response['screenings']],
                          ['colon', 'breast', 'cervix', 'lung', 'bone_density', 'aaa'])
         rows = {r['screening']: r for r in response['screenings']}
