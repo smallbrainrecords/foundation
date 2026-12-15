@@ -2568,7 +2568,9 @@ class ScreeningPlan(models.Model):
     risk_factors = models.TextField(blank=True, default='')
     # High risk's schedule (2026-12-15, emr.screening_risk): the reason's key,
     # and a start age / interval only where a person set one by hand.
-    risk_reason = models.CharField(max_length=20, blank=True, default='')
+    # `db_default`: an older revision (a rollback, or the minutes of a deploy)
+    # inserts rows without this column.
+    risk_reason = models.CharField(max_length=20, blank=True, default='', db_default='')
     risk_start_age = models.PositiveSmallIntegerField(null=True, blank=True)
     risk_interval_years = models.PositiveSmallIntegerField(null=True, blank=True)
     next_due = models.DateField(null=True, blank=True)
