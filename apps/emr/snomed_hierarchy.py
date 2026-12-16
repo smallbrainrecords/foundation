@@ -1,6 +1,6 @@
 """Which broader diagnosis a specific one falls under (2026-12-15).
 
-The app offers the whole SNOMED CT problem set from build 104 on, so a
+The app offers the whole SNOMED CT problem set from 2026-12-15 on, so a
 physician can pick "Diabetes mellitus type 2 with polyneuropathy" where they
 used to pick "Diabetes mellitus type 2". Two features learn per exact
 diagnosis: suggested todos (`emr.todo_suggestions`) and usual vitals

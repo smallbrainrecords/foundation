@@ -1,6 +1,6 @@
 """A specific diagnosis borrows the broader one's habits (2026-12-15).
 
-The app offers the whole SNOMED problem set from build 104 on. Suggested todos
+The app offers the whole SNOMED problem set from 2026-12-15 on. Suggested todos
 and usual vitals learn per exact diagnosis, so a diagnosis with no history of
 its own borrows the nearest broader diagnosis's (`emr.snomed_hierarchy`).
 """
