@@ -1284,13 +1284,19 @@ class ObservationValueAudit(models.Model):
 
 
 class CommonProblem(models.Model):
-    """
-    TODO: Should we managed two kind of problem OR one kind of problem having property to define it type
+    """A diagnosis offered for quick adding, as acute or chronic.
+
+    The retired web app kept one list per physician. From 2026-12-15 the app
+    reads and edits the same rows (`apps/mobile_api/common_problems.py`), so
+    every Mac shows the same list. `icd10_code` is the code a physician chose
+    for it in Settings; empty means the concept's usual code
+    (`emr.icd_codes.assignable_icd10_for`).
     """
     problem_name = models.CharField(max_length=200)
     concept_id = models.CharField(max_length=20, unique=True, null=True, blank=True)
     problem_type = models.CharField(max_length=10, choices=COMMON_PROBLEM_TYPE_CHOICES, default='acute')
     author = models.ForeignKey(User, null=True, blank=True, related_name="common_problem_author", on_delete=models.SET_NULL)
+    icd10_code = models.CharField(max_length=15, blank=True, default='')
 
 
 class ColonCancerScreening(models.Model):

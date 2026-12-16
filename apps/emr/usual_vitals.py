@@ -35,6 +35,13 @@ Owner decisions, 2026-10-01 — change these deliberately, not by drift:
 * **No attestation.** Nothing here touches `Problem.authenticated`: nobody
   vouched for anything. A pin a physician makes by hand still authenticates,
   through `mobile_observation_pin`.
+* **A diagnosis with no usual vitals of its own borrows the broader one's**
+  (2026-12-15, when the app began offering the whole SNOMED problem set):
+  "Diabetes mellitus type 2 with polyneuropathy" gets what "Diabetes mellitus
+  type 2" gets, found through `emr.snomed_hierarchy.nearest_broader`. The share
+  that decides whether a missing record is created is measured on the
+  broader diagnosis's charts, whose habit it is. A diagnosis with any
+  qualifying vital of its own never borrows.
 
 Two legacy bugs are deliberately not reproduced. The job treated an EMPTY
 concept id as a concept, so the owner's pins on free-text problems taught it
@@ -46,6 +53,7 @@ whole run.
 
 Never removes a pin, and never changes one it did not create.
 """
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -71,16 +79,22 @@ def _clean(value):
     return (value or '').strip()
 
 
-def qualifying_codes_by_concept(concept_id=None):
+def qualifying_codes_by_concept(concept_id=None, concept_ids=None):
     """{concept_id: [loinc, ...]} for every pairing a physician has pinned on
     at least `QUALIFYING_CHART_COUNT` distinct charts. Pass `concept_id` to
-    ask about one concept. Empty concepts and codes never qualify."""
+    ask about one concept, or `concept_ids` to ask about several. Empty
+    concepts and codes never qualify."""
     pins = ObservationPinToProblem.objects.filter(author__profile__role='physician')
     if concept_id is not None:
         concept = _clean(concept_id)
         if not concept:
             return {}
         pins = pins.filter(problem__concept_id=concept)
+    if concept_ids is not None:
+        wanted = sorted({_clean(c) for c in concept_ids} - {''})
+        if not wanted:
+            return {}
+        pins = pins.filter(problem__concept_id__in=wanted)
     rows = (
         pins.exclude(problem__concept_id__isnull=True).exclude(problem__concept_id='')
         .exclude(observation__code__isnull=True).exclude(observation__code='')
@@ -99,6 +113,36 @@ def qualifying_codes_by_concept(concept_id=None):
 
 def qualifying_codes(concept_id):
     return qualifying_codes_by_concept(concept_id).get(_clean(concept_id), [])
+
+
+def source_concept(concept_id):
+    """The concept whose usual vitals a problem coded `concept_id` gets: its
+    own when any vital qualifies for it, else the nearest broader concept that
+    has some (`emr.snomed_hierarchy.nearest_broader`). None when neither has."""
+    concept = _clean(concept_id)
+    if not concept:
+        return None
+    if qualifying_codes(concept):
+        return concept
+    from emr.snomed_hierarchy import nearest_broader
+
+    def score(level):
+        return {c: len(codes) for c, codes in qualifying_codes_by_concept(concept_ids=level).items()}
+
+    return nearest_broader(concept, score)
+
+
+def _concept_label(concept_id):
+    """A broader diagnosis's name as a chart names it, without the SNOMED tag:
+    for the activity row that says where a borrowed vital came from."""
+    name = (
+        Problem.objects.filter(concept_id=concept_id)
+        .exclude(problem_name__isnull=True).exclude(problem_name='')
+        .order_by('id').values_list('problem_name', flat=True).first()
+    )
+    if not name:
+        return 'a broader diagnosis'
+    return re.sub(r'\s*\([^()]*\)\s*$', '', name).strip() or name
 
 
 @dataclass(frozen=True)
@@ -247,9 +291,11 @@ class Outcome:
     coded: list = field(default_factory=list)      # names of uncoded legacy records given the code
     opted_out: list = field(default_factory=list)  # codes someone had unpinned here
     untracked: list = field(default_factory=list)  # codes with no record, too uncommon to create
+    based_on: str = ''                              # the broader concept borrowed from, if any
 
 
-def apply_usual_vitals(problem, *, codes=None, dry_run=False, cache=None, also_opted_out=()):
+def apply_usual_vitals(problem, *, codes=None, dry_run=False, cache=None, also_opted_out=(),
+                       source=None):
     """Pin `problem`'s usual vitals that it doesn't already have.
 
     Idempotent: a vital the problem already has pinned — through any of the
@@ -259,6 +305,12 @@ def apply_usual_vitals(problem, *, codes=None, dry_run=False, cache=None, also_o
     `also_opted_out` adds opt-outs not yet stored, so a dry run can see the
     ones the backfill would record first.
 
+    With no `codes`, a problem whose concept has no qualifying vital of its
+    own gets the nearest broader concept's (`source_concept`). `source` names
+    the concept whose habit `codes` came from, when it isn't the problem's
+    own: the share deciding whether a missing record is created is measured
+    on that concept's charts.
+
     Writes one activity row on the problem naming what it pinned, which also
     signals the change to every Mac through the patient stamp.
     """
@@ -266,7 +318,16 @@ def apply_usual_vitals(problem, *, codes=None, dry_run=False, cache=None, also_o
     concept = _clean(problem.concept_id)
     if not concept or problem.patient_id is None:
         return outcome
-    wanted = qualifying_codes(concept) if codes is None else codes
+    if codes is None:
+        source = source_concept(concept)
+        if source is None:
+            return outcome
+        wanted = qualifying_codes(source)
+    else:
+        source = _clean(source) or concept
+        wanted = codes
+    if source != concept:
+        outcome.based_on = source
     wanted = [code for code in wanted if code and code not in NEVER_AUTOMATIC_CODES]
     if not wanted:
         return outcome
@@ -311,7 +372,7 @@ def apply_usual_vitals(problem, *, codes=None, dry_run=False, cache=None, also_o
                 name = cache.planned[planned_key]
             else:
                 template = None
-                if problem.is_active and tracked_share(concept, code, cache) >= CREATE_RECORD_MIN_SHARE:
+                if problem.is_active and tracked_share(source, code, cache) >= CREATE_RECORD_MIN_SHARE:
                     template = _template(code, cache)
                 if template is None:
                     outcome.untracked.append(code)
@@ -329,9 +390,10 @@ def apply_usual_vitals(problem, *, codes=None, dry_run=False, cache=None, also_o
 
         if outcome.pinned and not dry_run:
             from problems_app.operations import add_problem_activity
+            where = 'this problem' if source == concept else _concept_label(source)
             add_problem_activity(
                 problem, None,
-                f"Automatically pinned {', '.join(outcome.pinned)} (usually tracked with this problem)",
+                f"Automatically pinned {', '.join(outcome.pinned)} (usually tracked with {where})",
             )
     return outcome
 
@@ -362,6 +424,20 @@ def propagate_if_newly_qualified(pin):
     for other in Problem.objects.filter(concept_id=concept).exclude(id=problem.id).order_by('id').iterator():
         if apply_usual_vitals(other, codes=[code], cache=cache).pinned:
             gained += 1
+    # Narrower diagnoses that borrow this one's vitals (2026-12-15): only those
+    # with no qualifying vital of their own, and nothing nearer to borrow from.
+    from emr.snomed_hierarchy import descendants_within
+
+    narrower = descendants_within(concept)
+    if narrower:
+        borrows = {}
+        for other in Problem.objects.filter(concept_id__in=sorted(narrower)).order_by('id').iterator():
+            other_concept = _clean(other.concept_id)
+            if other_concept not in borrows:
+                borrows[other_concept] = source_concept(other_concept) == concept
+            if borrows[other_concept] and apply_usual_vitals(
+                    other, codes=[code], cache=cache, source=concept).pinned:
+                gained += 1
     return gained
 
 

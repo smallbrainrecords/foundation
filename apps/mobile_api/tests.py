@@ -3638,6 +3638,8 @@ class StampCoverageSweepTests(TestCase):
         'mobile_fax_recipient': 'practice fax directory, not chart data',
         'mobile_fax_sets': 'practice fax directory (named groups of its entries), not chart data',
         'mobile_fax_set': 'practice fax directory (named groups of its entries), not chart data',
+        'mobile_common_problems': 'practice common-problem list (quick adds), not chart data',
+        'mobile_common_problem': 'practice common-problem list (quick adds), not chart data',
         'mobile_fax_import': 'practice fax directory, not chart data',
         'mobile_fax_inbox_check': 'files received faxes into the team pool, patient-unbound until assign (which stamps)',
         'mobile_fax_review_restore': 'an Office (or set-aside) document returns to the team pool, patient-unbound',
@@ -7458,6 +7460,21 @@ class MobileTodoSuggestionsTests(_RBACTestBase):
             patient=self.patient, problem=self.problem, todo=title, accomplished=accomplished)
         ToDo.objects.filter(id=todo.id).update(created_on=created_on)
         return todo
+
+    def test_a_narrower_diagnosis_gets_the_broader_ones_titles(self):
+        """2026-12-15: a coded problem with no titles of its own borrows those
+        of the broader diagnosis it falls under; `problem_key` stays its own,
+        because the app files dismissals under it."""
+        from emr import snomed_hierarchy
+        snomed_hierarchy.use_links([('9990001', self.DM2)])
+        self.addCleanup(snomed_hierarchy.use_links, None)
+        Problem.objects.filter(id=self.problem.id).update(concept_id='9990001')
+        self._stat('A1C', 62, 200)
+        self.assertTrue(self._login(self.attending))
+        body = self.client.get(self.url).json()
+        self.assertEqual([s['title'] for s in body['suggestions']], ['A1C'])
+        self.assertEqual(body['problem_key'], 'c:9990001')
+        self.assertEqual(body['based_on'], 'c:' + self.DM2)
 
     def test_a_physician_gets_their_habits_most_often_ordered_first(self):
         self._stat('microalbumin', 20, 200)
@@ -15522,6 +15539,7 @@ class CommandStampSweepTests(TestCase):
         'audit_image_files': 'read-only report',
         'backfill_document_sizes': 'a file size the list serializer would fill by itself',
         'build_todo_suggestion_stats': 'the suggestion table, not a chart',
+        'setup_common_problems': 'the common-problem lists, not a chart',
         'check_offline_files': 'the missing-file list the offline copy leaves out, not a chart',
         'purge_deleted_documents': 'deleted PDFs past their undo time; a held document is on no chart',
         'check_ringcentral_fax': 'read-only report',

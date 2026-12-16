@@ -44,7 +44,7 @@ from emr.problem_authentication import (
     is_attesting_actor,
 )
 from emr.storable import delete_stored_files, document_files, storable_text
-from emr.todo_suggestions import patient_title_history, suggestions_for
+from emr.todo_suggestions import patient_title_history, suggestions_with_fallback
 from emr.usual_vitals import (
     apply_usual_vitals,
     clear_opt_out,
@@ -6493,6 +6493,11 @@ def mobile_todo_suggestions(request, patient_id, problem_id):
     1st of that month into the Add Todo sheet; for A1C it applies its own
     rule from the patient's last A1C instead. An older app ignores the key.
 
+    A coded problem with no titles of its own gets those of the nearest
+    broader diagnosis that has some (2026-12-15, `emr.snomed_hierarchy`):
+    `based_on` names that diagnosis's key, null when the problem's own titles
+    were used. `problem_key` is always the problem's own.
+
     Read-only: it stays in StampCoverageSweepTests.GET_ONLY.
     """
     if request.method != 'GET':
@@ -6509,7 +6514,7 @@ def mobile_todo_suggestions(request, patient_id, problem_id):
     if _role_of(request.user) != 'physician':
         return JsonResponse({'success': True, 'enabled': True, 'suggestions': []})
 
-    key, rows = suggestions_for(request.user.id, problem)
+    key, rows, based_on = suggestions_with_fallback(request.user.id, problem)
     history = patient_title_history(patient_id, [row.title_key for row in rows])
 
     def when(dt):
@@ -6533,6 +6538,7 @@ def mobile_todo_suggestions(request, patient_id, problem_id):
         'success': True,
         'enabled': True,
         'problem_key': key,
+        'based_on': based_on,
         'built_on': when(rows[0].built_on) if rows else None,
         'suggestions': suggestions,
     })

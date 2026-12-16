@@ -672,6 +672,44 @@ def suggestions_for(physician_id, problem, limit=RESPONSE_LIMIT):
     return key, rows[:limit]
 
 
+def suggestions_with_fallback(physician_id, problem, limit=RESPONSE_LIMIT):
+    """`(problem_key, rows, based_on)`. Like `suggestions_for`, but a coded
+    problem with no stored titles of its own borrows those of the nearest
+    broader diagnosis that has some for this physician
+    (`emr.snomed_hierarchy.nearest_broader`, 2026-12-15): "Diabetes mellitus
+    type 2 with polyneuropathy" gets what this physician orders on "Diabetes
+    mellitus type 2". `based_on` is that diagnosis's key, None when the
+    problem's own titles were used or nothing was found.
+
+    `problem_key` stays the problem's OWN key: the app files dismissals under
+    it, and a dismissal on one chart's specific diagnosis must not hide a
+    title on every chart with the broader one."""
+    key, rows = suggestions_for(physician_id, problem, limit)
+    concept = (problem.concept_id or '').strip()
+    if rows or not concept:
+        return key, rows, None
+    from emr.snomed_hierarchy import nearest_broader
+
+    found = {}
+
+    def score(level):
+        keys = ['c:' + c for c in level]
+        weights = {}
+        for row in TodoSuggestionStat.objects.filter(
+                physician_user_id=physician_id, problem_key__in=keys, n_opens__gt=0):
+            concept_of_row = row.problem_key[2:]
+            found.setdefault(concept_of_row, []).append(row)
+            weights[concept_of_row] = max(weights.get(concept_of_row, 0), row.n_opens)
+        return weights
+
+    broader = nearest_broader(concept, score)
+    if broader is None:
+        return key, [], None
+    rows = found[broader]
+    rows.sort(key=lambda row: (-row.n_orders / row.n_opens, -row.n_orders, row.title_key))
+    return key, rows[:limit], 'c:' + broader
+
+
 def patient_title_history(patient_id, title_keys):
     """For each wanted title this patient has ever had:
     `{title_key: (last_created_on, pending_since)}`. `pending_since` is when

@@ -8,6 +8,7 @@ from . import waiting_faxes
 from . import chart_fax
 from . import offline_copy
 from . import screening
+from . import common_problems
 from . import registration
 from . import document_undo
 
@@ -256,6 +257,10 @@ urlpatterns = [
     url(r'^offline/charts$', offline_copy.mobile_offline_charts),
     url(r'^offline/files$', offline_copy.mobile_offline_files),
     url(r'^offline/file-urls$', offline_copy.mobile_offline_file_urls),
+    # Common problems, kept for quick adding (2026-12-15): the same rows on
+    # every Mac. Practice data, not chart data.
+    url(r'^common-problems$', common_problems.mobile_common_problems),
+    url(r'^common-problem/(?P<common_problem_id>\d+)$', common_problems.mobile_common_problem),
     # Error reporting
     url(r'^errors/batch/$', views.mobile_batch_errors),
     # Terminology mapping
