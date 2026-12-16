@@ -69,6 +69,11 @@ from emr.models import (
 QUALIFYING_CHART_COUNT = 3
 CREATE_RECORD_MIN_SHARE = 0.5
 
+# A pin on a very broad diagnosis ("Disease" has about 21,000 narrower ones
+# within reach, "Pain" about 700) does not walk every narrower chart inside the
+# pin's own request; `apply_usual_vital_pins` reaches them instead.
+PROPAGATE_MAX_NARROWER = 2000
+
 NEVER_AUTOMATIC_CODES = frozenset({
     '6301-6',   # INR
     '55757-9',  # PHQ-2
@@ -429,6 +434,8 @@ def propagate_if_newly_qualified(pin):
     from emr.snomed_hierarchy import descendants_within
 
     narrower = descendants_within(concept)
+    if len(narrower) > PROPAGATE_MAX_NARROWER:
+        return gained
     if narrower:
         borrows = {}
         for other in Problem.objects.filter(concept_id__in=sorted(narrower)).order_by('id').iterator():

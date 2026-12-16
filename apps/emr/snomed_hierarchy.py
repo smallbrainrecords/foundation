@@ -32,19 +32,34 @@ _lock = threading.Lock()
 _links = None
 
 
+# A SNOMED id is at most 18 digits, under 2**63, so a link packs into one
+# integer as (first << 64) | second, and sorting the packed integers sorts the
+# links. One list of 285,000 integers (about 15 MB) is the whole cost of a load:
+# a list of pairs and a keyed sort took about 70 MB, which a worker may keep.
+_SHIFT = 64
+_MASK = (1 << _SHIFT) - 1
+
+
+def _split(packed):
+    return (array.array('q', (key >> _SHIFT for key in packed)),
+            array.array('q', (key & _MASK for key in packed)))
+
+
 def _read(path=PATH):
-    pairs = []
+    packed = []
     with gzip.open(path, 'rt', encoding='utf-8') as f:
         for line in f:
             if line.startswith('#') or line.startswith('child'):
                 continue
             child, _, parent = line.rstrip('\n').partition('\t')
             if child and parent:
-                pairs.append((int(child), int(parent)))
-    pairs.sort()
-    by_child = (array.array('q', (c for c, _ in pairs)), array.array('q', (p for _, p in pairs)))
-    pairs.sort(key=lambda pair: (pair[1], pair[0]))
-    by_parent = (array.array('q', (p for _, p in pairs)), array.array('q', (c for c, _ in pairs)))
+                packed.append((int(child) << _SHIFT) | int(parent))
+    packed.sort()
+    by_child = _split(packed)
+    for index, key in enumerate(packed):
+        packed[index] = ((key & _MASK) << _SHIFT) | (key >> _SHIFT)
+    packed.sort()
+    by_parent = _split(packed)
     return by_child, by_parent
 
 

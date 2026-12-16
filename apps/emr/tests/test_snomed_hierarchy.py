@@ -4,6 +4,8 @@ The app offers the whole SNOMED problem set from 2026-12-15 on. Suggested todos
 and usual vitals learn per exact diagnosis, so a diagnosis with no history of
 its own borrows the nearest broader diagnosis's (`emr.snomed_hierarchy`).
 """
+from unittest import mock
+
 from django.contrib.auth.models import User
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
@@ -212,6 +214,17 @@ class UsualVitalsFallbackTests(LinksMixin, UsualVitalsTestBase):
         pin = self.pin(self.record(third, A1C, 'A1C'), self.problem(third, DM2), self.physician)
         propagate_if_newly_qualified(pin)
         self.assertEqual(self.pinned_codes(narrow), {A1C})
+
+    def test_a_very_broad_diagnosis_leaves_narrower_charts_to_the_catch_up(self):
+        patient = self.patient()
+        self.record(patient, A1C, 'A1C')
+        narrow = self.problem(patient, DM2_NEURO)
+        self.seed_pairing(DM2, A1C, 'A1C', charts=2)
+        third = self.patient()
+        pin = self.pin(self.record(third, A1C, 'A1C'), self.problem(third, DM2), self.physician)
+        with mock.patch('emr.usual_vitals.PROPAGATE_MAX_NARROWER', 0):
+            propagate_if_newly_qualified(pin)
+        self.assertNotIn(A1C, self.pinned_codes(narrow))
 
     def test_propagation_skips_narrower_diagnoses_with_their_own_vitals(self):
         self.seed_pairing(DM2_NEURO, WEIGHT, 'Weight')
