@@ -3726,6 +3726,7 @@ class StampCoverageSweepTests(TestCase):
         'mobile_registration',
         'mobile_registration_changes',
         'mobile_registration_blank',
+        'mobile_code_status',
     }
 
     @staticmethod
@@ -13036,7 +13037,7 @@ class CheckInPhysicalFormTests(TestCase):
         new = set(physical) - set(awv) - set(gad7)
         where = {k + suffix for k in ('colon_where', 'stool_where', 'mammogram_where', 'cervix_where', 'lung_where')
                  for suffix in ('', '_other')}
-        self.assertEqual(new, {'colon_screened', 'colon_test', 'colon_when', 'mammogram_last', 'hysterectomy',
+        self.assertEqual(new, {'code_status_who', 'colon_screened', 'colon_test', 'colon_when', 'mammogram_last', 'hysterectomy',
                                'cervix_last', 'lung_ct_past_year'} | where)
         self.assertEqual(shared, len(physical) - len(new))
         for key in ['gad7_%d' % i for i in range(1, 8)]:

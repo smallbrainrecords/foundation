@@ -3719,6 +3719,14 @@ def mobile_save_my_story_entry(request, patient_id, component_id):
     if not text.strip():
         return JsonResponse({'error': 'Text is required'}, status=400)
 
+    from emr import code_status as code_status_rules
+    if code_status_rules.is_component(component):
+        # Code status has its own rules about who may write it (2026-12-15).
+        from .code_status import my_story_refusal
+        refusal = my_story_refusal(request, patient_id, text.strip())
+        if refusal:
+            return JsonResponse({'error': refusal}, status=400)
+
     entry = MyStoryTextComponentEntry(
         component=component,
         text=text.strip(),

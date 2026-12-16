@@ -46,6 +46,7 @@ GAD-7 on the Mac (`includes`).
 import copy
 
 from emr import check_in_forms as base
+from emr import code_status
 from emr.check_in_awv import AWV, PHOTO_MIDWAY, VALUE_NOT_TODAY, ages, _annual, _lead, _MOOD_STEM
 from emr.check_in_forms import DEPRESSION_SCREEN, FORMS, _GAD7_ITEMS, _item
 
@@ -227,6 +228,13 @@ PHYSICAL = {
             'title': 'Planning ahead',
             'fields': [
                 _awv('advance_directive'), _awv('advance_directive_copy'), _annual('advance_directive_talk'),
+                _awv('code_status_same'), _awv('code_status_thought'),
+                # The Medicare form asks who is answering at its start.
+                {'key': 'code_status_who', 'type': 'choice', 'required': False,
+                 'show_if': {'any': [{'key': 'code_status_same', 'answered': True},
+                                     {'key': 'code_status_thought', 'answered': True}]},
+                 'label': 'Who answered the question about CPR?',
+                 'options': ['Me, the patient', code_status.HELPER]},
                 _awv('health_goal'), _awv('health_worry'),
             ],
         },

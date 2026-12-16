@@ -27,6 +27,7 @@ from emr import check_in_forms as forms
 # ---------------------------------------------------------------------------
 
 PATIENT_STAND_INS = {
+    'code_status_line': '[the code status on file, in plain words]',
     'first_name': '[first name]',
     'coverage_line': '[the insurance on file]',
     'card_line_medicare': '[the Medicare card on file]',
@@ -130,6 +131,10 @@ CONTEXT_WORDS = {
     'minicog': ('the memory test (Mini-Cog) is switched on', 'the memory test (Mini-Cog) is switched off'),
     'diabetes': ('the chart has an active diabetes problem and the diabetic eye exam is switched on',
                  'the chart has no active diabetes problem, or the diabetic eye exam is switched off'),
+    'code_status_shown': ('the code status on file is in wording that can be shown to the patient',
+                          "the code status on file can't be shown to the patient, or there is none"),
+    'code_status_general': ('there is no code status on file that can be shown to the patient',
+                            'the code status on file can be shown to the patient'),
     'ask_where': ('\u201cWhere was it done?\u201d is switched on', '\u201cWhere was it done?\u201d is switched off'),
     'checkin_today': ('Check-in goes with this form or was filled in today, with registration on',
                       "Check-in doesn't go with this form and wasn't filled in today, or registration is off"),
@@ -205,6 +210,7 @@ NOT_SHOWN_FIELD = {
     'lead_in',       # repeats the topic's intro on a one-question screen
     'print_text',    # whether the paper copy prints the full text
     'read_rx',       # the iPad's hint for a pharmacy card
+    'filed_note',    # printed beside the answer on the filed form
     'short_list',    # how many of a long list the iPad shows before "Show More Choices"
 }
 RULE_KEYS = {'key', 'equals', 'not_equals', 'any_of', 'at_least', 'answered', 'score', 'all', 'any', 'not'}

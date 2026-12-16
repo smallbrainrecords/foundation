@@ -11,6 +11,7 @@ from . import screening
 from . import common_problems
 from . import registration
 from . import document_undo
+from . import code_status
 
 urlpatterns = [
     url(r'^healthz/?$', views.mobile_healthz),
@@ -113,6 +114,10 @@ urlpatterns = [
     url(r'^patient/(?P<patient_id>\d+)/problem/(?P<problem_id>\d+)/image$', views.mobile_upload_problem_image),
     url(r'^patient/(?P<patient_id>\d+)/image/(?P<image_id>\d+)$', views.mobile_delete_problem_image),
     url(r'^patient/(?P<patient_id>\d+)/my-story/(?P<component_id>\d+)/entry$', views.mobile_save_my_story_entry),
+    # Code status (2026-12-15): the card on the wellness review and in My Story
+    url(r'^patient/(?P<patient_id>\d+)/code-status$', code_status.mobile_code_status),
+    url(r'^patient/(?P<patient_id>\d+)/code-status/discussed$', code_status.mobile_code_status_discussed),
+    url(r'^patient/(?P<patient_id>\d+)/code-status/change$', code_status.mobile_code_status_change),
     # Problem CRUD
     url(r'^patient/(?P<patient_id>\d+)/problem$', views.mobile_create_problem),
     url(r'^patient/(?P<patient_id>\d+)/problem/(?P<problem_id>\d+)$', views.mobile_update_problem),

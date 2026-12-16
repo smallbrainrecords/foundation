@@ -821,7 +821,8 @@ CARRY_AS_PREFILL = ('text', 'multiline', 'phone', 'choice')
 # for whoever holds the iPad, and a family member or caregiver may be the
 # one answering ("Who is answering" comes after the form opens). These say
 # what a patient may not want them to see.
-CARRY_NEVER = ('gender_identity', 'sexual_orientation', 'other_providers', 'past_history', 'family_history')
+CARRY_NEVER = ('gender_identity', 'sexual_orientation', 'other_providers', 'past_history', 'family_history',
+               'code_status_same', 'code_status_thought', 'code_status_who')
 
 
 def carried_value(field, value):
@@ -1184,7 +1185,8 @@ def answered_items(definition, answers, context=None, prefill=None):
         if field['key'] in kept:
             value = kept[field['key']]
             items.append((field, field['label'],
-                          answer_text(field, value, prefill) + carried_mark(carried, field['key'], value)))
+                          answer_text(field, value, prefill) + carried_mark(carried, field['key'], value)
+                          + (' (%s)' % field['filed_note'] if field.get('filed_note') else '')))
         else:
             items.append((field, field['label'], '(not answered)'))
     return items

@@ -145,6 +145,14 @@ CHECK_IN_ASK_WHERE = env.bool('CHECK_IN_ASK_WHERE', default=True)
 # What matters most to the patient, asked on Check-in's first page and filed
 # by itself (2026-12-10); `CHECK_IN_VALUE_ENABLED=false` takes it off.
 CHECK_IN_VALUE_ENABLED = env.bool('CHECK_IN_VALUE_ENABLED', default=True)
+# Code status (2026-12-15, SBR1 PLAN_CODE_STATUS_2026-12.md). The card and its
+# routes; the question on the wellness forms; and the rule that only a
+# physician, NP or PA changes it through the ordinary My Story route too.
+# Switch that last one on only when every Mac runs the build with the card: an
+# older build keeps showing an entry the server refused.
+CODE_STATUS_ENABLED = env.bool('CODE_STATUS_ENABLED', default=True)
+CHECK_IN_CODE_STATUS_ENABLED = env.bool('CHECK_IN_CODE_STATUS_ENABLED', default=True)
+CODE_STATUS_STAFF_RULE = env.bool('CODE_STATUS_STAFF_RULE', default=False)
 # A birth date one day from the chart's opens the form and is flagged for
 # staff (2026-12-10); `CHECK_IN_DOB_ONE_DAY_OFF=false` refuses it again.
 CHECK_IN_DOB_ONE_DAY_OFF = env.bool('CHECK_IN_DOB_ONE_DAY_OFF', default=True)

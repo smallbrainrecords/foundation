@@ -20,7 +20,11 @@ Questionnaire" and the instruments named in the plan. Owner rulings,
     (Patient Priorities Care values, IHI Age-Friendly "What Matters"). A
     topic of its own right after "How we work together" (owner 2026-12-01:
     at the end, the first patients left it blank).
-  * Code status is not asked; the stretching question sits with the falls
+  * **Code status** (owner 2026-12-15, reversing "not asked"): the patient is
+    shown what is on file, in plain words, and asked if it is still what they
+    want; with nothing that can be shown, whether they have thought about
+    CPR. An answer never writes a status (`emr.code_status`).
+  * The stretching question sits with the falls
     screen; the core-muscle question is dropped; prayer or meditation stays.
   * **Smoking history** (pack-years, the year they quit) for current and
     former smokers aged 50-80, for lung screening (owner, 2026-11-29; the
@@ -38,9 +42,29 @@ Vital Sign. AD8 and HHIE-S are left out until their permissions are known.
 import copy
 
 from emr import check_in_forms as base
+from emr import code_status
 from emr.check_in_forms import DEPRESSION_SCREEN, LOINC, FORMS, _FREQUENCY, _PHQ9_ITEMS, _item
 
 PATIENT = 'Me, the patient'
+
+CODE_STATUS = [
+    {'key': 'code_status_same', 'type': 'choice', 'required': False,
+     'show_if': {'key': 'ctx.code_status_shown', 'equals': True},
+     'label': 'Our records say this about CPR: {code_status_line}. Is this still what you want?',
+     'help': 'CPR means pressing on the chest to restart the heart. Your answer is for your care team to talk '
+             'over with you. It does not change your records by itself.',
+     'options': [code_status.SAME_YES, code_status.WANTS_CHANGE, code_status.NOT_SURE, code_status.RATHER_TALK],
+     'flag_if': {'any_of': [code_status.WANTS_CHANGE, code_status.NOT_SURE, code_status.RATHER_TALK]},
+     'flag_label': code_status.FLAG, 'filed_note': code_status.FILED_NOTE},
+    {'key': 'code_status_thought', 'type': 'choice', 'required': False,
+     'show_if': {'key': 'ctx.code_status_general', 'equals': True},
+     'label': 'Have you thought about whether you would want CPR if your heart stopped?',
+     'help': 'CPR means pressing on the chest to restart the heart. Your answer is for your care team to talk '
+             'over with you. It does not change your records by itself.',
+     'options': [code_status.TELL_DOCTOR, code_status.NOT_YET, code_status.RATHER_TALK],
+     'flag_if': {'any_of': [code_status.TELL_DOCTOR, code_status.RATHER_TALK]},
+     'flag_label': code_status.FLAG, 'filed_note': code_status.FILED_NOTE},
+]
 
 
 def _annual(key, **changes):
@@ -531,6 +555,7 @@ AWV = {
                  'label': 'Do you have a MI-POST form (a medical order about life-sustaining treatment)?',
                  'options': ['Yes', 'No', 'Not sure']},
                 _annual('advance_directive_talk'),
+                *copy.deepcopy(CODE_STATUS),
                 _annual('health_goal', code=LOINC('87528-6')),
                 {'key': 'health_worry', 'type': 'multiline', 'required': False,
                  'label': 'What worries you most about your health?'},

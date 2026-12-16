@@ -70,6 +70,7 @@ from django.views.decorators.csrf import csrf_exempt
 
 from emr import check_in_form_help as form_help
 from emr import check_in_forms as forms
+from emr import code_status
 from emr import registration
 from emr import screening_check_in
 from emr import simple_pdf
@@ -648,8 +649,11 @@ def _resumable(definition, raw, kiosk):
     being sent now: cleaned as a draft is, with any answer that fails taken
     out on its own."""
     by_key = {f['key']: f for f in forms.fields(definition)}
+    # The code status questions are asked again: the status on file, and so
+    # the question itself, may have changed since.
     raw = {key: value for key, value in raw.items()
-           if key in by_key and by_key[key]['type'] not in _NOT_RESUMED}
+           if key in by_key and by_key[key]['type'] not in _NOT_RESUMED
+           and key not in code_status.QUESTION_KEYS + ('code_status_who',)}
     context = kiosk.get('context') or {}
     while raw:
         try:
@@ -756,7 +760,8 @@ def _resumed(source, answers, definition=None):
     opens right there (`_resume_key`)."""
     out = {'from': source.id, 'answers': len(answers)}
     kinds = {field['key']: field['type'] for field in forms.fields(definition)} if definition else {}
-    dropped = {k for k in set(_json_dict(source.answers)) - set(answers) if kinds.get(k) in _NOT_RESUMED}
+    dropped = {k for k in set(_json_dict(source.answers)) - set(answers) if kinds.get(k) in _NOT_RESUMED
+               or k in code_status.QUESTION_KEYS}
     key = _resume_key(definition, _json_dict(source.place).get('key'), dropped)
     if key:
         out['key'] = key
@@ -2525,6 +2530,14 @@ def mobile_check_in_send(request, patient_id):
             registration.enabled() and any(d.get('visit_pages') for d in definitions)):
         facts, extra, prefill = registration.send_extras(patient, profile, keys, now, recipient)
         context.update(extra)
+    # What is on file about code status, in plain words, for the wellness
+    # forms to ask about (2026-12-15). `status_note` remembers what was shown.
+    status_note = None
+    if any(d['key'] in ('awv', 'physical') for d in definitions):
+        status_context, status_facts, status_note = code_status.form_facts(patient.id)
+        context.update(status_context)
+        if status_facts:
+            facts = dict(facts or {}, **status_facts)
     if value_line and value_context['value_page']:
         # Shown back on Check-in's first page for a one-tap "still true?".
         facts = dict(facts or {}, value_line=value_line)
@@ -2563,6 +2576,8 @@ def mobile_check_in_send(request, patient_id):
             for definition in definitions:
                 kinds = {f['type'] for f in forms.fields(definition)}
                 kiosk = {'context': context}
+                if status_note is not None and definition['key'] in ('awv', 'physical'):
+                    kiosk['code_status'] = status_note
                 if facts:
                     kiosk['facts'] = facts
                     definition = forms.personalize(definition, facts)
