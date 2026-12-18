@@ -20,6 +20,8 @@ from emr.models import (CheckInDevice, CheckInSession, ConsentRecord, ContactPre
                         SharingContact)
 from emr import pharmacies
 
+from apps.mobile_api import check_in
+
 from .tests import _HandOffBase, _jpeg
 
 PRACTICE = {'practice_name': 'Test Family Practice', 'office_phone': '(555) 010-0100',
@@ -753,9 +755,10 @@ class RegistrationSubmitTests(_RegistrationBase):
                                  'emergency1_phone': '2315550142', 'emergency2_add': True,
                                  'emergency2_name': 'Ruth Ames', 'emergency2_relationship': 'Sister',
                                  'emergency2_phone': '2315550177'})
-        self._submit_ok(ids[1], {'advocate': 'Yes', 'advocate_name': 'Dan Vance', 'advocate_relationship': 'Son',
-                                 'successor': True, 'successor_name': 'Ruth Ames',
-                                 'successor_relationship': 'Sister'}, client_uuid='reg-sub-adv')
+        # The two people just named are buttons on the next form of the hand-off.
+        self._submit_ok(ids[1], {'advocate': 'Yes', 'advocate_pick': 'Dan Vance · Son · 231-555-0142',
+                                 'successor': True, 'successor_pick': 'Ruth Ames · Sister · 231-555-0177'},
+                        client_uuid='reg-sub-adv')
         status = registration.status(self.patient)
         self.assertEqual([c['name'] for c in status['emergency_contacts']['contacts']], ['Dan Vance', 'Ruth Ames'])
         self.assertEqual(status['contact']['emergency_name'], 'Dan Vance')          # older Mac builds read this
@@ -764,7 +767,7 @@ class RegistrationSubmitTests(_RegistrationBase):
         ids = self._sent_ids(['emergency_contacts'], client_uuid='em-2')
         opened = self._verify(ids[0], dob=self.dob).json()['session']
         self.assertTrue(opened['context']['has_emergency'])
-        self.assertEqual(opened['prefill']['emergency2_name'], 'Ruth Ames')
+        self.assertEqual(opened['prefill']['emergency2_pick'], 'Ruth Ames · Sister · 231-555-0177')
         self._submit_ok(ids[0], {'emergency_same': 'Still the same'}, client_uuid='em-sub-2')
         self.assertEqual(len(registration.status(self.patient)['emergency_contacts']['contacts']), 2)
 
@@ -772,8 +775,9 @@ class RegistrationSubmitTests(_RegistrationBase):
         contact = ContactPreference.objects.create(patient=self.patient, emergency_name='Dan Vance',
                                                    emergency_relationship='Child', emergency_phone='231-555-0142')
         _, opened = self._open(['emergency_contacts'])
-        self.assertEqual(opened['prefill']['emergency1_name'], contact.emergency_name)
-        self.assertNotIn('emergency1_relationship', opened['prefill'])
+        # The person is a button, without the word the forms no longer use.
+        self.assertEqual(opened['prefill']['emergency1_pick'], 'Dan Vance · 231-555-0142')
+        self.assertEqual(contact.emergency_relationship, 'Child')
 
     def test_what_small_brain_holds_is_offered_to_confirm(self):
         PatientAddress.objects.create(patient=self.patient, kind='home', line1='12 Oak St', city='Ludington',
@@ -810,7 +814,7 @@ class RegistrationSubmitTests(_RegistrationBase):
                                                      expires_at__isnull=True, form_version=2).exists())
         ids = self._sent_ids(['sharing'], client_uuid='reg-sharing-2')
         self._verify(ids[0], dob=self.dob)
-        self._submit_ok(ids[0], {'person1_name': ''}, client_uuid='reg-sub-3')
+        self._submit_ok(ids[0], {'person1_pick': 'No one'}, client_uuid='reg-sub-3')
         first.refresh_from_db()
         self.assertEqual(first.revoke_note, 'Replaced by a newer list')
 
@@ -856,6 +860,153 @@ class RegistrationSubmitTests(_RegistrationBase):
             'release_terms': 'I agree', 'copy_email': 'Print it at the front desk'}))
         release = RecordRelease.objects.get(patient=self.patient)
         self.assertEqual((release.recipient_name, release.fax_recipient_id), ('Lakeshore Ortho', entry.id))
+
+
+class RegistrationPeopleListTests(_RegistrationBase):
+    """People already on file are buttons wherever a form asks for a person
+    (owner 2026-12-17), so nobody types the same name and number twice."""
+
+    ANN = 'Ann Vance · Wife · 231-555-0142'
+
+    def _fields(self, opened):
+        return {f['key']: f for p in opened['form']['pages'] for f in p['fields']}
+
+    def _emergency(self, **extra):
+        values = dict(emergency_name='Ann Vance', emergency_relationship='Wife', emergency_phone='231-555-0142')
+        values.update(extra)
+        return ContactPreference.objects.create(patient=self.patient, **values)
+
+    def test_a_chart_that_names_no_one_sees_the_forms_as_before(self):
+        ids, opened = self._open(['emergency_contacts', 'advocate', 'sharing'])
+        self.assertFalse(opened['context']['has_people'])
+        self.assertEqual(self._fields(opened)['emergency1_pick']['options'], ['Someone else', 'No one'])
+        self._submit_ok(ids[0], {'emergency1_name': 'Ann Vance', 'emergency1_relationship': 'Wife',
+                                 'emergency1_phone': '2315550142', 'emergency2_add': False})
+        self.assertEqual(registration.status(self.patient)['contact']['emergency_name'], 'Ann Vance')
+
+    def test_a_person_typed_once_is_a_button_on_every_later_form(self):
+        ids, _ = self._open(['emergency_contacts', 'advocate', 'sharing'])
+        self._submit_ok(ids[0], {'emergency1_name': 'Ann Vance', 'emergency1_relationship': 'Wife',
+                                 'emergency1_phone': '2315550142', 'emergency2_add': False})
+        opened = self.kiosk.get('/api/checkin/kiosk/current', **self._auth()).json()['session']
+        self.assertEqual(opened['form']['key'], 'advocate')
+        self.assertTrue(opened['context']['has_people'])
+        self.assertEqual(self._fields(opened)['advocate_pick']['options'], [self.ANN, 'Someone else'])
+        # Nothing is chosen for a role she does not hold.
+        self.assertNotIn('advocate_pick', opened['prefill'])
+        self._submit_ok(ids[1], {'advocate': 'Yes', 'advocate_pick': self.ANN, 'successor': False},
+                        client_uuid='people-adv')
+        advocate = PatientAdvocate.objects.get(patient=self.patient)
+        self.assertEqual((advocate.name, advocate.relationship, advocate.phone),
+                         ('Ann Vance', 'Wife', '231-555-0142'))
+        # What she may hear is asked for this role; a tap gives only who she is.
+        response = self._submit(ids[2], self._signed(ids[2], {'person1_pick': self.ANN}), client_uuid='people-sh')
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json()['field'], 'person1_hears')
+        self._submit_ok(ids[2], self._signed(ids[2], {
+            'person1_pick': self.ANN, 'person1_hears': 'Only appointments and billing',
+            'person1_voicemail': False, 'person1_pickup': True, 'add_person2': False}), client_uuid='people-sh2')
+        person = SharingContact.objects.get(patient=self.patient)
+        self.assertEqual((person.name, person.phone, person.hears, person.voicemail, person.pickup),
+                         ('Ann Vance', '231-555-0142', 'appointments_billing', False, True))
+
+    def test_the_person_who_holds_a_role_opens_already_chosen(self):
+        self._emergency()
+        _, opened = self._open(['emergency_contacts', 'advocate'])
+        self.assertEqual(opened['prefill']['emergency1_pick'], self.ANN)
+        self.assertNotIn('emergency1_name', opened['prefill'])
+        self.assertNotIn('emergency1_phone', opened['prefill'])
+
+    def test_the_person_behind_a_button_never_goes_to_the_ipad_as_data(self):
+        self._emergency()
+        ids, opened = self._open(['emergency_contacts'])
+        self.assertNotIn('people_choices', json.dumps(opened))
+        kiosk = json.loads(CheckInSession.objects.get(pk=ids[0]).kiosk_data)
+        self.assertEqual(kiosk['facts']['people_choices'][self.ANN]['name'], 'Ann Vance')
+
+    def test_a_button_that_is_not_on_the_list_is_refused(self):
+        self._emergency()
+        ids, _ = self._open(['emergency_contacts'])
+        response = self._submit(ids[0], {'emergency_same': 'Something changed',
+                                         'emergency1_pick': 'Mallory Other · Wife · 231-555-0000'})
+        self.assertEqual(response.status_code, 400, response.content)
+
+    def test_someone_else_is_typed_and_no_one_clears_the_list(self):
+        self._emergency()
+        ids, _ = self._open(['emergency_contacts'])
+        self._submit_ok(ids[0], {'emergency_same': 'Something changed', 'emergency1_pick': 'Someone else',
+                                 'emergency1_name': 'Dan Vance', 'emergency1_relationship': 'Son',
+                                 'emergency1_phone': '2315550177', 'emergency2_add': True,
+                                 'emergency2_pick': self.ANN})
+        self.assertEqual([(c['name'], c['phone']) for c in
+                          registration.status(self.patient)['emergency_contacts']['contacts']],
+                         [('Dan Vance', '231-555-0177'), ('Ann Vance', '231-555-0142')])
+        ids = self._sent_ids(['emergency_contacts'], client_uuid='people-none')
+        self._verify(ids[0], dob=self.dob)
+        self._submit_ok(ids[0], {'emergency_same': 'Something changed', 'emergency1_pick': 'No one'},
+                        client_uuid='people-none-sub')
+        self.assertEqual(registration.status(self.patient)['emergency_contacts']['contacts'], [])
+
+    def test_the_same_person_tapped_twice_is_listed_once(self):
+        self._emergency()
+        ids, _ = self._open(['emergency_contacts'])
+        self._submit_ok(ids[0], {'emergency_same': 'Something changed', 'emergency1_pick': self.ANN,
+                                 'emergency2_add': True, 'emergency2_pick': self.ANN})
+        self.assertEqual(len(registration.status(self.patient)['emergency_contacts']['contacts']), 1)
+
+    def test_a_number_typed_again_changes_that_role_only_and_staff_are_told(self):
+        self._emergency()
+        ids, _ = self._open(['advocate'])
+        session = self._submit_ok(ids[0], {
+            'advocate': 'Yes', 'advocate_pick': 'Someone else', 'advocate_name': 'ann  vance',
+            'advocate_relationship': 'Wife', 'advocate_phone': '2315550199', 'successor': False})
+        self.assertEqual(PatientAdvocate.objects.get(patient=self.patient).phone, '231-555-0199')
+        self.assertEqual(ContactPreference.objects.get(patient=self.patient).emergency_phone, '231-555-0142')
+        self.assertEqual(json.loads(session.kiosk_data)['registration_notes'][0],
+                         'ann vance is on file with two phone numbers: check which is right')
+
+    def test_one_button_per_name_with_the_newer_number(self):
+        now = timezone.now()
+        self._emergency(confirmed_at=now - datetime.timedelta(days=400))
+        PatientAdvocate.objects.create(patient=self.patient, has_advocate='yes', name='ANN VANCE',
+                                       relationship='', phone='231-555-0199', confirmed_at=now)
+        people = registration.known_people(self.patient, now)
+        self.assertEqual(people, [{'name': 'ANN VANCE', 'relationship': 'Wife', 'phone': '231-555-0199'}])
+
+    def test_the_patients_own_name_and_filler_are_never_buttons(self):
+        self._emergency(emergency_name='n/a')
+        PatientCoverage.objects.create(patient=self.patient, rank='primary', kind='other', plan='Priority Health',
+                                       subscriber_name='%s %s' % (self.patient.first_name, self.patient.last_name))
+        self.assertEqual(registration.known_people(self.patient, timezone.now()), [])
+
+    def test_the_bill_payer_and_the_insurance_holder_take_a_tap(self):
+        self._emergency()
+        ids, opened = self._open(['registration'])
+        fields = self._fields(opened)
+        self.assertEqual(fields['guarantor_pick']['options'], [self.ANN, 'Someone else'])
+        facts = json.loads(CheckInSession.objects.get(pk=ids[0]).kiosk_data)['facts']
+        person = registration.person_answer({'guarantor_pick': self.ANN}, facts, 'guarantor')
+        self.assertEqual(person, {'name': 'Ann Vance', 'relationship': 'Wife', 'phone': '231-555-0142'})
+        values = {'subscriber_name': '', 'subscriber_relationship': ''}
+        registration._card_subscriber('other', values, {'other_in_your_name': False,
+                                                        'other_subscriber_pick': self.ANN}, facts, [])
+        self.assertEqual(values, {'subscriber_name': 'Ann Vance', 'subscriber_relationship': 'Wife'})
+
+    def test_a_minors_parents_are_offered_as_emergency_contacts(self):
+        self._make_minor()
+        PatientParent.objects.create(patient=self.patient, position=1, name='Ann Vance', relationship='Mother',
+                                     phone='231-555-0142')
+        _, opened = self._open(['emergency_contacts'])
+        self.assertEqual(self._fields(opened)['emergency1_pick']['options'][0], 'Ann Vance · Mother · 231-555-0142')
+
+    def test_a_form_with_answers_of_its_own_keeps_the_buttons_it_was_sent_with(self):
+        ids, _ = self._open(['advocate'])
+        self._emergency()
+        session = CheckInSession.objects.get(pk=ids[0])
+        session.answers = json.dumps({'advocate': 'Yes'})
+        self.assertFalse(check_in._refresh_people(session, timezone.now()))
+        session.answers = '{}'
+        self.assertTrue(check_in._refresh_people(session, timezone.now()))
 
 
 class CoverageFillerReportTests(_RegistrationBase):

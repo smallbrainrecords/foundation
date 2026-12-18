@@ -66,6 +66,7 @@ PRACTICE_STAND_INS = {
 # A field's `options_from` list, as a stand-in option.
 OPTION_STAND_INS = {
     'who_brought_options': ['[each parent and adult on file]'],
+    'known_people': ['[each person already on file]'],
     'nearby_pharmacies': ['[the twelve pharmacies nearest the home address]'],
     'mail_pharmacies': ["[the mail-order pharmacies, the insurance's own first]"],
 }
@@ -151,6 +152,7 @@ CONTEXT_WORDS = {
     'has_mail_pharmacy': ('a mail-order pharmacy is on file', 'no mail-order pharmacy is on file'),
     'has_email': ('an email address is on file', 'no email address is on file'),
     'has_emergency': ('an emergency contact is on file', 'no emergency contact is on file'),
+    'has_people': ('the chart already names a person', 'the chart names no one yet'),
     'registration': ('the registration forms are switched on', 'the registration forms are switched off'),
     'photo_due_medicare': ("the picture of the red, white and blue card is missing or over a year old",
                            'a current picture of the red, white and blue card is on file'),

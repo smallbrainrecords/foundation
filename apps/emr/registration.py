@@ -305,6 +305,167 @@ def successor_of(advocate):
             'phone': str(data.get('phone') or '')}
 
 
+# ---------------------------------------------------------------------------
+# People already on file (owner 2026-12-17): offered as buttons wherever a
+# form asks for a person, so nobody types the same name and number on every
+# form. See `registration_forms._pick_field`.
+# ---------------------------------------------------------------------------
+
+MAX_KNOWN_PEOPLE = 8
+# The questions a tapped person answers, and the record that says who
+# holds that role now (so the button opens already chosen, as the name
+# used to open already typed).
+PERSON_PICK_KEYS = (['emergency%d_pick' % n for n in range(1, MAX_EMERGENCY + 1)] +
+                    ['advocate_pick', 'successor_pick', 'guarantor_pick'] +
+                    ['person%d_pick' % n for n in range(1, 5)] +
+                    [kind + '_subscriber_pick' for kind in CARD_KINDS])
+
+
+def _person_key(name):
+    return ' '.join(str(name or '').split()).casefold()
+
+
+def known_people(patient, now):
+    """[{name, relationship, phone}], one per name, for every person the
+    chart names in any role. Where two records name the same person, the
+    newer one's relationship and phone are used and the older one only
+    fills what the newer lacks."""
+    from emr import check_in_forms as forms
+    from emr import registration_forms as reg
+    # A word the forms no longer offer ("Child", before 2026-12-05) is not
+    # put on a button.
+    words = set(reg.RELATIONSHIPS + reg.SUBSCRIBER_RELATIONSHIPS + reg.PARENT_RELATIONSHIPS
+                + reg.ADULT_RELATIONSHIPS + ['Parent'])
+    found = []      # (when, order, person)
+
+    def add(when, name, relationship='', phone=''):
+        name = ' '.join(str(name or '').split())
+        relationship = str(relationship or '').strip()
+        if relationship not in words:
+            relationship = ''
+        if name and not forms.filler_answer(name):
+            found.append((when, len(found), {'name': name[:200], 'relationship': relationship,
+                                             'phone': str(phone or '').strip()}))
+
+    def moment(value):
+        if isinstance(value, str):
+            try:
+                value = datetime.datetime.fromisoformat(value)
+            except ValueError:
+                return None
+        return value
+
+    contact = ContactPreference.objects.filter(patient=patient).first()
+    emergency, confirmed = emergency_contacts(contact)
+    for person in emergency:
+        add(moment(confirmed), person['name'], person['relationship'], person['phone'])
+    advocate = PatientAdvocate.objects.filter(patient=patient).first()
+    if advocate is not None and advocate.has_advocate == 'yes':
+        add(advocate.confirmed_at, advocate.name, advocate.relationship, advocate.phone)
+        successor = successor_of(advocate)
+        if successor:
+            add(advocate.confirmed_at, successor['name'], successor['relationship'], successor['phone'])
+    for row in _active(SharingContact.objects.filter(patient=patient), now).select_related('consent').order_by('id'):
+        add(row.consent.signed_at if row.consent_id else None, row.name, row.relationship, row.phone)
+    if contact is not None:
+        add(contact.confirmed_at, contact.guarantor_name, contact.guarantor_relationship, contact.guarantor_phone)
+    for row in PatientParent.objects.filter(patient=patient, ended_at__isnull=True).order_by('position', 'id'):
+        add(row.confirmed_at, row.name, row.relationship, row.phone)
+    for row in _active(MinorCareAdult.objects.filter(patient=patient), now).select_related('consent').order_by('id'):
+        add(row.consent.signed_at if row.consent_id else None, row.name, row.relationship, row.phone)
+    for row in active_coverages(patient):
+        add(row.updated_at, row.subscriber_name, row.subscriber_relationship)
+
+    own = _person_key('%s %s' % (patient.first_name or '', patient.last_name or ''))
+    merged, order = {}, []
+    newest_first = sorted(found, key=lambda item: (-item[0].timestamp() if item[0] else float('inf'), item[1]))
+    for _, _, person in newest_first:
+        key = _person_key(person['name'])
+        if key == own:
+            continue
+        if key not in merged:
+            merged[key] = dict(person)
+            continue
+        for field in ('relationship', 'phone'):
+            if not merged[key][field]:
+                merged[key][field] = person[field]
+    # Listed in the order the chart names them (emergency contacts first),
+    # so the list doesn't shuffle when one record is confirmed again.
+    for _, _, person in found:
+        key = _person_key(person['name'])
+        if key in merged and key not in order:
+            order.append(key)
+    return [merged[key] for key in order[:MAX_KNOWN_PEOPLE]]
+
+
+def person_option(person):
+    """The words on a person's button."""
+    return ' · '.join(x for x in (person['name'], person['relationship'], person['phone']) if x)
+
+
+def people_extras(patient, now):
+    """(facts, context, prefill) for the people buttons: the buttons, the
+    person behind each one (kept with the session, never sent to the iPad),
+    and the button already chosen for each role someone holds now."""
+    people = known_people(patient, now)
+    choices = {person_option(p): p for p in people}
+    by_name = {_person_key(p['name']): option for option, p in choices.items()}
+    prefill = {}
+
+    def holds(key, name):
+        option = by_name.get(_person_key(name))
+        if option:
+            prefill[key] = option
+
+    contact = ContactPreference.objects.filter(patient=patient).first()
+    for n, person in enumerate(emergency_contacts(contact)[0], start=1):
+        holds('emergency%d_pick' % n, person['name'])
+    if contact is not None:
+        holds('guarantor_pick', contact.guarantor_name)
+    advocate = PatientAdvocate.objects.filter(patient=patient).first()
+    if advocate is not None and advocate.has_advocate == 'yes':
+        holds('advocate_pick', advocate.name)
+        successor = successor_of(advocate)
+        if successor:
+            holds('successor_pick', successor['name'])
+    sharing = list(_active(SharingContact.objects.filter(patient=patient), now).order_by('id'))[:4]
+    for n, row in enumerate(sharing, start=1):
+        holds('person%d_pick' % n, row.name)
+    return ({'known_people': list(choices), 'people_choices': choices}, {'has_people': bool(choices)}, prefill)
+
+
+def person_answer(answers, facts, prefix, notes=None, role=''):
+    """{name, relationship, phone} for the person a form names in the slot
+    `prefix`, tapped or typed, else None. A tapped person is found again in
+    the list that was sent with the form."""
+    from emr.registration_forms import NO_ONE, SOMEONE_ELSE
+    choices = (facts or {}).get('people_choices') or {}
+    pick = answers.get(prefix + '_pick')
+    if pick and pick not in (SOMEONE_ELSE, NO_ONE):
+        person = choices.get(pick)
+        if not isinstance(person, dict) or not person.get('name'):
+            if notes is not None:
+                notes.append('The %s chosen on the iPad could not be found again: ask who at the desk'
+                             % (role or 'person'))
+            return None
+        return {'name': str(person['name']), 'relationship': str(person.get('relationship') or ''),
+                'phone': str(person.get('phone') or '')}
+    name = ' '.join(str(answers.get(prefix + '_name') or '').split())
+    if not name:
+        return None
+    person = {'name': name, 'relationship': answers.get(prefix + '_relationship', '') or '',
+              'phone': answers.get(prefix + '_phone', '') or ''}
+    # The same person typed again with another number: this role takes what
+    # was typed, and staff are told the chart now holds two numbers.
+    for other in choices.values():
+        if (isinstance(other, dict) and _person_key(other.get('name')) == _person_key(name)
+                and person['phone'] and other.get('phone') and other['phone'] != person['phone']):
+            if notes is not None:
+                notes.append('%s is on file with two phone numbers: check which is right' % name)
+            break
+    return person
+
+
 def _relationship(value):
     """A relationship worth offering back: the words changed on 2026-12-05
     ("Child" became Son or Daughter), and an old word is asked again."""
@@ -726,23 +887,18 @@ def send_extras(patient, profile, keys, now, recipient=None):
                             prefix + 'state': row.state, prefix + 'zip': row.zip_code})
     for prefix in ('', 'home2_', 'mail_'):
         prefill.setdefault(prefix + 'state', 'MI')
-    for n, person in enumerate(emergency, start=1):
-        prefill.update({'emergency%d_name' % n: person['name'],
-                        'emergency%d_relationship' % n: _relationship(person['relationship']),
-                        'emergency%d_phone' % n: person['phone']})
+    # The people a form asks for open as buttons already chosen
+    # (`people_extras`), where they used to open as names already typed.
+    people_facts, people_context, people_prefill = people_extras(patient, now)
+    facts.update(people_facts)
+    context.update(people_context)
+    prefill.update(people_prefill)
     advocate = PatientAdvocate.objects.filter(patient=patient).first()
     if advocate:
-        prefill.update(advocate=ADVOCATE.get(advocate.has_advocate, ''), advocate_name=advocate.name,
-                       advocate_relationship=_relationship(advocate.relationship), advocate_phone=advocate.phone)
-        successor = successor_of(advocate)
-        if successor:
-            prefill.update(successor_name=successor['name'], successor_phone=successor['phone'],
-                           successor_relationship=_relationship(successor['relationship']))
+        prefill.update(advocate=ADVOCATE.get(advocate.has_advocate, ''))
     people = list(_active(SharingContact.objects.filter(patient=patient), now).order_by('id'))[:4]
     for n, person in enumerate(people, start=1):
-        prefill.update({'person%d_name' % n: person.name,
-                        'person%d_relationship' % n: _relationship(person.relationship),
-                        'person%d_phone' % n: person.phone, 'person%d_hears' % n: HEARS.get(person.hears, '')})
+        prefill.update({'person%d_hears' % n: HEARS.get(person.hears, '')})
     for n, parent in enumerate(parents[:4], start=1):
         prefill.update({'parent%d_name' % n: parent.name, 'parent%d_relationship' % n: parent.relationship,
                         'parent%d_phone' % n: parent.phone, 'parent%d_email' % n: parent.email})
@@ -1106,6 +1262,15 @@ def _card_values(kind, answers):
             'subscriber_dob': dob}
 
 
+def _card_subscriber(kind, values, answers, facts, notes):
+    """Whose name the card is in, when a person on file was tapped."""
+    if kind == 'medicare' or answers.get(kind + '_in_your_name') is not False:
+        return
+    person = person_answer(answers, facts, kind + '_subscriber', notes, 'insurance holder')
+    if person is not None:
+        values['subscriber_name'], values['subscriber_relationship'] = person['name'], person['relationship']
+
+
 def _tidy_name(text):
     return ' '.join(str(text or '').split()).casefold()
 
@@ -1204,6 +1369,8 @@ def _record_coverage(session, definition, answers, now, notes):
         if answers.get('supplement_ask') == 'Yes':
             carried.add('supplement')
         values = {kind: _card_values(kind, answers) for kind in carried}
+        for kind in carried:
+            _card_subscriber(kind, values[kind], answers, kiosk.get('facts'), notes)
         for kind in sorted(carried, key=CARD_KINDS.index):
             _card_details(patient, kind, values[kind], answers, notes)
         if 'medicare' in carried:
@@ -1374,13 +1541,16 @@ def _record_addresses(session, answers, now):
 def _record_registration(session, definition, answers, now, notes):
     patient = session.patient
     contact, _ = ContactPreference.objects.get_or_create(patient=patient)
+    facts = _dict(session.kiosk_data).get('facts')
+    payer = (person_answer(answers, facts, 'guarantor', notes, 'person who pays the bills')
+             if answers.get('guarantor') else None) or {}
     _set(contact, {
         'detailed_voicemail': answers.get('voicemail') == 'Yes', 'texts': answers.get('texts') is True,
         'email_ok': answers.get('email_ok') is True,
-        'guarantor_name': answers.get('guarantor_name', '') if answers.get('guarantor') else '',
-        'guarantor_relationship': answers.get('guarantor_relationship', '') if answers.get('guarantor') else '',
-        'guarantor_phone': answers.get('guarantor_phone', '') if answers.get('guarantor') else '',
-        'guarantor_address': answers.get('guarantor_address', '') if answers.get('guarantor') else ''})
+        'guarantor_name': payer.get('name', ''),
+        'guarantor_relationship': payer.get('relationship', ''),
+        'guarantor_phone': payer.get('phone', ''),
+        'guarantor_address': answers.get('guarantor_address', '') if payer else ''})
     contact.source, contact.confirmed_at = 'check_in', now
     contact.save()
     if 'emergency_name' in answers:        # a Registration form sent before 2026-12-05 asked it
@@ -1407,12 +1577,12 @@ def _record_emergency(session, definition, answers, now, notes):
         contact = ContactPreference.objects.filter(patient=patient).first()
         write_emergency(patient, emergency_contacts(contact)[0], now, 'check_in')
         return
+    facts = _dict(session.kiosk_data).get('facts')
     people = []
     for n in range(1, MAX_EMERGENCY + 1):
-        if answers.get('emergency%d_name' % n):
-            people.append({'name': answers['emergency%d_name' % n],
-                           'relationship': answers.get('emergency%d_relationship' % n, ''),
-                           'phone': answers.get('emergency%d_phone' % n, '')})
+        person = person_answer(answers, facts, 'emergency%d' % n, notes, 'emergency contact')
+        if person and _person_key(person['name']) not in [_person_key(p['name']) for p in people]:
+            people.append(person)
     write_emergency(patient, people, now, 'check_in')
     if not people:
         notes.append('No emergency contact given')
@@ -1433,16 +1603,13 @@ def write_advocate(patient, has, person, successor, wants_information, now, sour
 
 def _record_advocate(session, definition, answers, now, notes):
     has = {'Yes': 'yes', 'No': 'no'}.get(answers.get('advocate'), 'unknown')
+    facts = _dict(session.kiosk_data).get('facts')
     successor = None
     if answers.get('successor') is True:
-        successor = {'name': answers.get('successor_name', ''),
-                     'relationship': answers.get('successor_relationship', ''),
-                     'phone': answers.get('successor_phone', '')}
-    advocate = write_advocate(
-        session.patient, has,
-        {'name': answers.get('advocate_name', ''), 'relationship': answers.get('advocate_relationship', ''),
-         'phone': answers.get('advocate_phone', '')},
-        successor, answers.get('advocate_info') is True, now, 'check_in')
+        successor = person_answer(answers, facts, 'successor', notes, 'second advocate')
+    person = person_answer(answers, facts, 'advocate', notes, 'patient advocate') if has == 'yes' else None
+    advocate = write_advocate(session.patient, has, person or {}, successor,
+                              answers.get('advocate_info') is True, now, 'check_in')
     if has == 'yes' and advocate.document_id is None:
         notes.append('Patient advocate named: ask for a copy of the document for the chart')
 
@@ -1457,17 +1624,17 @@ def _end_parents_if_adult(session, now):
 def _record_sharing(session, definition, answers, now, notes):
     from emr.registration_forms import MAX_PEOPLE
     patient = session.patient
+    facts = _dict(session.kiosk_data).get('facts')
     people = []
     for n in range(1, MAX_PEOPLE + 1):
-        name = answers.get('person%d_name' % n)
-        if not name:
+        person = person_answer(answers, facts, 'person%d' % n, notes, 'person we may talk with')
+        if person is None or _person_key(person['name']) in [_person_key(p['name']) for p in people]:
             continue
-        people.append({'name': name, 'relationship': answers.get('person%d_relationship' % n, ''),
-                       'phone': answers.get('person%d_phone' % n, ''),
-                       'hears': 'appointments_billing' if answers.get('person%d_hears' % n, '').startswith('Only')
-                       else 'everything',
-                       'voicemail': answers.get('person%d_voicemail' % n) is True,
-                       'pickup': answers.get('person%d_pickup' % n) is True})
+        people.append(dict(person,
+                           hears='appointments_billing' if answers.get('person%d_hears' % n, '').startswith('Only')
+                           else 'everything',
+                           voicemail=answers.get('person%d_voicemail' % n) is True,
+                           pickup=answers.get('person%d_pickup' % n) is True))
     parents = list(PatientParent.objects.filter(patient=patient, ended_at__isnull=True).order_by('position', 'id'))
     for n, parent in enumerate(parents[:4], start=1):
         if answers.get('keep_parent_%d' % n) is True:

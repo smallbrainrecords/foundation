@@ -199,6 +199,31 @@ def _refresh_value(session, now):
     return True
 
 
+def _refresh_people(session, now):
+    """The people buttons read again as a form opens (2026-12-17): the form
+    before it in the hand-off may have just named someone, who is then a
+    button here. Only for a form with no answers of its own yet, so an
+    answer is always checked against the buttons the patient saw. True when
+    the session's facts changed."""
+    kiosk = _kiosk_data(session)
+    facts, context = kiosk.get('facts'), kiosk.get('context')
+    if not isinstance(facts, dict) or not isinstance(context, dict) or 'known_people' not in facts:
+        return False
+    if _json_dict(session.answers):
+        return False
+    people_facts, people_context, people_prefill = registration.people_extras(session.patient, now)
+    if people_facts['people_choices'] == facts.get('people_choices'):
+        return False
+    facts.update(people_facts)
+    context.update(people_context)
+    prefill = {key: value for key, value in (kiosk.get('prefill') or {}).items()
+               if key not in registration.PERSON_PICK_KEYS}
+    prefill.update(people_prefill)
+    kiosk['prefill'] = prefill
+    session.kiosk_data = json.dumps(kiosk)
+    return True
+
+
 def _record_value(session, definition, answers, now):
     """What matters most to the patient files itself as the form is sent in
     (owner 2026-12-10): from Check-in's own page (one answer, or "still
@@ -1581,6 +1606,8 @@ def kiosk_verify(request, session_id):
             fields += ['kiosk_data']
         if _refresh_value(session, session.verified_at):
             fields += ['kiosk_data']
+        if _refresh_people(session, session.verified_at):
+            fields += ['kiosk_data']
         if _refresh_resume(session, session.verified_at):
             fields += ['answers', 'kiosk_data']
         if _refresh_carried(session, session.verified_at):
@@ -1927,6 +1954,8 @@ def _open_next(session, now):
     nxt.verified_at = now
     fields = ['status', 'verified_at']
     if _refresh_value(nxt, now):
+        fields += ['kiosk_data']
+    if _refresh_people(nxt, now):
         fields += ['kiosk_data']
     if _refresh_resume(nxt, now):
         fields += ['answers', 'kiosk_data']

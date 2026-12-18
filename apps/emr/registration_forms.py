@@ -46,6 +46,56 @@ def _answered(key):
     return {'key': key, 'answered': True}
 
 
+# ---------------------------------------------------------------------------
+# People already on file (owner 2026-12-17). A patient whose wife is their
+# emergency contact, advocate and the person we may talk with typed her
+# name and number on every form. Wherever a form asks for a person, the
+# first question is now a list: each person the chart already names
+# (`known_people`, built by `registration.people_extras` when the form is
+# sent and again as each form of a hand-off opens), then "Someone else".
+# A tap is the whole person; the name, relationship and phone boxes show
+# only for "Someone else", or on a chart that names no one yet, where the
+# forms read as they always did. `registration.person_answer` finds the
+# tapped person again from the list kept with the session, never by
+# matching names. Only who the person is comes from a tap: what they may
+# hear, pick up or be told is asked for each role.
+# ---------------------------------------------------------------------------
+
+SOMEONE_ELSE = 'Someone else'
+NO_ONE = 'No one'
+_HAS_PEOPLE = {'key': 'ctx.has_people', 'equals': True}
+
+
+def _both(*rules):
+    rules = [r for r in rules if r]
+    return rules[0] if len(rules) == 1 else {'all': rules}
+
+
+def _typed_in(pick):
+    """The name box shows: no one is on file, or "Someone else" was tapped."""
+    return {'any': [{'not': _HAS_PEOPLE}, {'key': pick, 'equals': SOMEONE_ELSE}]}
+
+
+def _picked(pick):
+    """A person on file was tapped."""
+    return {'all': [_answered(pick), {'not': {'key': pick, 'any_of': [SOMEONE_ELSE, NO_ONE]}}]}
+
+
+def _named(prefix):
+    """This slot names a person, tapped or typed."""
+    return {'any': [_answered(prefix + '_name'), _picked(prefix + '_pick')]}
+
+
+def _pick_field(prefix, label, when=None, no_one=False, help=None):
+    field = {'key': prefix + '_pick', 'type': 'choice', 'required': True, 'prefill': 'reg',
+             'show_if': _both(when, _HAS_PEOPLE), 'label': label, 'options_from': 'known_people',
+             'options_tail': [SOMEONE_ELSE, NO_ONE] if no_one else [SOMEONE_ELSE]}
+    if help:
+        field['help'] = help
+    return field
+
+
+
 def signature_page(prefix='', copy=False, show_if=None, adult_signers=True):
     """Who is signing, their name when it isn't the patient, the signature,
     and (for an authorization) the copy the patient is offered. Field keys
@@ -330,15 +380,18 @@ def _card_page(kind, title, plan_label=None, plan_help=None, id_label='Member ID
     if subscriber:
         mine = kind + '_in_your_name'
         other = {'all': [has, {'key': mine, 'equals': False}]}
+        who = kind + '_subscriber'
+        typed = {'all': [other, _typed_in(who + '_pick')]}
         fields += [
             {'key': mine, 'type': 'yesno', 'required': True, 'show_if': has,
              'label': 'Is the insurance in your name?',
              'help': "For a child, choose No: it is in a parent's name."},
-            {'key': kind + '_subscriber_name', 'type': 'text', 'required': True, 'max_length': 200,
-             'show_if': other, 'label': 'Whose name is it in?'},
-            {'key': kind + '_subscriber_dob', 'type': 'date', 'required': False, 'show_if': other,
+            _pick_field(who, 'Whose name is it in?', when=other),
+            {'key': who + '_name', 'type': 'text', 'required': True, 'max_length': 200,
+             'show_if': typed, 'label': 'Whose name is it in?'},
+            {'key': who + '_dob', 'type': 'date', 'required': False, 'show_if': other,
              'label': 'Their date of birth'},
-            {'key': kind + '_subscriber_relationship', 'type': 'choice', 'required': True, 'show_if': other,
+            {'key': who + '_relationship', 'type': 'choice', 'required': True, 'show_if': typed,
              'label': 'They are your…', 'options': SUBSCRIBER_RELATIONSHIPS},
         ]
     return {'title': title, 'fields': fields, 'show_if': {'any': [has, due]}}
@@ -541,6 +594,8 @@ PAYMENT_TEXT = (
     "so we can offer the time to another patient."
 )
 
+_GUARANTOR_TYPED = {'all': [{'key': 'guarantor', 'equals': True}, _typed_in('guarantor_pick')]}
+
 REGISTRATION = {
     'key': 'registration',
     'version': 2,
@@ -580,13 +635,14 @@ REGISTRATION = {
             'fields': [
                 {'key': 'guarantor', 'carry': True, 'type': 'yesno', 'required': True,
                  'label': 'Does someone else pay your medical bills?'},
-                {'key': 'guarantor_name', 'carry': True, 'type': 'text', 'required': True, 'max_length': 200,
-                 'show_if': {'key': 'guarantor', 'equals': True}, 'label': 'Their name'},
-                {'key': 'guarantor_relationship', 'carry': True, 'type': 'choice', 'required': True,
-                 'show_if': {'key': 'guarantor', 'equals': True}, 'label': 'Their relationship to you',
+                _pick_field('guarantor', 'Who pays them?', when={'key': 'guarantor', 'equals': True}),
+                {'key': 'guarantor_name', 'type': 'text', 'required': True, 'max_length': 200,
+                 'show_if': _GUARANTOR_TYPED, 'label': 'Their name'},
+                {'key': 'guarantor_relationship', 'type': 'choice', 'required': True,
+                 'show_if': _GUARANTOR_TYPED, 'label': 'Their relationship to you',
                  'options': RELATIONSHIPS},
-                {'key': 'guarantor_phone', 'carry': True, 'type': 'phone', 'required': False,
-                 'show_if': {'key': 'guarantor', 'equals': True}, 'label': 'Their phone number'},
+                {'key': 'guarantor_phone', 'type': 'phone', 'required': False,
+                 'show_if': _GUARANTOR_TYPED, 'label': 'Their phone number'},
                 {'key': 'guarantor_address', 'carry': True, 'type': 'text', 'required': False, 'max_length': 300,
                  'show_if': {'key': 'guarantor', 'equals': True}, 'label': 'Their mailing address'},
             ],
@@ -645,38 +701,40 @@ MAX_PEOPLE = 4
 def _people_fields():
     out = []
     for n in range(1, MAX_PEOPLE + 1):
-        name = 'person%d_name' % n
-        rule = _answered(name)
-        out.append({'key': name, 'type': 'text', 'required': n > 1, 'max_length': 200, 'prefill': 'reg',
-                    'show_if': None if n == 1 else {'key': 'add_person%d' % n, 'equals': True},
+        prefix = 'person%d' % n
+        asked = None if n == 1 else {'key': 'add_person%d' % n, 'equals': True}
+        typed = _answered(prefix + '_name')
+        rule = _named(prefix)
+        out.append(_pick_field(prefix, 'Who may we talk with?' if n == 1 else 'Who else?', when=asked,
+                               no_one=n == 1))
+        out.append({'key': prefix + '_name', 'type': 'text', 'required': n > 1, 'max_length': 200,
+                    'show_if': _both(asked, _typed_in(prefix + '_pick')),
                     'label': 'Name' if n > 1 else 'Name of someone we may talk with',
                     'help': None if n > 1 else 'Leave this blank if there is no one.'})
         out += [
-            {'key': 'person%d_relationship' % n, 'type': 'choice', 'required': True, 'show_if': rule,
-             'prefill': 'reg', 'label': 'Their relationship to you', 'options': RELATIONSHIPS},
-            {'key': 'person%d_phone' % n, 'type': 'phone', 'required': False, 'show_if': rule, 'prefill': 'reg',
+            {'key': prefix + '_relationship', 'type': 'choice', 'required': True, 'show_if': typed,
+             'label': 'Their relationship to you', 'options': RELATIONSHIPS},
+            {'key': prefix + '_phone', 'type': 'phone', 'required': False, 'show_if': typed,
              'label': 'Their phone number'},
-            {'key': 'person%d_hears' % n, 'type': 'choice', 'required': True, 'show_if': rule, 'prefill': 'reg',
+            {'key': prefix + '_hears', 'type': 'choice', 'required': True, 'show_if': rule, 'prefill': 'reg',
              'label': 'They may hear', 'options': ['Everything', 'Only appointments and billing']},
             # From the record only (2026-12-11): last year's first person may
             # not be this year's, so a past answer is never carried here.
-            {'key': 'person%d_voicemail' % n, 'type': 'yesno', 'required': True, 'show_if': rule,
+            {'key': prefix + '_voicemail', 'type': 'yesno', 'required': True, 'show_if': rule,
              'prefill': 'reg', 'label': 'May we leave detailed messages for them?'},
-            {'key': 'person%d_pickup' % n, 'type': 'yesno', 'required': True, 'show_if': rule,
+            {'key': prefix + '_pickup', 'type': 'yesno', 'required': True, 'show_if': rule,
              'prefill': 'reg', 'label': 'May they pick up prescriptions or records for you?'},
         ]
         if n < MAX_PEOPLE:
             out.append({'key': 'add_person%d' % (n + 1), 'type': 'yesno', 'required': True, 'show_if': rule,
                         'prefill': 'reg', 'label': 'Add another person?'})
     for field in out:
-        if field.get('show_if') is None:
-            field.pop('show_if', None)
         if field.get('help') is None:
             field.pop('help', None)
     return out
 
 
-_SOMEONE_LISTED = {'any': [_answered('person1_name')] +
+_SOMEONE_LISTED = {'any': [_named('person1')] +
                    [{'key': 'keep_parent_%d' % n, 'equals': True} for n in range(1, 5)]}
 
 SHARING = {
@@ -1020,22 +1078,26 @@ def _emergency_fields():
             'label': 'Are these still your emergency contacts?', 'help': '{emergency_line}',
             'options': ['Still the same', 'Something changed']}]
     for n in range(1, MAX_EMERGENCY + 1):
-        name = 'emergency%d_name' % n
-        rule = _answered(name)
+        prefix = 'emergency%d' % n
+        typed = _answered(prefix + '_name')
         if n == 1:
-            out.append({'key': name, 'type': 'text', 'required': False, 'max_length': 200, 'prefill': 'reg',
-                        'show_if': _EMERGENCY_ASK, 'label': 'Emergency contact: name',
+            asked = _EMERGENCY_ASK
+            out.append(_pick_field(prefix, 'Who should we call in an emergency?', when=asked, no_one=True))
+            out.append({'key': prefix + '_name', 'type': 'text', 'required': False, 'max_length': 200,
+                        'show_if': _both(asked, _typed_in(prefix + '_pick')), 'label': 'Emergency contact: name',
                         'help': 'Leave this blank if there is no one.'})
         else:
+            asked = {'key': 'emergency%d_add' % n, 'equals': True}
             out.append({'key': 'emergency%d_add' % n, 'type': 'yesno', 'required': True,
-                        'show_if': _answered('emergency%d_name' % (n - 1)),
+                        'show_if': _named('emergency%d' % (n - 1)),
                         'label': 'Add a second emergency contact?'})
-            out.append({'key': name, 'type': 'text', 'required': True, 'max_length': 200, 'prefill': 'reg',
-                        'show_if': {'key': 'emergency%d_add' % n, 'equals': True}, 'label': 'Their name'})
+            out.append(_pick_field(prefix, 'Who is the second person?', when=asked))
+            out.append({'key': prefix + '_name', 'type': 'text', 'required': True, 'max_length': 200,
+                        'show_if': _both(asked, _typed_in(prefix + '_pick')), 'label': 'Their name'})
         out += [
-            {'key': 'emergency%d_relationship' % n, 'type': 'choice', 'required': True, 'show_if': rule,
-             'prefill': 'reg', 'label': 'They are your…', 'options': RELATIONSHIPS},
-            {'key': 'emergency%d_phone' % n, 'type': 'phone', 'required': True, 'show_if': rule, 'prefill': 'reg',
+            {'key': prefix + '_relationship', 'type': 'choice', 'required': True, 'show_if': typed,
+             'label': 'They are your…', 'options': RELATIONSHIPS},
+            {'key': prefix + '_phone', 'type': 'phone', 'required': True, 'show_if': typed,
              'label': 'Their phone number'},
         ]
     return out
@@ -1061,6 +1123,10 @@ EMERGENCY_CONTACTS = {
 }
 
 _HAS_ADVOCATE = {'key': 'advocate', 'equals': 'Yes'}
+# "Yes" to a second person only counts while there is a first.
+_HAS_SUCCESSOR = {'all': [_HAS_ADVOCATE, {'key': 'successor', 'equals': True}]}
+_ADVOCATE_TYPED = {'all': [_HAS_ADVOCATE, _typed_in('advocate_pick')]}
+_SUCCESSOR_TYPED = {'all': [_HAS_SUCCESSOR, _typed_in('successor_pick')]}
 
 ADVOCATE = {
     'key': 'advocate',
@@ -1081,23 +1147,26 @@ ADVOCATE = {
                  'help': 'A patient advocate (sometimes called a health care power of attorney) is someone '
                          'you have named in writing to make medical decisions for you if you can’t.',
                  'options': ['Yes', 'No', "I'm not sure"]},
-                {'key': 'advocate_name', 'type': 'text', 'required': True, 'max_length': 200, 'prefill': 'reg',
-                 'show_if': _HAS_ADVOCATE, 'label': 'Their name',
+                _pick_field('advocate', 'Who is your patient advocate?', when=_HAS_ADVOCATE,
+                            help='Please bring a copy of the paper next time, and we’ll add it to your record.'),
+                {'key': 'advocate_name', 'type': 'text', 'required': True, 'max_length': 200,
+                 'show_if': _ADVOCATE_TYPED, 'label': 'Their name',
                  'help': 'Please bring a copy of the paper next time, and we’ll add it to your record.'},
-                {'key': 'advocate_relationship', 'type': 'choice', 'required': True, 'prefill': 'reg',
-                 'show_if': _HAS_ADVOCATE, 'label': 'They are your…', 'options': RELATIONSHIPS},
-                {'key': 'advocate_phone', 'type': 'phone', 'required': False, 'prefill': 'reg',
-                 'show_if': _HAS_ADVOCATE, 'label': 'Their phone number'},
+                {'key': 'advocate_relationship', 'type': 'choice', 'required': True,
+                 'show_if': _ADVOCATE_TYPED, 'label': 'They are your…', 'options': RELATIONSHIPS},
+                {'key': 'advocate_phone', 'type': 'phone', 'required': False,
+                 'show_if': _ADVOCATE_TYPED, 'label': 'Their phone number'},
                 {'key': 'successor', 'carry': True, 'type': 'yesno', 'required': True, 'show_if': _HAS_ADVOCATE,
                  'label': 'Did you also name a second person, in case the first can’t do it?',
                  'help': 'Sometimes called a successor advocate.'},
-                {'key': 'successor_name', 'type': 'text', 'required': True, 'max_length': 200, 'prefill': 'reg',
-                 'show_if': {'key': 'successor', 'equals': True}, 'label': 'The second person’s name'},
-                {'key': 'successor_relationship', 'type': 'choice', 'required': True, 'prefill': 'reg',
-                 'show_if': {'key': 'successor', 'equals': True}, 'label': 'They are your…',
+                _pick_field('successor', 'Who is the second person?', when=_HAS_SUCCESSOR),
+                {'key': 'successor_name', 'type': 'text', 'required': True, 'max_length': 200,
+                 'show_if': _SUCCESSOR_TYPED, 'label': 'The second person’s name'},
+                {'key': 'successor_relationship', 'type': 'choice', 'required': True,
+                 'show_if': _SUCCESSOR_TYPED, 'label': 'They are your…',
                  'options': RELATIONSHIPS},
-                {'key': 'successor_phone', 'type': 'phone', 'required': False, 'prefill': 'reg',
-                 'show_if': {'key': 'successor', 'equals': True}, 'label': 'Their phone number'},
+                {'key': 'successor_phone', 'type': 'phone', 'required': False,
+                 'show_if': _SUCCESSOR_TYPED, 'label': 'Their phone number'},
                 {'key': 'advocate_info', 'type': 'yesno', 'required': True,
                  'show_if': {'key': 'advocate', 'any_of': ['No', "I'm not sure"]},
                  'label': 'Would you like information about naming one?',
