@@ -72,6 +72,8 @@ import re
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 
+from emr.storable import storable_text
+
 FIELD_TYPES = ('text', 'multiline', 'phone', 'email', 'choice', 'multichoice', 'yesno', 'date', 'agree',
                'number', 'drawing', 'med_review', 'word_registration', 'word_recall',
                # Registration (2026-12-03, SBR1 PLAN_REGISTRATION_FORMS_2026-12.md; iPad build 95):
@@ -934,7 +936,7 @@ def _number(field, value):
 def _short_text(value, limit, key):
     if not isinstance(value, str):
         raise AnswerError('bad_value', key)
-    value = value.strip()
+    value = storable_text(value.strip())
     if len(value) > limit:
         raise AnswerError('too_long', key)
     return value
@@ -992,7 +994,12 @@ def _typed(field, value, prefill=None):
     if kind in ('text', 'multiline', 'phone', 'email', 'date', 'word_recall'):
         if not isinstance(value, str):
             raise AnswerError('bad_value', key)
-        value = value.strip()
+        # An emoji typed on the iPad (2026-12-18, session 399): production's
+        # database connection refuses four-byte characters (emr.storable), so
+        # a kept answer never holds one. Every write of an answer (the filed
+        # form's text, registration, the value, File What's Answered on
+        # answers saved before this) reads the cleaned answers.
+        value = storable_text(value.strip())
         limit = field.get('max_length') or _DEFAULT_MAX.get(kind, 300 if kind == 'word_recall' else 2000)
         if len(value) > limit:
             raise AnswerError('too_long', key)

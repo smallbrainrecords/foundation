@@ -81,6 +81,7 @@ from emr.models import (CheckInDevice, CheckInPlaceStep, CheckInResult, CheckInS
                         UserProfile)
 from emr.mutation_stamp import touch_patient_stamp
 from emr.portrait_history import set_new_portrait
+from emr.storable import storable_text
 from problems_app.operations import add_problem_activity
 
 from . import views as api
@@ -1860,7 +1861,7 @@ def _file_form(session, definition, answers, now, unfinished=None):
         client_uuid=uuid.uuid5(uuid.NAMESPACE_URL, ('smallbrain-check-in-unfinished/%d' if unfinished
                                                     else 'smallbrain-check-in/%d') % session.id),
         original_file_name='%s.pdf' % name.replace('/', '-'),
-        extracted_text=text,
+        extracted_text=storable_text(text),
         extracted_text_at=now,
     )
     pdf = doc.render()
